@@ -398,13 +398,14 @@ function requestNextFill(
       token: response.fillToken,
     } satisfies RenderFillReadyMessage);
   };
-  requestAnimationFrame(() => {
-    if (deferToTask) {
+  if (deferToTask) {
+    requestAnimationFrame(() => {
       window.setTimeout(postFillReady, 0);
-    } else {
-      postFillReady();
-    }
-  });
+    });
+    return;
+  }
+  // The next worker response already arrives in a separate renderer task.
+  postFillReady();
 }
 
 export function wireRenderWorker(
