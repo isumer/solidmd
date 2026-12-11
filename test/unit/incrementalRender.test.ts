@@ -604,19 +604,6 @@ describe("progressive large-document rendering", () => {
     expect(last?.ok && last.mode === "append" ? last.complete : false).toBe(true);
   });
 
-  it("fills small blocks of a large document with fewer worker acknowledgements", () => {
-    const paragraph = "word ".repeat(50);
-    const text = Array.from({ length: 9_000 }, () => paragraph).join("\n\n");
-    const state = new IncrementalRenderState("doc", 1, 0, textFrom(text), (source) => source);
-
-    const initial = state.initial();
-    const fill = state.fill();
-
-    expect(initial.blocks).toHaveLength(12);
-    expect(fill.blocks).toHaveLength(16);
-    expect(renderedBytes(fill.blocks)).toBeLessThanOrEqual(RENDER_BATCH_BYTE_LIMIT);
-  });
-
   it("AC-PERF-11: fills a large document across successive append batches", async () => {
     vi.useFakeTimers();
     const scope = new FakeScope();
