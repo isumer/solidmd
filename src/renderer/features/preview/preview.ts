@@ -336,13 +336,25 @@ function applyRenderResult(
   return { accepted, appliedBlockCount };
 }
 
+const fillPhases = {
+  slices: 0, domMs: 0, displayMs: 0, frames: 0, frameMs: 0,
+  acks: 0, ackTaskMs: 0, roundTrips: 0, roundTripMs: 0, completeMs: null as number | null,
+};
+Object.assign(performance, { solidmdFillPhases: fillPhases });
+let lastFillAck: number | undefined;
+
 function requestNextFill(
   renderWorker: RenderWorkerEvents,
   response: RenderResult & { ok: true; mode: "append" },
   deferToTask: boolean,
   ackStartedAt: number | undefined,
 ): void {
+  const scheduledAt = performance.now();
+  let frameAt = scheduledAt;
   const postFillReady = (): void => {
+    lastFillAck = performance.now();
+    fillPhases.acks += 1;
+    fillPhases.ackTaskMs += lastFillAck - frameAt;
     if (ackStartedAt !== undefined) {
       performance.measure("preview-batch-ack", { start: ackStartedAt });
     }
@@ -355,6 +367,9 @@ function requestNextFill(
     } satisfies RenderFillReadyMessage);
   };
   requestAnimationFrame(() => {
+    frameAt = performance.now();
+    fillPhases.frames += 1;
+    fillPhases.frameMs += frameAt - scheduledAt;
     if (deferToTask) {
       window.setTimeout(postFillReady, 0);
     } else {
@@ -442,6 +457,11 @@ export function wireRenderWorker(
       documentPreview.version = response.version;
       previews.display(documentPreview);
       const displayedAt = performance.now();
+      if (response.mode === "append") {
+        fillPhases.slices += 1;
+        fillPhases.domMs += appliedAt - startedAt;
+        fillPhases.displayMs += displayedAt - appliedAt;
+      }
       const measureBatch = previewStartedAt !== undefined && measuredBatches < 64;
       if (response.mode === "append" && measureBatch) {
         measuredBatches += 1;
@@ -450,6 +470,9 @@ export function wireRenderWorker(
       }
       if (previewStartedAt !== undefined && response.complete &&
         documentPreview.container.dataset["renderComplete"] === "true") {
+        if (response.mode === "append") {
+          fillPhases.completeMs = displayedAt - previewStartedAt;
+        }
         performance.clearMeasures("preview-complete");
         performance.measure("preview-complete", { start: previewStartedAt, end: displayedAt });
         previewStartedAt = undefined;
@@ -569,6 +592,12 @@ export function wireRenderWorker(
   }
 
   renderWorker.onmessage = (event: MessageEvent<RenderResponse>) => {
+    if (lastFillAck !== undefined && !("op" in event.data) &&
+      event.data.ok && event.data.mode === "append") {
+      fillPhases.roundTrips += 1;
+      fillPhases.roundTripMs += performance.now() - lastFillAck;
+      lastFillAck = undefined;
+    }
     if (pendingAppend !== null) {
       flushAppend();
       if (pendingAppend !== null || queuedResponses.length > 0) {

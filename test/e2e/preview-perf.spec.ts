@@ -471,13 +471,8 @@ const AC_PERF_09_MAC_SKIP = "AC-PERF-09 is skipped on the macOS CI VM until a re
 
 async function previewDiagnostics(page: Page): Promise<string> {
   const worker = await Promise.all(page.workers().map((item) => item.evaluate(() => {
-    const durations = performance.getEntriesByName("preview-worker-fill", "measure")
-      .map(({ duration }) => duration);
-    return {
-      batches: durations.length,
-      totalMs: durations.reduce((total, duration) => total + duration, 0),
-      maxMs: durations.reduce((max, duration) => Math.max(max, duration), 0),
-    };
+    return (performance as Performance & { solidmdFillPhases?: Record<string, number> })
+      .solidmdFillPhases;
   })));
   const renderer = await page.evaluate(() => {
     const preview = document.querySelector<HTMLElement>("#preview");
@@ -498,6 +493,9 @@ async function previewDiagnostics(page: Page): Promise<string> {
     }
     return {
       layoutMs,
+      fillPhases: (performance as Performance & {
+        solidmdFillPhases?: Record<string, number | null>;
+      }).solidmdFillPhases,
       renderComplete: preview?.dataset["renderComplete"],
       blocks: preview?.querySelectorAll(".preview-block").length,
       measures: measures.slice(-256).map(({ name, startTime, duration }) => ({
@@ -513,7 +511,7 @@ async function previewDiagnostics(page: Page): Promise<string> {
         .map(({ duration }) => duration);
       return { name, samples: samples.length, p95Ms: percentile(samples, 0.95), maxMs: percentile(samples, 1) };
     });
-  console.log(`AC-PERF-09 phase summary: ${JSON.stringify({ worker, sampledBatches: batches.length, timings, layout: { samples: renderer.layoutMs.length, p95Ms: percentile(renderer.layoutMs, 0.95), maxMs: percentile(renderer.layoutMs, 1) }, blocks: renderer.blocks, complete: renderer.renderComplete })}`);
+  console.log(`AC-PERF-09 phase summary: ${JSON.stringify({ worker, fillPhases: renderer.fillPhases, sampledBatches: batches.length, timings, layout: { samples: renderer.layoutMs.length, p95Ms: percentile(renderer.layoutMs, 0.95), maxMs: percentile(renderer.layoutMs, 1) }, blocks: renderer.blocks, complete: renderer.renderComplete })}`);
   return JSON.stringify({ ...renderer, worker });
 }
 

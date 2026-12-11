@@ -299,8 +299,13 @@ export async function initializeApplication(
   // so argv files still reach the renderer before its ready call is handled.
   // The menu is installed in this same task, before any renderer contribution
   // can arrive.
+  performance.mark("solidmd-startup-before-worker");
   startIoWorker();
+  performance.mark("solidmd-startup-before-window");
   createApplicationWindow();
+  performance.mark("solidmd-startup-after-window");
   createMenu(checkForUpdates);
+  performance.mark("solidmd-startup-after-menu");
   await startupRequests;
+  performance.mark("solidmd-startup-argv-queued");
 }

@@ -30,7 +30,18 @@ def phases(label, data):
             value = data.get(field)
             if number(value):
                 print(f"startup {field}_ms={value:.1f}")
+        main = data.get("main") or {}
+        offset = main.get("timeOrigin", 0) - data.get("startedEpochMs", 0)
+        for mark in main.get("marks", []):
+            if number(mark.get("startTime")) and abs(offset) < 60000:
+                print(f"startup {mark['name']}_ms={offset + mark['startTime']:.1f}")
         return
+    for label, totals in [("renderer", data.get("fillPhases")), *(
+        ("worker", worker) for worker in data.get("worker", [])
+    )]:
+        for field, value in (totals or {}).items():
+            if number(value):
+                print(f"preview {label} {field}={value:.1f}")
     blocks = data.get("blocks")
     if number(blocks):
         print(f"preview blocks={blocks:.0f}")
