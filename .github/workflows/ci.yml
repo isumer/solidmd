@@ -71,6 +71,7 @@ jobs:
         if: runner.os == 'Linux'
         run: npm run check:coverage
       - name: Build the app for end-to-end tests
+        id: test-build
         run: npm run build
       - name: Run performance end-to-end tests
         env:
@@ -111,6 +112,21 @@ jobs:
           path: coverage/
           if-no-files-found: ignore
 
+      - name: Run full verification on the exact PR 112 candidate
+        if: "!cancelled() && steps.test-build.outcome == 'success' && runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/feature/sidebar-e2e-load-flake'"
+        shell: bash
+        run: |
+          echo "CI event: $GITHUB_EVENT_NAME; ref: $GITHUB_REF; event SHA: $GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git fetch --deepen=2 origin "$GITHUB_SHA"
+          git switch --detach d873729283538a9613d65e436150ae370e217c42
+          git rev-parse HEAD
+          test -z "$(git status --porcelain)"
+          status=0
+          npm run verify || status=$?
+          echo "npm run verify exit code: $status"
+          exit "$status"
+
   perf-throttled:
     name: Performance with 4x CPU throttle
     runs-on: ubuntu-latest
@@ -138,6 +154,7 @@ jobs:
       - name: Build the app for end-to-end tests
         run: npm run build
       - name: Run throttled performance end-to-end tests
+        id: throttled-e2e
         env:
           MDEDITOR_CPU_THROTTLE: 4
         run: node scripts/run-e2e.cjs test/e2e/preview-perf.spec.ts test/e2e/io-worker.spec.ts
@@ -151,6 +168,39 @@ jobs:
             test-results/
             playwright-report/
           if-no-files-found: ignore
+
+      - name: Compare PR 112 preview waits under 4x CPU throttle
+        if: "!cancelled() && (steps.throttled-e2e.outcome == 'success' || steps.throttled-e2e.outcome == 'failure') && github.event_name == 'push' && github.ref == 'refs/heads/feature/sidebar-e2e-load-flake'"
+        shell: bash
+        env:
+          MDEDITOR_CPU_THROTTLE: 4
+        run: |
+          echo "CI event: $GITHUB_EVENT_NAME; ref: $GITHUB_REF; event SHA: $GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          control=8265cae1c3d46c3de4c124907c1012ddb83a7cc4
+          candidate=d873729283538a9613d65e436150ae370e217c42
+          file=test/e2e/preview-perf.spec.ts
+          # A depth-one checkout includes the candidate source; fetch its two known ancestors.
+          git fetch --deepen=2 origin "$GITHUB_SHA"
+          test "$(git diff --name-only "$control" "$candidate")" = "$file"
+          test "$(git diff --name-only "$candidate" "$GITHUB_SHA")" = .github/workflows/ci.yml
+          trap 'git restore --source=HEAD -- "$file"' EXIT
+          control_status=0
+          candidate_status=0
+          for revision in "$control" "$candidate"; do
+            git restore --source="$revision" -- "$file"
+            echo "AC-PERF-09 revision: $revision; CPU throttle: $MDEDITOR_CPU_THROTTLE"
+            status=0
+            node scripts/run-e2e.cjs "$file" --grep AC-PERF-09 || status=$?
+            echo "AC-PERF-09 revision: $revision; exit code: $status"
+            if [[ "$revision" == "$control" ]]; then
+              control_status=$status
+            else
+              candidate_status=$status
+            fi
+          done
+          echo "AC-PERF-09 A/B exits: control=$control_status candidate=$candidate_status"
+          exit "$candidate_status"
 
   package-linux:
     name: Package and smoke-test Linux
