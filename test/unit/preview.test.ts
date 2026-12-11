@@ -7,6 +7,7 @@ import {
   blockLine,
   wireRenderWorker,
 } from "../../src/renderer/features/preview/preview";
+import { rewriteAssetUrls } from "../../src/renderer/features/preview/rewriteAssets";
 import { RenderScheduler } from "../../src/renderer/features/preview/renderScheduler";
 
 interface FakeWorker {
@@ -18,7 +19,7 @@ interface FakeWorker {
 interface WiringOptions {
   preview?: HTMLElement;
   version?: { docId: string; epoch: number; version: number };
-  rewriteHtml?: (html: string) => string;
+  rewritePreviewAssets?: (fragment: DocumentFragment) => void;
   now?: () => number;
 }
 
@@ -33,7 +34,7 @@ function wiring(options: WiringOptions = {}) {
   const showStatus = vi.fn();
   const showError = vi.fn();
   const onResync = vi.fn();
-  const rewriteHtml = options.rewriteHtml ?? ((html: string) => html);
+  const rewritePreviewAssets = options.rewritePreviewAssets ?? (() => undefined);
   const documents = wireRenderWorker(worker, {
     scheduler,
     preview,
@@ -41,10 +42,10 @@ function wiring(options: WiringOptions = {}) {
     showError,
     currentVersion: () => options.version ?? { docId: "doc", epoch: 1, version: 1 },
     onResync,
-    rewriteHtml,
+    rewritePreviewAssets,
     now: options.now ?? (() => 0),
   });
-  return { worker, preview, showStatus, showError, onResync, rewriteHtml, documents };
+  return { worker, preview, showStatus, showError, onResync, rewritePreviewAssets, documents };
 }
 
 function send(worker: FakeWorker, response: RenderResponse): void {
@@ -56,6 +57,34 @@ function blocks(preview: HTMLElement): HTMLElement[] {
 }
 
 describe("preview render flow", () => {
+  it("inserts sanitized preview blocks without reparsing HTML", () => {
+    const { worker, preview } = wiring();
+    const setHtml = vi.spyOn(Element.prototype, "innerHTML", "set");
+    try {
+      send(worker, {
+        id: 1,
+        docId: "doc",
+        epoch: 1,
+        version: 1,
+        ok: true,
+        mode: "append",
+        fillToken: 1,
+        blocks: [{
+          id: "block",
+          startLine: 0,
+          endLine: 1,
+          html: '<p>Preview <strong>text</strong><img src="images/a.png" onerror="bad()"></p>',
+        }],
+        complete: true,
+      });
+      const [block] = blocks(preview);
+      expect(block?.innerHTML).toBe('<p>Preview <strong>text</strong><img src="images/a.png"></p>');
+      expect(setHtml).not.toHaveBeenCalled();
+    } finally {
+      setHtml.mockRestore();
+    }
+  });
+
   it("AC-PERF-10: a slow clock applies one block in each task", () => {
     vi.useFakeTimers();
     const frames: FrameRequestCallback[] = [];
@@ -66,9 +95,8 @@ describe("preview render flow", () => {
     let currentTime = 0;
     const { worker, preview } = wiring({
       now: () => currentTime,
-      rewriteHtml: (html) => {
+      rewritePreviewAssets: () => {
         currentTime += 4;
-        return html;
       },
     });
     const renderedBlocks = Array.from({ length: 3 }, (_, index) => ({
@@ -151,9 +179,8 @@ describe("preview render flow", () => {
     let currentTime = 0;
     const { worker, preview } = wiring({
       now: () => currentTime,
-      rewriteHtml: (html) => {
+      rewritePreviewAssets: () => {
         currentTime += 4;
-        return html;
       },
     });
     send(worker, {
@@ -197,9 +224,8 @@ describe("preview render flow", () => {
     let blockDuration = 0;
     const { worker, preview, documents } = wiring({
       now: () => currentTime,
-      rewriteHtml: (html) => {
+      rewritePreviewAssets: () => {
         currentTime += blockDuration;
-        return html;
       },
     });
     const documentPreview = documents.getOrCreate("doc", 1);
@@ -286,9 +312,8 @@ describe("preview render flow", () => {
     let currentTime = 0;
     const { worker, preview } = wiring({
       now: () => currentTime,
-      rewriteHtml: (html) => {
+      rewritePreviewAssets: () => {
         currentTime += 4;
-        return html;
       },
     });
     const renderedBlocks = Array.from({ length: 8 }, (_, index) => ({
@@ -331,9 +356,8 @@ describe("preview render flow", () => {
     const { worker, preview } = wiring({
       version,
       now: () => currentTime,
-      rewriteHtml: (html) => {
+      rewritePreviewAssets: () => {
         currentTime += 4;
-        return html;
       },
     });
     const renderedBlocks = Array.from({ length: 12 }, (_, index) => ({
@@ -383,9 +407,8 @@ describe("preview render flow", () => {
     const { worker, preview } = wiring({
       version,
       now: () => currentTime,
-      rewriteHtml: (html) => {
+      rewritePreviewAssets: () => {
         currentTime += 4;
-        return html;
       },
     });
     const renderedBlocks = Array.from({ length: 8 }, (_, index) => ({
@@ -433,9 +456,8 @@ describe("preview render flow", () => {
     const { worker, preview } = wiring({
       version,
       now: () => currentTime,
-      rewriteHtml: (html) => {
+      rewritePreviewAssets: () => {
         currentTime += 4;
-        return html;
       },
     });
     const renderedBlocks = Array.from({ length: 12 }, (_, index) => ({
@@ -851,10 +873,12 @@ describe("preview render flow", () => {
     expect(onResync).toHaveBeenCalledWith(current);
   });
 
-  it("AC-SEC-16: sanitises before rewriting and applies the rewritten HTML", () => {
-    const rewriteHtml = vi.fn((html: string) =>
-      html.replace('src="pic.png"', 'src="doc-asset://1/grant/pic.png"'));
-    const { worker, preview } = wiring({ rewriteHtml });
+  it("AC-SEC-16: sanitises before rewriting and inserts the rewritten DOM", () => {
+    const rewritePreviewAssets = (fragment: DocumentFragment): void => {
+      expect(fragment.querySelector("img")?.hasAttribute("onerror")).toBe(false);
+      rewriteAssetUrls(fragment, { windowId: 1, grant: "grant" });
+    };
+    const { worker, preview } = wiring({ rewritePreviewAssets });
 
     send(worker, {
       id: 1,
@@ -867,15 +891,15 @@ describe("preview render flow", () => {
         id: "b1",
         startLine: 0,
         endLine: 1,
-        html: '<img src="pic.png" onerror="bad()">',
+        html: '<p>Picture <img src="pic.png" srcset="small.png 1x, https://example.com/large.png 2x" onerror="bad()"></p>',
       }],
       complete: true,
     });
 
-    const rewrittenInput = rewriteHtml.mock.calls[0]?.[0] ?? "";
-    expect(rewrittenInput).not.toContain("onerror");
-    expect(preview.querySelector("img")?.getAttribute("src"))
-      .toBe("doc-asset://1/grant/pic.png");
+    expect(blocks(preview)[0]?.innerHTML).toBe(
+      '<p>Picture <img src="doc-asset://1/grant/pic.png" ' +
+      'srcset="doc-asset://1/grant/small.png 1x, https://example.com/large.png 2x"></p>',
+    );
   });
 
   it("AC-R1-06: a failed render keeps the last good preview and the next success replaces it", () => {

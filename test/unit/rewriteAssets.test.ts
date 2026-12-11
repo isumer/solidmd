@@ -1,12 +1,18 @@
+// @vitest-environment jsdom
+
 import { describe, expect, it } from "vitest";
 
-import {
-  rewriteAssets,
-  rewriteAssetUrls,
-} from "../../src/renderer/features/preview/rewriteAssets";
+import { rewriteAssetUrls, type AssetRewriteContext } from "../../src/renderer/features/preview/rewriteAssets";
 
 const context = { windowId: 7, grant: "Grant-Handle_1" };
 const prefix = "doc-asset://7/Grant-Handle_1/";
+
+function rewrite(html: string, context: AssetRewriteContext): string {
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  rewriteAssetUrls(template.content, context);
+  return template.innerHTML;
+}
 
 describe("document asset rewriting", () => {
   it.each([
@@ -92,8 +98,8 @@ describe("document asset rewriting", () => {
     },
     {
       name: "an image element name prefix",
-      html: '<image src="pic.png">',
-      expected: '<image src="pic.png">',
+      html: '<svg><image href="pic.png"></image></svg>',
+      expected: '<svg><image href="pic.png"></image></svg>',
     },
     {
       name: "an attribute whose name ends in src",
@@ -101,15 +107,16 @@ describe("document asset rewriting", () => {
       expected: `<img data-src="pic.png" src="${prefix}pic.png">`,
     },
   ])("AC-SEC-16: rewrites $name", ({ html, expected }) => {
-    expect(rewriteAssetUrls(html, context)).toBe(expected);
-    expect(rewriteAssets(html, context)).toBe(expected);
+    const template = document.createElement("template");
+    template.innerHTML = expected;
+    expect(rewrite(html, context)).toBe(template.innerHTML);
   });
 
   it("AC-SEC-16: rewrites a mixed srcset and leaves absolute candidates alone", () => {
     const html = '<img srcset="one.png 1x, https://example.com/two.png 2x, ' +
       "data:image/png;base64,AAAA 3x, four.png 4x" + '">';
 
-    expect(rewriteAssetUrls(html, context)).toBe(
+    expect(rewrite(html, context)).toBe(
       `<img srcset="${prefix}one.png 1x, https://example.com/two.png 2x, ` +
       `data:image/png;base64,AAAA 3x, ${prefix}four.png 4x">`,
     );
@@ -118,13 +125,13 @@ describe("document asset rewriting", () => {
   it("AC-SEC-16: leaves a srcset with no relative candidate byte-identical", () => {
     const html = '<img srcset="  https://example.com/a.png 1x ,  data:,b 2x ">';
 
-    expect(rewriteAssetUrls(html, context)).toBe(html);
+    expect(rewrite(html, context)).toBe(html);
   });
 
   it("AC-SEC-16: handles comma-separated srcset candidates with no descriptors", () => {
     const html = '<img srcset="one.png, two.png 2x">';
 
-    expect(rewriteAssetUrls(html, context)).toBe(
+    expect(rewrite(html, context)).toBe(
       `<img srcset="${prefix}one.png, ${prefix}two.png 2x">`,
     );
   });
@@ -132,14 +139,14 @@ describe("document asset rewriting", () => {
   it("AC-SEC-16: leaves HTML without an image untouched", () => {
     const html = "<h1>Title</h1><p>No images</p>";
 
-    expect(rewriteAssetUrls(html, context)).toBe(html);
+    expect(rewrite(html, context)).toBe(html);
   });
 
   it("AC-SEC-16: renders relative images unchanged when there is no grant", () => {
     const html = '<img src="images/pic.png" srcset="images/pic.png 2x">';
 
-    expect(rewriteAssetUrls(html, { windowId: 7, grant: null })).toBe(html);
-    expect(rewriteAssetUrls(html, { windowId: null, grant: "grant" })).toBe(html);
-    expect(rewriteAssetUrls(html, { windowId: 7, grant: "" })).toBe(html);
+    expect(rewrite(html, { windowId: 7, grant: null })).toBe(html);
+    expect(rewrite(html, { windowId: null, grant: "grant" })).toBe(html);
+    expect(rewrite(html, { windowId: 7, grant: "" })).toBe(html);
   });
 });

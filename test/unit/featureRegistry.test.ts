@@ -107,15 +107,15 @@ async function createHarness(active = true, present = true, missingTree = false)
 }
 
 describe("renderer feature registry", () => {
-  it("composes each feature extension and HTML rewrite", async () => {
-    const { featureEditorExtensions, rewriteFeatureHtml } = await import(
+  it("composes each feature extension and asset rewrite", async () => {
+    const { featureEditorExtensions, rewriteFeatureAssets } = await import(
       "../../src/renderer/features/registry"
     );
     expect(featureEditorExtensions.length).toBeGreaterThan(0);
-    expect(rewriteFeatureHtml('<img src="asset.png">', {
-      grant: "Grant_1",
-      windowId: 7,
-    })).toBe('<img src="doc-asset://7/Grant_1/asset.png">');
+    const template = document.createElement("template");
+    template.innerHTML = '<img src="asset.png">';
+    rewriteFeatureAssets(template.content, { grant: "Grant_1", windowId: 7 });
+    expect(template.innerHTML).toBe('<img src="doc-asset://7/Grant_1/asset.png">');
   });
 
   it("forwards lifecycle events to each registered feature", async () => {

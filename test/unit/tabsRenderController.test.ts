@@ -71,7 +71,7 @@ async function controller(current: () => DocumentRecord | null) {
     current,
     preview,
     restartMessage: "restarted",
-    rewriteHtml: (html) => html,
+    rewritePreviewAssets: () => undefined,
     showError,
     showStatus: vi.fn(),
     workerUrl: new URL("https://example.test/worker.js"),

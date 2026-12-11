@@ -18,7 +18,7 @@ import {
   recordShiftTable,
   resetLayout,
 } from "./previewDocuments";
-import { sanitizeRenderedHtml } from "./sanitize";
+import { sanitizeRenderedFragment } from "./sanitize";
 
 export { PreviewDocuments } from "./previewDocuments";
 export { blockLine } from "./previewDocuments";
@@ -36,7 +36,7 @@ interface RenderWorkerWiring {
   showError(message?: string): void;
   currentVersion(): ReplicatedVersion;
   onResync(response: RenderResync): void;
-  rewriteHtml(html: string): string;
+  rewritePreviewAssets(fragment: DocumentFragment): void;
   now?: () => number;
 }
 
@@ -108,7 +108,9 @@ function updateBlock(
   element.dataset["line"] = String(block.startLine);
   element.dataset["version"] = String(version);
   recordShiftTable(element, wiring.preview, shifts);
-  element.innerHTML = wiring.rewriteHtml(sanitizeRenderedHtml(block.html));
+  const fragment = sanitizeRenderedFragment(block.html);
+  wiring.rewritePreviewAssets(fragment);
+  element.replaceChildren(fragment);
 }
 
 function appendBlocks(

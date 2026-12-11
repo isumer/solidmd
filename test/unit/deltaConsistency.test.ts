@@ -185,7 +185,7 @@ function runSeed(seed: number): SeedStats {
       resyncs += 1;
       attachCurrent();
     },
-    rewriteHtml: (html) => html,
+    rewritePreviewAssets: () => undefined,
   });
 
   // Observe which render requests the real wiring actually applied: a resync

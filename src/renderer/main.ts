@@ -35,7 +35,7 @@ import { beginStartup } from "./features/background/startup";
 import {
   featureEditorExtensions,
   installFeatures,
-  rewriteFeatureHtml,
+  rewriteFeatureAssets,
 } from "./features/registry";
 import renderWorkerUrl from "./workers/render/render.worker.ts?worker&url";
 import {
@@ -123,7 +123,7 @@ const renderController = new RenderController({
   current: () => activeDocument,
   preview,
   restartMessage: formatMessage("preview.workerRestarted", {}),
-  rewriteHtml: (html) => rewriteFeatureHtml(html, {
+  rewritePreviewAssets: (fragment) => rewriteFeatureAssets(fragment, {
     windowId,
     grant: activeDocument?.grant ?? null,
   }),
