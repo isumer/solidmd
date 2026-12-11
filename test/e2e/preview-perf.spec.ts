@@ -484,16 +484,36 @@ async function previewDiagnostics(page: Page): Promise<string> {
     const measures = performance.getEntriesByType("measure")
       .filter(({ name }) => name.startsWith("preview-"));
     const scroll = (window as unknown as { __scrollProbe?: ScrollProbe }).__scrollProbe;
+    const layoutMs: number[] = [];
+    if (PerformanceObserver.supportedEntryTypes.includes("long-animation-frame")) {
+      const observer = new PerformanceObserver(() => undefined);
+      observer.observe({ type: "long-animation-frame", buffered: true });
+      for (const entry of observer.takeRecords().slice(-64)) {
+        const frame = entry as PerformanceEntry & { styleAndLayoutStart: number };
+        if (frame.styleAndLayoutStart > 0) {
+          layoutMs.push(frame.startTime + frame.duration - frame.styleAndLayoutStart);
+        }
+      }
+      observer.disconnect();
+    }
     return {
+      layoutMs,
       renderComplete: preview?.dataset["renderComplete"],
       blocks: preview?.querySelectorAll(".preview-block").length,
-      measures: measures.slice(-100).map(({ name, startTime, duration }) => ({
+      measures: measures.slice(-256).map(({ name, startTime, duration }) => ({
         name, startTime, duration,
       })),
       scroll,
     };
   });
-  console.log(`AC-PERF-09 phase summary: ${JSON.stringify({ worker, blocks: renderer.blocks, complete: renderer.renderComplete })}`);
+  const batches = renderer.measures.filter(({ name }) => name === "preview-batch-apply");
+  const timings = ["preview-batch-apply", "preview-batch-display", "preview-batch-ack", "preview-complete"]
+    .map((name) => {
+      const samples = renderer.measures.filter((entry) => entry.name === name)
+        .map(({ duration }) => duration);
+      return { name, samples: samples.length, p95Ms: percentile(samples, 0.95), maxMs: percentile(samples, 1) };
+    });
+  console.log(`AC-PERF-09 phase summary: ${JSON.stringify({ worker, sampledBatches: batches.length, timings, layout: { samples: renderer.layoutMs.length, p95Ms: percentile(renderer.layoutMs, 0.95), maxMs: percentile(renderer.layoutMs, 1) }, blocks: renderer.blocks, complete: renderer.renderComplete })}`);
   return JSON.stringify({ ...renderer, worker });
 }
 

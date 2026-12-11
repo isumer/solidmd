@@ -340,8 +340,12 @@ function requestNextFill(
   renderWorker: RenderWorkerEvents,
   response: RenderResult & { ok: true; mode: "append" },
   deferToTask: boolean,
+  ackStartedAt: number | undefined,
 ): void {
   const postFillReady = (): void => {
+    if (ackStartedAt !== undefined) {
+      performance.measure("preview-batch-ack", { start: ackStartedAt });
+    }
     renderWorker.postMessage({
       op: "fill-ready",
       docId: response.docId,
@@ -379,6 +383,8 @@ export function wireRenderWorker(
   } | null = null;
   const queuedResponses: RenderResponse[] = [];
   let queuedResponseTimer = 0;
+  let measuredBatches = 0;
+  let previewStartedAt: number | undefined;
 
   function scheduleQueuedResponse(): void {
     if (queuedResponses.length === 0 || queuedResponseTimer !== 0) {
@@ -416,6 +422,10 @@ export function wireRenderWorker(
     performance.clearMarks("preview-apply-start");
     performance.clearMarks("preview-apply-end");
     performance.mark("preview-apply-start");
+    const startedAt = performance.now();
+    if (response.ok && response.mode === "replace") {
+      previewStartedAt = startedAt;
+    }
     const documentPreview = previews.getOrCreate(response.docId, response.epoch);
     const documentWiring = { ...wiring, preview: documentPreview.container };
     const applied = applyRenderResult(
@@ -428,8 +438,22 @@ export function wireRenderWorker(
     );
     performance.mark("preview-apply-end");
     if (applied.accepted && response.ok) {
+      const appliedAt = performance.now();
       documentPreview.version = response.version;
       previews.display(documentPreview);
+      const displayedAt = performance.now();
+      const measureBatch = previewStartedAt !== undefined && measuredBatches < 64;
+      if (response.mode === "append" && measureBatch) {
+        measuredBatches += 1;
+        performance.measure("preview-batch-apply", { start: startedAt, end: appliedAt });
+        performance.measure("preview-batch-display", { start: appliedAt, end: displayedAt });
+      }
+      if (previewStartedAt !== undefined && response.complete &&
+        documentPreview.container.dataset["renderComplete"] === "true") {
+        performance.clearMeasures("preview-complete");
+        performance.measure("preview-complete", { start: previewStartedAt, end: displayedAt });
+        previewStartedAt = undefined;
+      }
       shown = {
         docId: response.docId,
         epoch: response.epoch,
@@ -441,6 +465,7 @@ export function wireRenderWorker(
           renderWorker,
           response,
           documentPreview.elements.size <= DEFERRED_FILL_BLOCK_LIMIT,
+          measureBatch ? displayedAt : undefined,
         );
       }
     }
