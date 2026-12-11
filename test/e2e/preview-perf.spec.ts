@@ -470,20 +470,31 @@ async function expectSmoothScroll(page: Page, label: string): Promise<void> {
 const AC_PERF_09_MAC_SKIP = "AC-PERF-09 is skipped on the macOS CI VM until a real-Mac measurement (PR #9)";
 
 async function previewDiagnostics(page: Page): Promise<string> {
-  return page.evaluate(() => {
+  const worker = await Promise.all(page.workers().map((item) => item.evaluate(() => {
+    const durations = performance.getEntriesByName("preview-worker-fill", "measure")
+      .map(({ duration }) => duration);
+    return {
+      batches: durations.length,
+      totalMs: durations.reduce((total, duration) => total + duration, 0),
+      maxMs: durations.reduce((max, duration) => Math.max(max, duration), 0),
+    };
+  })));
+  const renderer = await page.evaluate(() => {
     const preview = document.querySelector<HTMLElement>("#preview");
     const measures = performance.getEntriesByType("measure")
       .filter(({ name }) => name.startsWith("preview-"));
     const scroll = (window as unknown as { __scrollProbe?: ScrollProbe }).__scrollProbe;
-    return JSON.stringify({
+    return {
       renderComplete: preview?.dataset["renderComplete"],
       blocks: preview?.querySelectorAll(".preview-block").length,
       measures: measures.slice(-100).map(({ name, startTime, duration }) => ({
         name, startTime, duration,
       })),
       scroll,
-    });
+    };
   });
+  console.log(`AC-PERF-09 phase summary: ${JSON.stringify({ worker, blocks: renderer.blocks, complete: renderer.renderComplete })}`);
+  return JSON.stringify({ ...renderer, worker });
 }
 
 test("AC-PERF-09: fling-scrolling the 500 KB preview has no frame over 32 ms", {

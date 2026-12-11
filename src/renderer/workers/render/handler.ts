@@ -270,7 +270,9 @@ export class RenderWorkerHandler {
     }
     cache.fillTimer = undefined;
     try {
+      const started = performance.now();
       const batch = cache.state.fill();
+      performance.measure("preview-worker-fill", { start: started, end: performance.now() });
       this.postResponse({
         id: request.id,
         docId: request.docId,

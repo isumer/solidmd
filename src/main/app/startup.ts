@@ -272,6 +272,7 @@ export async function initializeApplication(
   applicationReady: () => void,
   checkForUpdates: () => void,
 ): Promise<void> {
+  performance.mark("solidmd-startup-initialize");
   const dataDirectory = await detectDataDirectory({
     executablePath: process.execPath,
     defaultUserData: app.getPath("userData"),
@@ -289,7 +290,9 @@ export async function initializeApplication(
     userFileArguments(process.argv),
     process.cwd(),
   );
+  performance.mark("solidmd-startup-before-ready");
   await app.whenReady();
+  performance.mark("solidmd-startup-ready");
   applicationReady();
   // The renderer loads in its own process, so the window starts first and the
   // menu is built while it loads. OpenRequests runs its operations in order,

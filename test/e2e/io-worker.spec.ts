@@ -134,7 +134,13 @@ test("an argv file is editable within the cold-start budget", {
 
     expect(elapsed).toBeLessThan(2_000);
   } finally {
-    const body = JSON.stringify(checkpoints);
+    const main = await application.evaluate(() => ({
+      timeOrigin: performance.timeOrigin,
+      marks: performance.getEntriesByType("mark")
+        .filter(({ name }) => name.startsWith("solidmd-startup-"))
+        .map(({ name, startTime }) => ({ name, startTime })),
+    }));
+    const body = JSON.stringify({ ...checkpoints, main });
     console.log(`AC-PERF-03 startup phases (ms): ${body}`);
     await testInfo.attach("startup-phases", { body, contentType: "application/json" });
     await closeEditor(application, page);
