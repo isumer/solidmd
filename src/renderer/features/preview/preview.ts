@@ -113,6 +113,10 @@ function updateBlock(
   element.replaceChildren(fragment);
 }
 
+const previewProfile = {
+  blocks: 0, slices: 0, domMs: 0, acks: 0, ackWaitMs: 0, frames: 0, frameWaitMs: 0,
+};
+
 function appendBlocks(
   blocks: readonly RenderBlock[],
   version: number,
@@ -140,6 +144,12 @@ function appendBlocks(
     performance.measure("preview-append", { start, end: performance.now() });
   }
   appendMeasureCount = (appendMeasureCount + 1) % APPEND_MEASURE_INTERVAL;
+  previewProfile.blocks += appendedBlockCount;
+  previewProfile.slices += 1;
+  previewProfile.domMs += performance.now() - start;
+  if (previewProfile.blocks % 2048 < appendedBlockCount) {
+    console.info(`PR112 preview profile ${JSON.stringify(previewProfile)}`);
+  }
   return appendedBlockCount;
 }
 
@@ -343,7 +353,10 @@ function requestNextFill(
   response: RenderResult & { ok: true; mode: "append" },
   deferToTask: boolean,
 ): void {
+  const queuedAt = performance.now();
   const postFillReady = (): void => {
+    previewProfile.acks += 1;
+    previewProfile.ackWaitMs += performance.now() - queuedAt;
     renderWorker.postMessage({
       op: "fill-ready",
       docId: response.docId,
@@ -402,7 +415,10 @@ export function wireRenderWorker(
     waitForFrame: boolean,
   ): void => {
     if (waitForFrame) {
+      const queuedAt = performance.now();
       pending.frame = requestAnimationFrame(() => {
+        previewProfile.frames += 1;
+        previewProfile.frameWaitMs += performance.now() - queuedAt;
         pending.timer = window.setTimeout(flushAppend, 0);
       });
       return;

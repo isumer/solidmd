@@ -71,6 +71,7 @@ jobs:
         if: runner.os == 'Linux'
         run: npm run check:coverage
       - name: Build the app for end-to-end tests
+        id: test-build
         run: npm run build
       - name: Run performance end-to-end tests
         env:
@@ -110,6 +111,24 @@ jobs:
           name: coverage-${{ matrix.os }}
           path: coverage/
           if-no-files-found: ignore
+
+      - name: Run full verification on the clean PR 112 control
+        if: "!cancelled() && steps.test-build.outcome == 'success' && runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/feature/sidebar-e2e-load-flake'"
+        shell: bash
+        run: |
+          echo "CI event: $GITHUB_EVENT_NAME; ref: $GITHUB_REF; event SHA: $GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          target=f0349d62e516c8290c0914c93fbe56ec0b15cc52
+          git fetch --deepen=2 origin "$GITHUB_SHA"
+          git switch --detach "$target"
+          actual=$(git rev-parse HEAD)
+          echo "Verify checkout SHA: $actual"
+          test "$actual" = "$target"
+          test -z "$(git status --porcelain)"
+          status=0
+          npm run verify || status=$?
+          echo "npm run verify exit code: $status"
+          exit "$status"
 
   perf-throttled:
     name: Performance with 4x CPU throttle

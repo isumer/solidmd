@@ -494,6 +494,10 @@ test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
   test.skip(process.platform === "darwin", AC_PERF_09_MAC_SKIP);
   const firstLine = (await fs.readFile(large20, "utf8")).split("\n")[0] ?? "";
   const { application, page } = await launchEditor(large20);
+  page.on("console", (message) => {
+    const line = message.text();
+    if (line.startsWith("PR112 preview profile ")) console.log(line);
+  });
   try {
     const started = Date.now();
     await openPreview(page, firstLine);
