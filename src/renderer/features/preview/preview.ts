@@ -50,6 +50,9 @@ const SECTION_PAGE_LIMIT = 5;
 const APPEND_TASK_BUDGET_MS = 4;
 const APPEND_MEASURE_INTERVAL = 64;
 let appendMeasureCount = 0;
+const previewDomPhases = { blocks: 0, sanitizeMs: 0, rewriteMs: 0, insertMs: 0 };
+const previewFillPhases = { slices: 0, domMs: 0, acks: 0, ackWaitMs: 0, roundTrips: 0, roundTripMs: 0 };
+let previewAckAt: number | undefined;
 // Worker fills have at most eight blocks; only the larger initial batch is
 // frame-paced.
 const APPEND_FRAME_BLOCK_THRESHOLD = 8;
@@ -108,7 +111,16 @@ function updateBlock(
   element.dataset["line"] = String(block.startLine);
   element.dataset["version"] = String(version);
   recordShiftTable(element, wiring.preview, shifts);
-  element.innerHTML = wiring.rewriteHtml(sanitizeRenderedHtml(block.html));
+  const started = performance.now();
+  const sanitized = sanitizeRenderedHtml(block.html);
+  const sanitizedAt = performance.now();
+  const rewritten = wiring.rewriteHtml(sanitized);
+  const rewrittenAt = performance.now();
+  element.innerHTML = rewritten;
+  previewDomPhases.blocks += 1;
+  previewDomPhases.sanitizeMs += sanitizedAt - started;
+  previewDomPhases.rewriteMs += rewrittenAt - sanitizedAt;
+  previewDomPhases.insertMs += performance.now() - rewrittenAt;
 }
 
 function appendBlocks(
@@ -138,6 +150,12 @@ function appendBlocks(
     performance.measure("preview-append", { start, end: performance.now() });
   }
   appendMeasureCount = (appendMeasureCount + 1) % APPEND_MEASURE_INTERVAL;
+  previewFillPhases.slices += 1;
+  previewFillPhases.domMs += performance.now() - start;
+  if (previewDomPhases.blocks % 2048 < appendedBlockCount) {
+    performance.clearMarks("preview-fill-phases");
+    performance.mark("preview-fill-phases", { detail: { ...previewDomPhases, ...previewFillPhases } });
+  }
   return appendedBlockCount;
 }
 
@@ -234,11 +252,18 @@ function patchBlocks(
   layout: BlockLayout,
 ): void {
   const start = performance.now();
+  const before = { ...previewDomPhases };
   removeBlocks(removed, elements, layout);
   for (const patch of blocks) {
     insertPatch(patch, version, shifts, wiring, elements, layout);
   }
   performance.measure("preview-patch", { start, end: performance.now() });
+  performance.mark("preview-patch-phases", { detail: {
+    blocks: previewDomPhases.blocks - before.blocks,
+    sanitizeMs: previewDomPhases.sanitizeMs - before.sanitizeMs,
+    rewriteMs: previewDomPhases.rewriteMs - before.rewriteMs,
+    insertMs: previewDomPhases.insertMs - before.insertMs,
+  } });
 }
 
 function applyBlocks(
@@ -341,7 +366,11 @@ function requestNextFill(
   response: RenderResult & { ok: true; mode: "append" },
   deferToTask: boolean,
 ): void {
+  const queuedAt = performance.now();
   const postFillReady = (): void => {
+    previewAckAt = performance.now();
+    previewFillPhases.acks += 1;
+    previewFillPhases.ackWaitMs += previewAckAt - queuedAt;
     renderWorker.postMessage({
       op: "fill-ready",
       docId: response.docId,
@@ -503,6 +532,11 @@ export function wireRenderWorker(
       return;
     }
     if (response.ok && response.mode === "append") {
+      if (previewAckAt !== undefined) {
+        previewFillPhases.roundTrips += 1;
+        previewFillPhases.roundTripMs += performance.now() - previewAckAt;
+        previewAckAt = undefined;
+      }
       const applied = applyAccepted(response, true);
       if (!applied.accepted ||
         applied.appliedBlockCount === response.blocks.length) {

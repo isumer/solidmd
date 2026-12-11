@@ -367,6 +367,11 @@ test("AC-PERF-08: one keystroke patches only the changed block under 8 ms p95", 
     const before = await preview.locator(".preview-block").allTextContents();
     const samples = await measureKeystrokes(page, "preview-patch");
     report("AC-PERF-08 preview-patch", samples);
+    const phases = await page.evaluate(() => performance
+      .getEntriesByName("preview-patch-phases", "mark")
+      .slice(-30)
+      .map((entry) => (entry as PerformanceMark).detail as unknown));
+    console.log(`AC-PERF-08 patch phases: ${JSON.stringify(phases)}`);
     const after = await preview.locator(".preview-block").allTextContents();
     const changed = after.map((text, index) => text === before[index]);
 
@@ -504,7 +509,14 @@ test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
     console.log(`AC-PERF-09 20MB render complete after ${String(Date.now() - started)}ms`);
     await expectSmoothScroll(page, "AC-PERF-09 20MB scroll");
   } finally {
-    await closeEditor(application, page);
+    try {
+      const phases = await page.evaluate(() => (performance
+        .getEntriesByName("preview-fill-phases", "mark")
+        .at(-1) as PerformanceMark | undefined)?.detail as unknown);
+      console.log(`AC-PERF-09 20MB candidate phases: ${JSON.stringify(phases)}`);
+    } finally {
+      await closeEditor(application, page);
+    }
   }
 });
 
