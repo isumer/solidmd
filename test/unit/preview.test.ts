@@ -234,9 +234,7 @@ describe("preview render flow", () => {
     vi.runOnlyPendingTimers();
     expect(blocks(preview).map((block) => block.dataset["blockId"]))
       .toEqual(["new-1", "new-2", "new-3"]);
-    expect(frames).toHaveLength(1);
-    expect(worker.postMessage).not.toHaveBeenCalled();
-    frames[0]?.(16);
+    expect(frames).toHaveLength(0);
     expect(worker.postMessage).toHaveBeenCalledExactlyOnceWith({
       op: "fill-ready", docId: "doc", epoch: 1, version: 1, token: 5,
     });
@@ -653,6 +651,42 @@ describe("preview render flow", () => {
     });
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it("AC-PERF-09: requests the next background fill without waiting for a frame", () => {
+    vi.useFakeTimers();
+    const frame = vi.fn(() => 1);
+    vi.stubGlobal("requestAnimationFrame", frame);
+    try {
+      const { worker, preview } = wiring();
+      const renderedBlocks = Array.from({ length: 512 }, (_, index) => ({
+        id: `b${String(index)}`,
+        startLine: index,
+        endLine: index + 1,
+        html: "<p>text</p>",
+      }));
+      send(worker, {
+        id: 1, docId: "doc", epoch: 1, version: 1, ok: true,
+        mode: "replace", blocks: renderedBlocks, complete: false,
+      });
+      frame.mockClear();
+
+      send(worker, {
+        id: 2, docId: "doc", epoch: 1, version: 1, ok: true,
+        mode: "append",
+        blocks: [{ id: "last", startLine: 512, endLine: 513, html: "<p>last</p>" }],
+        fillToken: 4, complete: false,
+      });
+
+      expect(blocks(preview)).toHaveLength(513);
+      expect(frame).not.toHaveBeenCalled();
+      expect(worker.postMessage).toHaveBeenCalledWith({
+        op: "fill-ready", docId: "doc", epoch: 1, version: 1, token: 4,
+      });
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("AC-PERF-09: limits each visibility section to 100 preview blocks", () => {

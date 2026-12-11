@@ -469,74 +469,20 @@ async function expectSmoothScroll(page: Page, label: string): Promise<void> {
 // See docs/acceptance/PERF-response-time.md: macOS waits for a real-Mac measurement.
 const AC_PERF_09_MAC_SKIP = "AC-PERF-09 is skipped on the macOS CI VM until a real-Mac measurement (PR #9)";
 
-async function previewDiagnostics(page: Page): Promise<string> {
-  const worker = await Promise.all(page.workers().map((item) => item.evaluate(() => {
-    return (performance as Performance & { solidmdFillPhases?: Record<string, number> })
-      .solidmdFillPhases;
-  })));
-  const renderer = await page.evaluate(() => {
-    const preview = document.querySelector<HTMLElement>("#preview");
-    const measures = performance.getEntriesByType("measure")
-      .filter(({ name }) => name.startsWith("preview-"));
-    const scroll = (window as unknown as { __scrollProbe?: ScrollProbe }).__scrollProbe;
-    const layoutMs: number[] = [];
-    if (PerformanceObserver.supportedEntryTypes.includes("long-animation-frame")) {
-      const observer = new PerformanceObserver(() => undefined);
-      observer.observe({ type: "long-animation-frame", buffered: true });
-      for (const entry of observer.takeRecords().slice(-64)) {
-        const frame = entry as PerformanceEntry & { styleAndLayoutStart: number };
-        if (frame.styleAndLayoutStart > 0) {
-          layoutMs.push(frame.startTime + frame.duration - frame.styleAndLayoutStart);
-        }
-      }
-      observer.disconnect();
-    }
-    return {
-      layoutMs,
-      fillPhases: (performance as Performance & {
-        solidmdFillPhases?: Record<string, number | null>;
-      }).solidmdFillPhases,
-      renderComplete: preview?.dataset["renderComplete"],
-      blocks: preview?.querySelectorAll(".preview-block").length,
-      measures: measures.slice(-256).map(({ name, startTime, duration }) => ({
-        name, startTime, duration,
-      })),
-      scroll,
-    };
-  });
-  const batches = renderer.measures.filter(({ name }) => name === "preview-batch-apply");
-  const timings = ["preview-batch-apply", "preview-batch-display", "preview-batch-ack", "preview-complete"]
-    .map((name) => {
-      const samples = renderer.measures.filter((entry) => entry.name === name)
-        .map(({ duration }) => duration);
-      return { name, samples: samples.length, p95Ms: percentile(samples, 0.95), maxMs: percentile(samples, 1) };
-    });
-  console.log(`AC-PERF-09 phase summary: ${JSON.stringify({ worker, fillPhases: renderer.fillPhases, sampledBatches: batches.length, timings, layout: { samples: renderer.layoutMs.length, p95Ms: percentile(renderer.layoutMs, 0.95), maxMs: percentile(renderer.layoutMs, 1) }, blocks: renderer.blocks, complete: renderer.renderComplete })}`);
-  return JSON.stringify({ ...renderer, worker });
-}
-
 test("AC-PERF-09: fling-scrolling the 500 KB preview has no frame over 32 ms", {
   tag: "@AC-PERF-09",
   annotation: { type: "AC-PERF-09" },
-}, async ({}, testInfo) => {
+}, async () => {
   test.skip(process.platform === "darwin", AC_PERF_09_MAC_SKIP);
   const { application, page } = await launchEditor(large500);
-  const started = performance.now();
-  let firstScreen: number | undefined;
-  let fill: number | undefined;
   try {
     await openPreview(page, await fs.readFile(large500, "utf8").then((text) =>
       text.split("\n")[0] ?? ""));
-    firstScreen = performance.now() - started;
     await expect.poll(() => page.getByTestId("preview").evaluate(
       (element) => (element as HTMLElement).dataset["renderComplete"],
     ), { timeout: 30_000 }).toBe("true");
-    fill = performance.now() - started;
     await expectSmoothScroll(page, "AC-PERF-09 500KB scroll");
   } finally {
-    const body = await previewDiagnostics(page);
-    console.log(`AC-PERF-09 500KB: first screen=${String(firstScreen)}ms; fill=${String(fill)}ms; elapsed=${(performance.now() - started).toFixed(1)}ms`);
-    await testInfo.attach("preview-phases", { body, contentType: "application/json" });
     await closeEditor(application, page);
   }
 });
@@ -544,25 +490,20 @@ test("AC-PERF-09: fling-scrolling the 500 KB preview has no frame over 32 ms", {
 test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
   tag: "@AC-PERF-09",
   annotation: { type: "AC-PERF-09" },
-}, async ({}, testInfo) => {
+}, async () => {
   test.skip(process.platform === "darwin", AC_PERF_09_MAC_SKIP);
   const firstLine = (await fs.readFile(large20, "utf8")).split("\n")[0] ?? "";
   const { application, page } = await launchEditor(large20);
-  const started = performance.now();
-  let firstScreen: number | undefined;
-  let fill: number | undefined;
   try {
+    const started = Date.now();
     await openPreview(page, firstLine);
-    firstScreen = performance.now() - started;
     await expect.poll(() => page.getByTestId("preview").evaluate(
       (element) => (element as HTMLElement).dataset["renderComplete"],
     ), { timeout: 360_000 }).toBe("true");
-    fill = performance.now() - started;
+    // Bounded fill batches need about 4.4 minutes for 114,567 blocks on this machine.
+    console.log(`AC-PERF-09 20MB render complete after ${String(Date.now() - started)}ms`);
     await expectSmoothScroll(page, "AC-PERF-09 20MB scroll");
   } finally {
-    const body = await previewDiagnostics(page);
-    console.log(`AC-PERF-09 20MB: first screen=${String(firstScreen)}ms; fill=${String(fill)}ms; elapsed=${(performance.now() - started).toFixed(1)}ms`);
-    await testInfo.attach("preview-phases", { body, contentType: "application/json" });
     await closeEditor(application, page);
   }
 });

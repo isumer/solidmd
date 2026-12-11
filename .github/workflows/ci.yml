@@ -76,10 +76,6 @@ jobs:
         env:
           PLAYWRIGHT_JUNIT_OUTPUT_FILE: reports/perf-e2e-junit.xml
         run: node scripts/run-e2e.cjs test/e2e/preview-perf.spec.ts test/e2e/io-worker.spec.ts
-      - name: Summarize performance phases
-        if: ${{ !cancelled() && runner.os == 'macOS' }}
-        continue-on-error: true
-        run: python3 scripts/ci-phase-summary.py
       - name: Run remaining end-to-end tests
         run: node scripts/run-e2e.cjs '^(?!.*(?:preview-perf|io-worker)\.spec\.ts$).*'
       - name: Merge end-to-end test reports
@@ -145,10 +141,6 @@ jobs:
         env:
           MDEDITOR_CPU_THROTTLE: 4
         run: node scripts/run-e2e.cjs test/e2e/preview-perf.spec.ts test/e2e/io-worker.spec.ts
-      - name: Summarize performance phases
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        run: python3 scripts/ci-phase-summary.py
       - name: Upload failure diagnostics
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

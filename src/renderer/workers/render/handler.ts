@@ -34,8 +34,6 @@ type RenderText = (source: string, env?: RenderEnvironment) => string;
 // loop between batches instead of flooding the main thread with appends. The
 // preview acknowledges each applied batch, so at most one batch is in flight.
 const FILL_DELAY_MS = 1;
-const fillPhases = { batches: 0, timerMs: 0, renderMs: 0, postMs: 0 };
-Object.assign(performance, { solidmdFillPhases: fillPhases });
 
 function applyChanges(document: Text, changes: RenderChangeSetJson): Text {
   return ChangeSet.fromJSON(changes).apply(document);
@@ -262,23 +260,17 @@ export class RenderWorkerHandler {
       return;
     }
     const token = cache.fillToken;
-    const scheduledAt = performance.now();
-    cache.fillTimer = setTimeout(() => this.fillBatch(cache, token, scheduledAt), FILL_DELAY_MS);
+    cache.fillTimer = setTimeout(() => this.fillBatch(cache, token), FILL_DELAY_MS);
   }
 
-  private fillBatch(cache: CachedRender, token: number, scheduledAt: number): void {
+  private fillBatch(cache: CachedRender, token: number): void {
     const request = cache.request;
     if (request === null || cache.fillToken !== token) {
       return;
     }
     cache.fillTimer = undefined;
     try {
-      const started = performance.now();
       const batch = cache.state.fill();
-      const renderedAt = performance.now();
-      fillPhases.batches += 1;
-      fillPhases.timerMs += started - scheduledAt;
-      fillPhases.renderMs += renderedAt - started;
       this.postResponse({
         id: request.id,
         docId: request.docId,
@@ -290,7 +282,6 @@ export class RenderWorkerHandler {
         fillToken: token,
         complete: batch.complete,
       });
-      fillPhases.postMs += performance.now() - renderedAt;
     } catch (error) {
       // The batch advanced the cursor before failing, and its blocks cannot
       // be sent; discard the cache so the next render starts from a replace.

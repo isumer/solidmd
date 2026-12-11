@@ -53,7 +53,7 @@ let appendMeasureCount = 0;
 // Worker fills have at most eight blocks; only the larger initial batch is
 // frame-paced.
 const APPEND_FRAME_BLOCK_THRESHOLD = 8;
-// Keep the first screens responsive, then avoid an extra task per fill once a
+// Keep the first screens responsive, then avoid a frame wait per fill once a
 // document has enough cached content for extended scrolling.
 const DEFERRED_FILL_BLOCK_LIMIT = 512;
 // A section also bounds the layout work when it becomes visible: 100 blocks
@@ -336,28 +336,12 @@ function applyRenderResult(
   return { accepted, appliedBlockCount };
 }
 
-const fillPhases = {
-  slices: 0, domMs: 0, displayMs: 0, frames: 0, frameMs: 0,
-  acks: 0, ackTaskMs: 0, roundTrips: 0, roundTripMs: 0, completeMs: null as number | null,
-};
-Object.assign(performance, { solidmdFillPhases: fillPhases });
-let lastFillAck: number | undefined;
-
 function requestNextFill(
   renderWorker: RenderWorkerEvents,
   response: RenderResult & { ok: true; mode: "append" },
   deferToTask: boolean,
-  ackStartedAt: number | undefined,
 ): void {
-  const scheduledAt = performance.now();
-  let frameAt = scheduledAt;
   const postFillReady = (): void => {
-    lastFillAck = performance.now();
-    fillPhases.acks += 1;
-    fillPhases.ackTaskMs += lastFillAck - frameAt;
-    if (ackStartedAt !== undefined) {
-      performance.measure("preview-batch-ack", { start: ackStartedAt });
-    }
     renderWorker.postMessage({
       op: "fill-ready",
       docId: response.docId,
@@ -366,16 +350,12 @@ function requestNextFill(
       token: response.fillToken,
     } satisfies RenderFillReadyMessage);
   };
-  requestAnimationFrame(() => {
-    frameAt = performance.now();
-    fillPhases.frames += 1;
-    fillPhases.frameMs += frameAt - scheduledAt;
-    if (deferToTask) {
-      window.setTimeout(postFillReady, 0);
-    } else {
-      postFillReady();
-    }
-  });
+  if (!deferToTask) {
+    // The worker schedules the next batch in its own task.
+    postFillReady();
+    return;
+  }
+  requestAnimationFrame(() => window.setTimeout(postFillReady, 0));
 }
 
 export function wireRenderWorker(
@@ -398,8 +378,6 @@ export function wireRenderWorker(
   } | null = null;
   const queuedResponses: RenderResponse[] = [];
   let queuedResponseTimer = 0;
-  let measuredBatches = 0;
-  let previewStartedAt: number | undefined;
 
   function scheduleQueuedResponse(): void {
     if (queuedResponses.length === 0 || queuedResponseTimer !== 0) {
@@ -437,10 +415,6 @@ export function wireRenderWorker(
     performance.clearMarks("preview-apply-start");
     performance.clearMarks("preview-apply-end");
     performance.mark("preview-apply-start");
-    const startedAt = performance.now();
-    if (response.ok && response.mode === "replace") {
-      previewStartedAt = startedAt;
-    }
     const documentPreview = previews.getOrCreate(response.docId, response.epoch);
     const documentWiring = { ...wiring, preview: documentPreview.container };
     const applied = applyRenderResult(
@@ -453,30 +427,8 @@ export function wireRenderWorker(
     );
     performance.mark("preview-apply-end");
     if (applied.accepted && response.ok) {
-      const appliedAt = performance.now();
       documentPreview.version = response.version;
       previews.display(documentPreview);
-      const displayedAt = performance.now();
-      if (response.mode === "append") {
-        fillPhases.slices += 1;
-        fillPhases.domMs += appliedAt - startedAt;
-        fillPhases.displayMs += displayedAt - appliedAt;
-      }
-      const measureBatch = previewStartedAt !== undefined && measuredBatches < 64;
-      if (response.mode === "append" && measureBatch) {
-        measuredBatches += 1;
-        performance.measure("preview-batch-apply", { start: startedAt, end: appliedAt });
-        performance.measure("preview-batch-display", { start: appliedAt, end: displayedAt });
-      }
-      if (previewStartedAt !== undefined && response.complete &&
-        documentPreview.container.dataset["renderComplete"] === "true") {
-        if (response.mode === "append") {
-          fillPhases.completeMs = displayedAt - previewStartedAt;
-        }
-        performance.clearMeasures("preview-complete");
-        performance.measure("preview-complete", { start: previewStartedAt, end: displayedAt });
-        previewStartedAt = undefined;
-      }
       shown = {
         docId: response.docId,
         epoch: response.epoch,
@@ -488,7 +440,6 @@ export function wireRenderWorker(
           renderWorker,
           response,
           documentPreview.elements.size <= DEFERRED_FILL_BLOCK_LIMIT,
-          measureBatch ? displayedAt : undefined,
         );
       }
     }
@@ -592,12 +543,6 @@ export function wireRenderWorker(
   }
 
   renderWorker.onmessage = (event: MessageEvent<RenderResponse>) => {
-    if (lastFillAck !== undefined && !("op" in event.data) &&
-      event.data.ok && event.data.mode === "append") {
-      fillPhases.roundTrips += 1;
-      fillPhases.roundTripMs += performance.now() - lastFillAck;
-      lastFillAck = undefined;
-    }
     if (pendingAppend !== null) {
       flushAppend();
       if (pendingAppend !== null || queuedResponses.length > 0) {
