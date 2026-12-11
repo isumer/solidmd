@@ -62,7 +62,7 @@ let measureNextPreviewBlock = false;
 // Worker fills have at most eight blocks; only the larger initial batch is
 // frame-paced.
 const APPEND_FRAME_BLOCK_THRESHOLD = 8;
-// Keep the first screens responsive, then avoid an extra task per fill once a
+// Keep the first screens responsive, then avoid a frame wait per fill once a
 // document has enough cached content for extended scrolling.
 const DEFERRED_FILL_BLOCK_LIMIT = 512;
 // A section also bounds the layout work when it becomes visible: 100 blocks
@@ -398,13 +398,12 @@ function requestNextFill(
       token: response.fillToken,
     } satisfies RenderFillReadyMessage);
   };
-  requestAnimationFrame(() => {
-    if (deferToTask) {
-      window.setTimeout(postFillReady, 0);
-    } else {
-      postFillReady();
-    }
-  });
+  if (!deferToTask) {
+    // The worker schedules the next batch in its own task.
+    postFillReady();
+    return;
+  }
+  requestAnimationFrame(() => window.setTimeout(postFillReady, 0));
 }
 
 export function wireRenderWorker(
@@ -452,9 +451,23 @@ export function wireRenderWorker(
       pending.frame = requestAnimationFrame(() => {
         pending.timer = window.setTimeout(flushAppend, 0);
       });
-    } else {
-      pending.timer = window.setTimeout(flushAppend, 0);
+      return;
     }
+    const { scheduler } = globalThis as typeof globalThis & {
+      scheduler?: {
+        postTask(callback: () => void, options: { priority: "background" }): Promise<void>;
+      };
+    };
+    if (pending.requestFill && scheduler !== undefined) {
+      // Yield to input without paying nested timer delays between fill slices.
+      void scheduler.postTask(() => {
+        if (pendingAppend === pending) {
+          flushAppend();
+        }
+      }, { priority: "background" });
+      return;
+    }
+    pending.timer = window.setTimeout(flushAppend, 0);
   };
 
   const applyAccepted = (

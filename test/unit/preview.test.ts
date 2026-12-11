@@ -335,9 +335,7 @@ describe("preview render flow", () => {
     vi.runOnlyPendingTimers();
     expect(blocks(preview).map((block) => block.dataset["blockId"]))
       .toEqual(["new-1", "new-2", "new-3"]);
-    expect(frames).toHaveLength(1);
-    expect(worker.postMessage).not.toHaveBeenCalled();
-    frames[0]?.(16);
+    expect(frames).toHaveLength(0);
     expect(worker.postMessage).toHaveBeenCalledExactlyOnceWith({
       op: "fill-ready", docId: "doc", epoch: 1, version: 1, token: 5,
     });
@@ -869,6 +867,74 @@ describe("preview render flow", () => {
     });
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it("AC-PERF-09: requests the next background fill without waiting for a frame", () => {
+    vi.useFakeTimers();
+    const frame = vi.fn(() => 1);
+    vi.stubGlobal("requestAnimationFrame", frame);
+    try {
+      const { worker, preview } = wiring();
+      const renderedBlocks = Array.from({ length: 512 }, (_, index) => ({
+        id: `b${String(index)}`,
+        startLine: index,
+        endLine: index + 1,
+        html: "<p>text</p>",
+      }));
+      send(worker, {
+        id: 1, docId: "doc", epoch: 1, version: 1, ok: true,
+        mode: "replace", blocks: renderedBlocks, complete: false,
+      });
+      frame.mockClear();
+
+      send(worker, {
+        id: 2, docId: "doc", epoch: 1, version: 1, ok: true,
+        mode: "append",
+        blocks: [{ id: "last", startLine: 512, endLine: 513, html: "<p>last</p>" }],
+        fillToken: 4, complete: false,
+      });
+
+      expect(blocks(preview)).toHaveLength(513);
+      expect(frame).not.toHaveBeenCalled();
+      expect(worker.postMessage).toHaveBeenCalledWith({
+        op: "fill-ready", docId: "doc", epoch: 1, version: 1, token: 4,
+      });
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("AC-PERF-09: completes a split fill in a background task", () => {
+    const callbacks: Array<() => void> = [];
+    const postTask = vi.fn((callback: () => void) => {
+      callbacks.push(callback);
+      return Promise.resolve();
+    });
+    vi.stubGlobal("scheduler", { postTask });
+    try {
+      let time = 0;
+      const { worker, preview } = wiring({ now: () => { time += 5; return time; } });
+      send(worker, {
+        id: 2, docId: "doc", epoch: 1, version: 1, ok: true,
+        mode: "append", fillToken: 4, complete: true,
+        blocks: [
+          { id: "first", startLine: 0, endLine: 1, html: "<p>first</p>" },
+          { id: "last", startLine: 1, endLine: 2, html: "<p>last</p>" },
+        ],
+      });
+
+      expect(blocks(preview).map((block) => block.textContent)).toEqual(["first"]);
+      expect(preview.dataset["renderComplete"]).toBe("false");
+      expect(worker.postMessage).not.toHaveBeenCalled();
+      expect(postTask).toHaveBeenCalledWith(expect.any(Function), { priority: "background" });
+
+      callbacks.shift()?.();
+      expect(blocks(preview).map((block) => block.textContent)).toEqual(["first", "last"]);
+      expect(preview.dataset["renderComplete"]).toBe("true");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("AC-PERF-09: limits each visibility section to 100 preview blocks", () => {
