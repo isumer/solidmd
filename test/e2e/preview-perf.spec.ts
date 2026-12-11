@@ -497,9 +497,10 @@ test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
   try {
     const started = Date.now();
     await openPreview(page, firstLine);
-    await expect.poll(() => page.getByTestId("preview").evaluate(
-      (element) => (element as HTMLElement).dataset["renderComplete"],
-    ), { timeout: 360_000 }).toBe("true");
+    // Keep the wait in the renderer so each poll does not capture a Playwright DOM snapshot.
+    await page.getByTestId("preview")
+      .and(page.locator('[data-render-complete="true"]'))
+      .waitFor({ state: "attached", timeout: 360_000 });
     // Bounded fill batches need about 4.4 minutes for 114,567 blocks on this machine.
     console.log(`AC-PERF-09 20MB render complete after ${String(Date.now() - started)}ms`);
     await expectSmoothScroll(page, "AC-PERF-09 20MB scroll");
