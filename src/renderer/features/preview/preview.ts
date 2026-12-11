@@ -115,7 +115,10 @@ function updateBlock(
 
 const previewProfile = {
   blocks: 0, slices: 0, domMs: 0, acks: 0, ackWaitMs: 0, frames: 0, frameWaitMs: 0,
+  tasks: 0, taskWaitMs: 0, workerReplies: 0, workerReplyMs: 0,
 };
+
+let profileLastAckAt: number | undefined;
 
 function appendBlocks(
   blocks: readonly RenderBlock[],
@@ -356,7 +359,8 @@ function requestNextFill(
   const queuedAt = performance.now();
   const postFillReady = (): void => {
     previewProfile.acks += 1;
-    previewProfile.ackWaitMs += performance.now() - queuedAt;
+    profileLastAckAt = performance.now();
+    previewProfile.ackWaitMs += profileLastAckAt - queuedAt;
     renderWorker.postMessage({
       op: "fill-ready",
       docId: response.docId,
@@ -430,7 +434,10 @@ export function wireRenderWorker(
     };
     if (pending.requestFill && scheduler !== undefined) {
       // Yield to input without paying nested timer delays between fill slices.
+      const queuedAt = performance.now();
       void scheduler.postTask(() => {
+        previewProfile.tasks += 1;
+        previewProfile.taskWaitMs += performance.now() - queuedAt;
         if (pendingAppend === pending) {
           flushAppend();
         }
@@ -535,6 +542,11 @@ export function wireRenderWorker(
       return;
     }
     if (response.ok && response.mode === "append") {
+      if (profileLastAckAt !== undefined) {
+        previewProfile.workerReplies += 1;
+        previewProfile.workerReplyMs += performance.now() - profileLastAckAt;
+        profileLastAckAt = undefined;
+      }
       const applied = applyAccepted(response, true);
       if (!applied.accepted ||
         applied.appliedBlockCount === response.blocks.length) {
