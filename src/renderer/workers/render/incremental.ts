@@ -74,7 +74,6 @@ interface ChangedRange {
 // acknowledged fill batches so no single main-thread task is large.
 export const INITIAL_CHUNK_COUNT = 12;
 const FILL_BATCH_SIZE = 8;
-const PROGRESSIVE_FILL_BATCH_SIZE = 64;
 export const RENDER_BATCH_BYTE_LIMIT = 256 * 1024;
 const PROGRESSIVE_BYTES = 2 * 1024 * 1024;
 const UTF8_ENCODER = new TextEncoder();
@@ -275,8 +274,7 @@ export class IncrementalRenderState {
   }
 
   fill(): RenderBatch {
-    // Amortize acknowledgements while the renderer still yields between DOM slices.
-    const blocks = this.nextBatch(this.progressive ? PROGRESSIVE_FILL_BATCH_SIZE : FILL_BATCH_SIZE);
+    const blocks = this.nextBatch(FILL_BATCH_SIZE);
     return { blocks, complete: this.complete };
   }
 
