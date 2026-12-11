@@ -274,7 +274,8 @@ export class IncrementalRenderState {
   }
 
   fill(): RenderBatch {
-    const blocks = this.nextBatch(FILL_BATCH_SIZE);
+    // Large documents amortize frame-paced acknowledgements over more blocks.
+    const blocks = this.nextBatch(this.progressive ? 2 * FILL_BATCH_SIZE : FILL_BATCH_SIZE);
     return { blocks, complete: this.complete };
   }
 
