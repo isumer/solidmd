@@ -119,7 +119,7 @@ jobs:
           echo "CI event: $GITHUB_EVENT_NAME; ref: $GITHUB_REF; event SHA: $GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           target=f0349d62e516c8290c0914c93fbe56ec0b15cc52
-          git fetch --deepen=2 origin "$GITHUB_SHA"
+          git fetch --deepen=4 origin "$GITHUB_SHA"
           git switch --detach "$target"
           actual=$(git rev-parse HEAD)
           echo "Verify checkout SHA: $actual"

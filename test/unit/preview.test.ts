@@ -711,7 +711,7 @@ describe("preview render flow", () => {
     }
   });
 
-  it("AC-PERF-09: completes a split fill in a background task", () => {
+  it("AC-PERF-09: completes a split fill in a user-visible task", () => {
     const callbacks: Array<() => void> = [];
     const postTask = vi.fn((callback: () => void) => {
       callbacks.push(callback);
@@ -733,7 +733,7 @@ describe("preview render flow", () => {
       expect(blocks(preview).map((block) => block.textContent)).toEqual(["first"]);
       expect(preview.dataset["renderComplete"]).toBe("false");
       expect(worker.postMessage).not.toHaveBeenCalled();
-      expect(postTask).toHaveBeenCalledWith(expect.any(Function), { priority: "background" });
+      expect(postTask).toHaveBeenCalledWith(expect.any(Function), { priority: "user-visible" });
 
       callbacks.shift()?.();
       expect(blocks(preview).map((block) => block.textContent)).toEqual(["first", "last"]);

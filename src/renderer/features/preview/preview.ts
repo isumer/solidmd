@@ -429,11 +429,11 @@ export function wireRenderWorker(
     }
     const { scheduler } = globalThis as typeof globalThis & {
       scheduler?: {
-        postTask(callback: () => void, options: { priority: "background" }): Promise<void>;
+        postTask(callback: () => void, options: { priority: "user-visible" }): Promise<void>;
       };
     };
     if (pending.requestFill && scheduler !== undefined) {
-      // Yield to input without paying nested timer delays between fill slices.
+      // Yield between slices without starving a visible preview behind rendering work.
       const queuedAt = performance.now();
       void scheduler.postTask(() => {
         previewProfile.tasks += 1;
@@ -441,7 +441,7 @@ export function wireRenderWorker(
         if (pendingAppend === pending) {
           flushAppend();
         }
-      }, { priority: "background" });
+      }, { priority: "user-visible" });
       return;
     }
     pending.timer = window.setTimeout(flushAppend, 0);
