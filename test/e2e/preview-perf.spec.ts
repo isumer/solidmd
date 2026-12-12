@@ -487,6 +487,183 @@ test("AC-PERF-09: fling-scrolling the 500 KB preview has no frame over 32 ms", {
   }
 });
 
+type PreviewTraceEvent = {
+  name: string;
+  ph: string;
+  pid: number;
+  tid: number;
+  ts: number;
+  dur?: number;
+};
+
+const previewTracePaths = {
+  RunTask: "task",
+  FunctionCall: "script",
+  EvaluateScript: "script",
+  UpdateLayoutTree: "style",
+  Layout: "layout",
+  PrePaint: "paint",
+  Paint: "paint",
+  MinorGC: "gc",
+  MajorGC: "gc",
+  MessagePortHandleMessage: "message-port",
+  HandlePostMessage: "post-message",
+  "preview-append": "preview-append",
+  "preview-patch": "preview-patch",
+} as const;
+
+function previewTracePath(name: string): string | undefined {
+  return Object.hasOwn(previewTracePaths, name)
+    ? previewTracePaths[name as keyof typeof previewTracePaths]
+    : undefined;
+}
+
+function previewTraceIntervals(events: readonly PreviewTraceEvent[]): PreviewTraceEvent[] {
+  const active = new Map<string, PreviewTraceEvent>();
+  const intervals: PreviewTraceEvent[] = [];
+  for (const event of events) {
+    if (event.ph === "X") intervals.push(event);
+    if (event.name !== "preview-append" && event.name !== "preview-patch") continue;
+    if (event.ph === "b") active.set(event.name, event);
+    if (event.ph === "e") {
+      const start = active.get(event.name);
+      if (start !== undefined) intervals.push({ ...start, dur: event.ts - start.ts });
+      active.delete(event.name);
+    }
+  }
+  return intervals.sort((left, right) => left.ts - right.ts);
+}
+
+function reportPreviewTrace(events: PreviewTraceEvent[], dataLoss: boolean): void {
+  const marks = events.filter(({ name }) => /^solidmd-preview-blocks-\d+-\d+$/u.test(name))
+    .sort((left, right) => left.ts - right.ts);
+  const target = marks[0];
+  const sameThread = events.filter((event) =>
+    event.pid === target?.pid && event.tid === target.tid
+  ).sort((left, right) => left.ts - right.ts);
+  const targetEvents = previewTraceIntervals(sameThread);
+  console.log("preview-main-trace " + JSON.stringify({
+    dataLoss, marks: marks.length, tasks: targetEvents.filter(({ name }) => name === "RunTask").length,
+  }));
+  for (const [index, end] of marks.entries()) {
+    const start = marks[index - 1];
+    if (start === undefined) continue;
+    const paths = new Map<string, { count: number; ms: number; coveredUntil: number }>();
+    for (const event of targetEvents) {
+      const path = previewTracePath(event.name);
+      const from = Math.max(start.ts, event.ts);
+      const to = Math.min(end.ts, event.ts + (event.dur ?? 0));
+      if (path === undefined || to <= from) continue;
+      const row = paths.get(path) ?? { count: 0, ms: 0, coveredUntil: from };
+      row.count += 1;
+      row.ms += Math.max(0, to - Math.max(from, row.coveredUntil)) / 1_000;
+      row.coveredUntil = Math.max(row.coveredUntil, to);
+      paths.set(path, row);
+    }
+    console.log("preview-main-window " + JSON.stringify({
+      from: start.name.slice("solidmd-preview-blocks-".length),
+      to: end.name.slice("solidmd-preview-blocks-".length),
+      wallMs: Math.round((end.ts - start.ts) / 1_000),
+      paths: Object.fromEntries([...paths].map(([path, row]) =>
+        [path, { count: row.count, ms: Math.round(row.ms) }]
+      )),
+    }));
+  }
+}
+
+function isPreviewTraceEvent(entry: unknown): entry is PreviewTraceEvent {
+  return typeof entry === "object" && entry !== null &&
+    "name" in entry && typeof entry.name === "string" &&
+    "ph" in entry && typeof entry.ph === "string" &&
+    "pid" in entry && typeof entry.pid === "number" &&
+    "tid" in entry && typeof entry.tid === "number" &&
+    "ts" in entry && typeof entry.ts === "number" &&
+    (!("dur" in entry) || typeof entry.dur === "number");
+}
+
+async function markPreviewBlocks(page: Page): Promise<void> {
+  await page.getByTestId("preview").evaluate((preview) => {
+    let blocks = preview.querySelectorAll(".preview-page > .preview-block").length;
+    let next = (Math.floor(blocks / 4096) + 1) * 4096;
+    const observer = new MutationObserver((records) => {
+      if (records.some(({ target }) => target === preview)) {
+        blocks = preview.querySelectorAll(".preview-page > .preview-block").length;
+      } else {
+        for (const record of records) {
+          if (!(record.target instanceof Element) || !record.target.matches(".preview-page")) continue;
+          for (const node of record.addedNodes) {
+            if (node instanceof Element && node.matches(".preview-block")) blocks += 1;
+          }
+        }
+      }
+      while (blocks >= next && next <= 36_864) {
+        const mark = `solidmd-preview-blocks-${String(next)}-${String(blocks)}`;
+        performance.mark(mark);
+        performance.clearMarks(mark);
+        next += 4096;
+      }
+      if (next > 36_864) {
+        observer.disconnect();
+        window.dispatchEvent(new Event("solidmd-preview-trace-end"));
+      }
+    });
+    window.addEventListener("solidmd-preview-trace-end", () => {
+      const traceWindow = window as Window & { solidmdStopPreviewTrace?: () => Promise<void> };
+      void traceWindow.solidmdStopPreviewTrace?.().catch(() => undefined);
+    }, { once: true });
+    observer.observe(preview, { subtree: true, childList: true });
+  });
+}
+
+async function startPreviewTrace(page: Page): Promise<() => Promise<void>> {
+  const session = await page.context().newCDPSession(page);
+  const events: PreviewTraceEvent[] = [];
+  let lost = false;
+  const completed = new Promise<void>((resolve) => {
+    session.once("Tracing.tracingComplete", ({ dataLossOccurred }) => {
+      lost ||= dataLossOccurred ?? false;
+      resolve();
+    });
+  });
+  session.on("Tracing.dataCollected", ({ value }) => {
+    for (const entry of value) {
+      if (!isPreviewTraceEvent(entry)) continue;
+      if (events.length >= 180_000) {
+        lost = true;
+        break;
+      }
+      if (previewTracePath(entry.name) !== undefined ||
+        entry.name.startsWith("solidmd-preview-blocks-")) {
+        events.push({ name: entry.name, ph: entry.ph, pid: entry.pid, tid: entry.tid,
+          ts: entry.ts, ...(entry.dur === undefined ? {} : { dur: entry.dur }) });
+      }
+    }
+  });
+  let result: Promise<void> | undefined;
+  const stop = (): Promise<void> => result ??= (async () => {
+    try {
+      await session.send("Tracing.end");
+      await completed;
+      reportPreviewTrace(events, lost);
+    } finally {
+      await session.detach();
+    }
+  })();
+  try {
+    await page.exposeFunction("solidmdStopPreviewTrace", stop);
+    await session.send("Tracing.start", {
+      categories: "toplevel,devtools.timeline,blink.user_timing,v8",
+      options: "record-until-full",
+      transferMode: "ReportEvents",
+    });
+    await markPreviewBlocks(page);
+  } catch {
+    await session.detach();
+    throw new Error("Preview trace setup failed");
+  }
+  return stop;
+}
+
 test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
   tag: "@AC-PERF-09",
   annotation: { type: "AC-PERF-09" },
@@ -494,7 +671,14 @@ test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
   test.skip(process.platform === "darwin", AC_PERF_09_MAC_SKIP);
   const firstLine = (await fs.readFile(large20, "utf8")).split("\n")[0] ?? "";
   const { application, page } = await launchEditor(large20);
+  let stopTrace: (() => Promise<void>) | undefined;
   try {
+    if (process.env["MDEDITOR_CPU_THROTTLE"] === "4") {
+      stopTrace = await startPreviewTrace(page).catch(() => {
+        console.log("preview-main-trace setup unavailable");
+        return undefined;
+      });
+    }
     const started = Date.now();
     await openPreview(page, firstLine);
     // Keep the wait in the renderer so each poll does not capture a Playwright DOM snapshot.
@@ -505,7 +689,11 @@ test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
     console.log(`AC-PERF-09 20MB render complete after ${String(Date.now() - started)}ms`);
     await expectSmoothScroll(page, "AC-PERF-09 20MB scroll");
   } finally {
-    await closeEditor(application, page);
+    try {
+      await stopTrace?.().catch(() => console.log("preview-main-trace export unavailable"));
+    } finally {
+      await closeEditor(application, page);
+    }
   }
 });
 
