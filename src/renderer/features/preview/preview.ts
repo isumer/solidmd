@@ -118,6 +118,12 @@ const previewProfile = {
   tasks: 0, taskWaitMs: 0, workerReplies: 0, workerReplyMs: 0,
 };
 
+const PROFILE_BLOCK_INTERVAL = 2048;
+let profileBlockCount = 0;
+let profileCreateMs = 0;
+let profilePlaceMs = 0;
+let profileIntervalStartedAt: number | undefined;
+
 let profileLastAckAt: number | undefined;
 
 function appendBlocks(
@@ -133,9 +139,28 @@ function appendBlocks(
   const taskStartedAt = budget?.now() ?? 0;
   let appendedBlockCount = 0;
   for (const block of blocks) {
+    const createStartedAt = performance.now();
+    profileIntervalStartedAt ??= createStartedAt;
     const element = createBlock(block, version, shifts, wiring);
     elements.set(block.id, element);
+    const placeStartedAt = performance.now();
     placeBlock(element, wiring, layout);
+    const placedAt = performance.now();
+    profileCreateMs += placeStartedAt - createStartedAt;
+    profilePlaceMs += placedAt - placeStartedAt;
+    profileBlockCount += 1;
+    if (profileBlockCount % PROFILE_BLOCK_INTERVAL === 0) {
+      const interval = {
+        blocks: profileBlockCount,
+        createMs: profileCreateMs,
+        placeMs: profilePlaceMs,
+        elapsedMs: placedAt - profileIntervalStartedAt,
+      };
+      console.info(`PR112 preview profile DOM interval ${JSON.stringify(interval)}`);
+      profileCreateMs = 0;
+      profilePlaceMs = 0;
+      profileIntervalStartedAt = placedAt;
+    }
     appendedBlockCount += 1;
     if (budget !== undefined &&
       budget.now() - taskStartedAt >= budget.milliseconds) {
@@ -307,6 +332,16 @@ function applyBlocks(
   }
   const appliedCompleteResult = result.mode === "patch" ||
     appliedBlockCount === result.blocks.length;
+  if (result.complete && appliedCompleteResult && profileBlockCount >= PROFILE_BLOCK_INTERVAL &&
+    profileBlockCount % PROFILE_BLOCK_INTERVAL !== 0) {
+    const interval = {
+      blocks: profileBlockCount,
+      createMs: profileCreateMs,
+      placeMs: profilePlaceMs,
+      elapsedMs: performance.now() - (profileIntervalStartedAt ?? 0),
+    };
+    console.info(`PR112 preview profile DOM final interval ${JSON.stringify(interval)}`);
+  }
   wiring.preview.dataset["renderComplete"] = String(
     result.complete && appliedCompleteResult,
   );
@@ -429,11 +464,11 @@ export function wireRenderWorker(
     }
     const { scheduler } = globalThis as typeof globalThis & {
       scheduler?: {
-        postTask(callback: () => void, options: { priority: "user-visible" }): Promise<void>;
+        postTask(callback: () => void, options: { priority: "background" }): Promise<void>;
       };
     };
     if (pending.requestFill && scheduler !== undefined) {
-      // Yield between slices without starving a visible preview behind rendering work.
+      // Yield to input without paying nested timer delays between fill slices.
       const queuedAt = performance.now();
       void scheduler.postTask(() => {
         previewProfile.tasks += 1;
@@ -441,7 +476,7 @@ export function wireRenderWorker(
         if (pendingAppend === pending) {
           flushAppend();
         }
-      }, { priority: "user-visible" });
+      }, { priority: "background" });
       return;
     }
     pending.timer = window.setTimeout(flushAppend, 0);
