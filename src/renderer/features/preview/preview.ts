@@ -440,23 +440,22 @@ export function wireRenderWorker(
       });
       return;
     }
-    const { scheduler } = globalThis as typeof globalThis & {
-      scheduler?: {
-        postTask(callback: () => void, options: { priority: "background" }): Promise<void>;
-      };
-    };
-    if (pending.requestFill && scheduler !== undefined) {
-      // Yield to input without paying nested timer delays between fill slices.
+    if (pending.requestFill && typeof window.MessageChannel === "function") {
+      // Give each fill slice its own task without background scheduler delays.
+      const channel = new window.MessageChannel();
       const queuedAt = performance.now();
       previewProfile.tasksQueued += 1;
-      void scheduler.postTask(() => {
+      channel.port1.onmessage = () => {
+        channel.port1.close();
+        channel.port2.close();
         previewProfile.tasksStarted += 1;
         previewProfile.taskWaitMs += performance.now() - queuedAt;
         if (pendingAppend === pending) {
           previewProfile.tasksFlushed += 1;
           flushAppend();
         }
-      }, { priority: "background" });
+      };
+      channel.port2.postMessage(null);
       return;
     }
     pending.timer = window.setTimeout(flushAppend, 0);

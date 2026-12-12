@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { RenderResponse } from "../../src/shared/workers/render";
 import {
@@ -57,6 +57,14 @@ function blocks(preview: HTMLElement): HTMLElement[] {
 }
 
 describe("preview render flow", () => {
+  beforeEach(() => {
+    vi.stubGlobal("MessageChannel", undefined);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
   it("inserts sanitized preview blocks without reparsing HTML", () => {
     const { worker, preview } = wiring();
     const setHtml = vi.spyOn(Element.prototype, "innerHTML", "set");
@@ -711,13 +719,18 @@ describe("preview render flow", () => {
     }
   });
 
-  it("AC-PERF-09: completes a split fill in a background task", () => {
+  it("AC-PERF-09: completes a split fill in a message task", () => {
     const callbacks: Array<() => void> = [];
-    const postTask = vi.fn((callback: () => void) => {
-      callbacks.push(callback);
-      return Promise.resolve();
-    });
-    vi.stubGlobal("scheduler", { postTask });
+    class TestMessageChannel {
+      port1 = { onmessage: (): void => {}, close: vi.fn() };
+      port2 = {
+        postMessage: (): void => {
+          callbacks.push(() => this.port1.onmessage());
+        },
+        close: vi.fn(),
+      };
+    }
+    vi.stubGlobal("MessageChannel", TestMessageChannel);
     try {
       let time = 0;
       const { worker, preview } = wiring({ now: () => { time += 5; return time; } });
@@ -733,7 +746,7 @@ describe("preview render flow", () => {
       expect(blocks(preview).map((block) => block.textContent)).toEqual(["first"]);
       expect(preview.dataset["renderComplete"]).toBe("false");
       expect(worker.postMessage).not.toHaveBeenCalled();
-      expect(postTask).toHaveBeenCalledWith(expect.any(Function), { priority: "background" });
+      expect(callbacks).toHaveLength(1);
 
       callbacks.shift()?.();
       expect(blocks(preview).map((block) => block.textContent)).toEqual(["first", "last"]);
