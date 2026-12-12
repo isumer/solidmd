@@ -149,7 +149,9 @@ export class OpenRequests {
     while (this.rendererReady && this.pending.length > 0) {
       const filePath = this.pending.shift();
       if (filePath) {
+        performance.mark("cold-start-delivery-start");
         await this.dependencies.deliver(filePath);
+        performance.mark("cold-start-delivery-end");
       }
     }
   }
@@ -285,6 +287,7 @@ export async function initializeApplication(
     app.quit();
     return;
   }
+  performance.mark("cold-start-argv-enqueued");
   const startupRequests = openRequests.enqueueArguments(
     userFileArguments(process.argv),
     process.cwd(),
@@ -300,4 +303,5 @@ export async function initializeApplication(
   createApplicationWindow();
   createMenu(checkForUpdates);
   await startupRequests;
+  performance.mark("cold-start-argv-resolved");
 }
