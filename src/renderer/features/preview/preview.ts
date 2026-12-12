@@ -397,15 +397,10 @@ export function wireRenderWorker(
     }, 0);
   }
 
-  let appendQueuedAt = 0;
-  let appendQueueMs = 0;
-  let nextShiftDiagnostic = 16_384;
-
   const deferAppend = (
     pending: NonNullable<typeof pendingAppend>,
     waitForFrame: boolean,
   ): void => {
-    appendQueuedAt = performance.now();
     if (waitForFrame) {
       pending.frame = requestAnimationFrame(() => {
         pending.timer = window.setTimeout(flushAppend, 0);
@@ -449,10 +444,6 @@ export function wireRenderWorker(
     performance.mark("preview-apply-end");
     if (applied.accepted && response.ok) {
       documentPreview.version = response.version;
-      while (documentPreview.elements.size >= nextShiftDiagnostic && nextShiftDiagnostic <= 32_768) {
-        performance.mark(`shift-table-${String(nextShiftDiagnostic)}`, { detail: appendQueueMs });
-        nextShiftDiagnostic += 8192;
-      }
       previews.display(documentPreview);
       shown = {
         docId: response.docId,
@@ -485,7 +476,6 @@ export function wireRenderWorker(
       scheduleQueuedResponse();
       return;
     }
-    appendQueueMs += performance.now() - appendQueuedAt;
     const applied = applyAccepted(pending.response, pending.requestFill);
     if (!applied.accepted) {
       scheduleQueuedResponse();

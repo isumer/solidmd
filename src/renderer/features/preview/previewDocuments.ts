@@ -30,24 +30,13 @@ interface ShiftTable {
 }
 
 const shiftTables = new WeakMap<HTMLElement, ShiftTable>();
-const shiftTablesByRoot = new WeakMap<HTMLElement, WeakMap<readonly LineShiftRecord[], ShiftTable>>();
 
 export function recordShiftTable(
   element: HTMLElement,
   root: HTMLElement,
   shifts: readonly LineShiftRecord[],
 ): void {
-  let tables = shiftTablesByRoot.get(root);
-  if (!tables) {
-    tables = new WeakMap();
-    shiftTablesByRoot.set(root, tables);
-  }
-  let table = tables.get(shifts);
-  if (!table) {
-    table = { root, shifts };
-    tables.set(shifts, table);
-  }
-  shiftTables.set(element, table);
+  shiftTables.set(element, { root, shifts });
 }
 
 function anchorElement(root: HTMLElement, blockId: string): HTMLElement | null {
