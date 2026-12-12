@@ -90,6 +90,28 @@ jobs:
           mv reports/merged-e2e-junit.xml reports/e2e-junit.xml
       - name: Check acceptance criteria
         run: npm run check:acceptance
+      - name: Run full verification on the published revision
+        if: runner.os == 'Linux' && github.event_name == 'push'
+        shell: bash
+        run: |
+          published_ref="$GITHUB_REF"
+          # The candidate runs on push, so resolve its published PR head explicitly.
+          if [[ "$GITHUB_REF" == refs/heads/feature/sidebar-e2e-load-flake ]]; then
+            published_ref=refs/pull/112/head
+          fi
+          published_sha=$(git ls-remote --exit-code origin "$published_ref" | cut -f1)
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$published_sha" = "$GITHUB_SHA"
+          merged_report=$(mktemp)
+          mv reports/e2e-junit.xml "$merged_report"
+          restore_report() {
+            if [[ -f reports/e2e-junit.xml ]]; then
+              mv reports/e2e-junit.xml reports/verify-e2e-junit.xml
+            fi
+            mv "$merged_report" reports/e2e-junit.xml
+          }
+          trap restore_report EXIT
+          npm run verify
       - name: Add JUnit summary
         if: always()
         run: node scripts/summarize-junit.mjs

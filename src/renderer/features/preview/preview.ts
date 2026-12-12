@@ -108,16 +108,7 @@ function updateBlock(
   element.dataset["line"] = String(block.startLine);
   element.dataset["version"] = String(version);
   recordShiftTable(element, wiring.preview, shifts);
-  const index = Number(block.id.slice(6)) - 1;
-  const started = index < 4096 ? performance.now() : 0;
   const fragment = sanitizeRenderedFragment(block.html);
-  if (started !== 0) {
-    const finished = performance.now();
-    const type = /^<(h[1-6]|p|pre|ul|ol|blockquote|table)\b/.exec(block.html)?.[1] ?? "other";
-    const name = `pr112:sanitize:${String(index)}:${type}`;
-    performance.measure(name, { start: started, end: finished });
-    performance.clearMeasures(name);
-  }
   wiring.rewritePreviewAssets(fragment);
   element.replaceChildren(fragment);
 }
