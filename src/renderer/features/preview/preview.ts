@@ -378,41 +378,6 @@ export function wireRenderWorker(
     frame: number;
     timer: number;
   } | null = null;
-  const fillSamples = new Map<number, { count: number; message: number; apply: number;
-    messageMax: number; applyMax: number }>();
-
-  function measureFill(response: RenderResult): void {
-    if (!("fillPostedAt" in response) || typeof response.fillPostedAt !== "number" ||
-      !("fillReceivedAt" in response) || typeof response.fillReceivedAt !== "number" ||
-      !("fillWindowStart" in response) || typeof response.fillWindowStart !== "number") {
-      return;
-    }
-    const start = response.fillWindowStart;
-    const sample = fillSamples.get(start) ?? {
-      count: 0, message: 0, apply: 0, messageMax: 0, applyMax: 0,
-    };
-    if (sample.count >= 12) {
-      return;
-    }
-    const message = response.fillReceivedAt - response.fillPostedAt;
-    const apply = performance.timeOrigin + performance.now() - response.fillReceivedAt;
-    if (!Number.isFinite(message) || !Number.isFinite(apply) || message < 0 || apply < 0) {
-      return;
-    }
-    sample.count += 1;
-    sample.message += message;
-    sample.apply += apply;
-    sample.messageMax = Math.max(sample.messageMax, message);
-    sample.applyMax = Math.max(sample.applyMax, apply);
-    fillSamples.set(start, sample);
-    if (sample.count === 12) {
-      const values = [
-        start, sample.count, sample.message, sample.apply, sample.messageMax, sample.applyMax,
-      ].map((value) => value.toFixed(3)).join(" ");
-      console.log(`fill-delay-ms ${values}`);
-    }
-  }
-
   const queuedResponses: RenderResponse[] = [];
   let queuedResponseTimer = 0;
 
@@ -554,7 +519,6 @@ export function wireRenderWorker(
       return;
     }
     if (response.ok && response.mode === "append") {
-      measureFill(response);
       const applied = applyAccepted(response, true);
       if (!applied.accepted ||
         applied.appliedBlockCount === response.blocks.length) {
