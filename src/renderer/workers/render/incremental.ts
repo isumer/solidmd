@@ -274,16 +274,8 @@ export class IncrementalRenderState {
   }
 
   fill(): RenderBatch {
-    const start = performance.timeOrigin + performance.now();
     const blocks = this.nextBatch(FILL_BATCH_SIZE);
-    const complete = this.complete;
-    const end = performance.timeOrigin + performance.now();
-    const first = blocks[0]?.id ?? "";
-    const index = Number(first.slice(6));
-    if ((index >= 2048 && index < 2176) || (index >= 26624 && index < 26752)) {
-      console.log(`fill-trace worker ${first} ${blocks.at(-1)?.id ?? "-"} ${String(start)} ${String(end)}`);
-    }
-    return { blocks, complete };
+    return { blocks, complete: this.complete };
   }
 
   private nextBatch(countLimit: number): RenderBlock[] {

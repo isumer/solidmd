@@ -47,7 +47,6 @@ export class RenderWorkerHandler {
   private readonly mirror = new DocumentMirror<Text, RenderChangeSetJson>(applyChanges);
   private readonly buffers = new Map<string, BufferedResync>();
   private readonly renders = new Map<string, CachedRender>();
-  private readonly tracedFill = new WeakMap<CachedRender, string>();
 
   constructor(
     private readonly postResponse: PostResponse,
@@ -272,12 +271,6 @@ export class RenderWorkerHandler {
     cache.fillTimer = undefined;
     try {
       const batch = cache.state.fill();
-      const first = batch.blocks[0]?.id ?? "";
-      const index = Number(first.slice(6));
-      if ((index >= 2048 && index < 2176) || (index >= 26624 && index < 26752)) {
-        this.tracedFill.set(cache, first);
-        console.log(`fill-trace post ${first} ${String(performance.timeOrigin + performance.now())}`);
-      }
       this.postResponse({
         id: request.id,
         docId: request.docId,
@@ -314,11 +307,6 @@ export class RenderWorkerHandler {
       cache.state.version !== message.version ||
       cache.fillToken !== message.token) {
       return;
-    }
-    const first = this.tracedFill.get(cache);
-    if (first !== undefined) {
-      console.log(`fill-trace ack ${first} ${String(performance.timeOrigin + performance.now())}`);
-      this.tracedFill.delete(cache);
     }
     this.scheduleFill(cache);
   }
