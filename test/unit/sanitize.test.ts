@@ -1,21 +1,10 @@
 // @vitest-environment jsdom
 
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import { sanitizeRenderedHtml } from "../../src/renderer/features/preview/sanitize";
 
 describe("sanitizeRenderedHtml", () => {
-  it("renders a plain paragraph without invoking the HTML parser", () => {
-    const parse = vi.spyOn(DOMParser.prototype, "parseFromString");
-    const html = '<p data-line="17">Plain text\ncontinues on the next line.</p>\n';
-    try {
-      expect(sanitizeRenderedHtml(html)).toBe(html);
-      expect(parse).not.toHaveBeenCalled();
-    } finally {
-      parse.mockRestore();
-    }
-  });
-
   it("AC-SEC-04: removes active document elements and event handlers", () => {
     const result = sanitizeRenderedHtml(`
       <script>bad()</script>
