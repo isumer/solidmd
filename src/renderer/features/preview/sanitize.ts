@@ -1,4 +1,4 @@
-import DOMPurify from "dompurify";
+import DOMPurify, { type Config } from "dompurify";
 
 // DOMPurify's default URI policy plus the document-asset scheme. The hook below
 // narrows that scheme to image sources so links cannot use it.
@@ -23,16 +23,24 @@ purifier.addHook("uponSanitizeAttribute", (node, data) => {
   }
 });
 
-purifier.setConfig({
+const config = {
+  RETURN_DOM_FRAGMENT: true,
   ALLOW_DATA_ATTR: true,
   ADD_ATTR: ["data-line"],
   ALLOWED_URI_REGEXP: ALLOWED_URI,
   FORBID_TAGS: ["style", "link", "meta", "base", "form"],
-});
+} satisfies Config;
+purifier.setConfig(config);
+
+export function sanitizeRenderedFragment(html: string): DocumentFragment {
+  return purifier.sanitize(html, config);
+}
 
 export function sanitizeRenderedHtml(html: string): string {
   if (SAFE_TEXT_BLOCK.test(html)) {
     return html;
   }
-  return purifier.sanitize(html);
+  const container = document.createElement("div");
+  container.append(sanitizeRenderedFragment(html));
+  return container.innerHTML;
 }

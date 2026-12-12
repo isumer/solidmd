@@ -218,6 +218,22 @@ function runSeed(seed: number): void {
   }
 }
 
+describe("published render blocks", () => {
+  it("sends the rendered content without retaining HTML in the chunk records", () => {
+    const document = Text.of(["# Published heading"]);
+    const state = new IncrementalRenderState("doc", 1, 0, document, renderMarkdown);
+
+    const published = state.initial();
+
+    expect(published.blocks.map((block) => block.html).join("")).toBe(
+      renderMarkdown("# Published heading"),
+    );
+    for (const chunk of state["chunks"]) {
+      expect(chunk).not.toHaveProperty("html");
+    }
+  });
+});
+
 describe("chunked render equivalence property", () => {
   it("AC-R1-10: matches a full render over 500 seeded edit sequences", () => {
     for (let seed = 1; seed <= 500; seed += 1) {

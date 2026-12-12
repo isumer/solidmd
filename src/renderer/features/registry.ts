@@ -13,14 +13,13 @@ export const featureEditorExtensions = registrations.flatMap(
   (registration) => registration.editorExtensions,
 );
 
-export function rewriteFeatureHtml(
-  html: string,
+export function rewriteFeatureAssets(
+  fragment: DocumentFragment,
   context: FeatureRewriteContext,
-): string {
-  return registrations.reduce(
-    (result, registration) => registration.rewriteHtml?.(result, context) ?? result,
-    html,
-  );
+): void {
+  for (const registration of registrations) {
+    registration.rewriteAssets?.(fragment, context);
+  }
 }
 
 function callHooks(
