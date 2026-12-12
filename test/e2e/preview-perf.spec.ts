@@ -495,6 +495,12 @@ test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
   const firstLine = (await fs.readFile(large20, "utf8")).split("\n")[0] ?? "";
   const { application, page } = await launchEditor(large20);
   try {
+    page.on("console", (message) => {
+      const line = message.text();
+      if (/^fill-delay-ms(?: [0-9]+[.][0-9]{3}){6}$/.test(line)) {
+        console.log(line);
+      }
+    });
     const started = Date.now();
     await openPreview(page, firstLine);
     // Keep the wait in the renderer so each poll does not capture a Playwright DOM snapshot.

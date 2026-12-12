@@ -138,6 +138,11 @@ export class RenderController {
 
   private installHandlers(): void {
     this.worker.onmessage = (event) => {
+      if ("fillPostedAt" in event.data) {
+        Object.assign(event.data, {
+          fillReceivedAt: performance.timeOrigin + performance.now(),
+        });
+      }
       if (isRenderPong(event.data)) {
         this.heartbeat.pong(event.data.id);
         return;
