@@ -418,6 +418,7 @@ async function loadBackgroundSettings(): Promise<void> {
 }
 
 async function initialize(): Promise<void> {
+  performance.mark("pr112-initialize");
   for (const action of ["cancel", "discard", "save"] as const) {
     const button = closePrompt.querySelector<HTMLButtonElement>(
       `[data-action="${action}"]`,
@@ -434,12 +435,17 @@ async function initialize(): Promise<void> {
       activateDocument(untitled);
       updateTitle();
     },
-    requestOpenRequests: readyForOpenRequests,
+    requestOpenRequests: () => {
+      performance.mark("pr112-open-ipc-start");
+      return readyForOpenRequests();
+    },
     loadSettings: loadBackgroundSettings,
     showError: showUnexpectedError,
   });
   try {
-    const ready = valueOrStatus(await readyRequest);
+    const readyResponse = await readyRequest;
+    performance.mark("pr112-open-ipc-end");
+    const ready = valueOrStatus(readyResponse);
     if (ready) {
       windowId = ready.windowId;
       documentState.productName = ready.productName;
