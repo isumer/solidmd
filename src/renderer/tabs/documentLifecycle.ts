@@ -95,7 +95,6 @@ export class DocumentLifecycle {
       await this.releaseGrant(reference.grant);
       return;
     }
-    performance.mark("cold-start-hydrate-start");
     const read = this.value(await readDocument(reference.grant), reference.name);
     if (!read) {
       await this.releaseGrant(reference.grant);
@@ -121,7 +120,6 @@ export class DocumentLifecycle {
     });
     this.options.removePristineUntitled();
     this.options.activate(document);
-    performance.mark("cold-start-hydrate-end");
   }
 
   handleOpenRequest(request: Result<DocumentReference>): void {

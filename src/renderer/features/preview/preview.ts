@@ -98,16 +98,6 @@ function createBlock(
   return element;
 }
 
-const PREVIEW_PHASE_SAMPLE_LIMIT = 4_096;
-const previewPhaseSample = {
-  blocks: 0,
-  sanitizeMs: 0,
-  rewriteAssetsMs: 0,
-  replaceChildrenMs: 0,
-  deferredSlices: 0,
-  deferredWaitMs: 0,
-};
-
 function updateBlock(
   element: HTMLDivElement,
   block: RenderBlock,
@@ -118,22 +108,9 @@ function updateBlock(
   element.dataset["line"] = String(block.startLine);
   element.dataset["version"] = String(version);
   recordShiftTable(element, wiring.preview, shifts);
-  const sample = previewPhaseSample.blocks < PREVIEW_PHASE_SAMPLE_LIMIT;
-  const start = sample ? performance.now() : 0;
   const fragment = sanitizeRenderedFragment(block.html);
-  const sanitized = sample ? performance.now() : 0;
   wiring.rewritePreviewAssets(fragment);
-  const rewritten = sample ? performance.now() : 0;
   element.replaceChildren(fragment);
-  if (sample) {
-    previewPhaseSample.replaceChildrenMs += performance.now() - rewritten;
-    previewPhaseSample.sanitizeMs += sanitized - start;
-    previewPhaseSample.rewriteAssetsMs += rewritten - sanitized;
-    previewPhaseSample.blocks += 1;
-    if (previewPhaseSample.blocks === PREVIEW_PHASE_SAMPLE_LIMIT) {
-      performance.mark("preview-block-phases", { detail: previewPhaseSample });
-    }
-  }
 }
 
 function appendBlocks(
@@ -420,14 +397,10 @@ export function wireRenderWorker(
     }, 0);
   }
 
-  let deferredAt = 0;
   const deferAppend = (
     pending: NonNullable<typeof pendingAppend>,
     waitForFrame: boolean,
   ): void => {
-    if (previewPhaseSample.blocks < PREVIEW_PHASE_SAMPLE_LIMIT) {
-      deferredAt = performance.now();
-    }
     if (waitForFrame) {
       pending.frame = requestAnimationFrame(() => {
         pending.timer = window.setTimeout(flushAppend, 0);
@@ -502,10 +475,6 @@ export function wireRenderWorker(
       pending.response.epoch !== current.epoch) {
       scheduleQueuedResponse();
       return;
-    }
-    if (previewPhaseSample.blocks < PREVIEW_PHASE_SAMPLE_LIMIT) {
-      previewPhaseSample.deferredWaitMs += performance.now() - deferredAt;
-      previewPhaseSample.deferredSlices += 1;
     }
     const applied = applyAccepted(pending.response, pending.requestFill);
     if (!applied.accepted) {

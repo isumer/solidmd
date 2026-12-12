@@ -285,15 +285,11 @@ export async function initializeApplication(
     app.quit();
     return;
   }
-  performance.mark("cold-start-argv-enqueued");
   const startupRequests = openRequests.enqueueArguments(
     userFileArguments(process.argv),
     process.cwd(),
-  ).then(() => {
-    performance.mark("cold-start-argv-resolved");
-  });
+  );
   await app.whenReady();
-  performance.mark("cold-start-app-ready");
   applicationReady();
   // The renderer loads in its own process, so the window starts first and the
   // menu is built while it loads. OpenRequests runs its operations in order,
