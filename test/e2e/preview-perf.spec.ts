@@ -487,6 +487,57 @@ test("AC-PERF-09: fling-scrolling the 500 KB preview has no frame over 32 ms", {
   }
 });
 
+interface ShiftTraceEvent {
+  name: string;
+  ph: string;
+  pid: number;
+  tid: number;
+  ts: number;
+  dur?: number;
+}
+
+async function startShiftDiagnostics(page: Page): Promise<(() => Promise<void>) | undefined> {
+  if (process.env["SHIFT_TABLE_DIAGNOSTICS"] !== "1") {
+    return undefined;
+  }
+  const session = await page.context().newCDPSession(page);
+  const events: ShiftTraceEvent[] = [];
+  await session.send("Performance.enable");
+  session.on("Tracing.dataCollected", ({ value }) => {
+    // Chromium emits numeric trace coordinates despite the generated CDP type.
+    for (const event of value as unknown as ShiftTraceEvent[]) {
+      if (event.name.startsWith("shift-table-") ||
+        (event.ph === "X" && (event.name === "MinorGC" || event.name === "MajorGC"))) {
+        events.push(event);
+      }
+    }
+  });
+  await session.send("Tracing.start", { categories: "-*,blink.user_timing,devtools.timeline" });
+  return async () => {
+    const ended = new Promise<void>((resolve) => {
+      session.once("Tracing.tracingComplete", () => resolve());
+    });
+    await session.send("Tracing.end");
+    await ended;
+    const { metrics } = await session.send("Performance.getMetrics");
+    const marks = await page.evaluate(() => performance.getEntriesByType("mark")
+      .filter((entry) => entry.name.startsWith("shift-table-"))
+      .map((entry) => ({ name: entry.name, ms: entry.startTime, queueMs: (entry as PerformanceMark).detail as number })));
+    const start = events.find((entry) => entry.name === "shift-table-16384");
+    const end = events.find((entry) => entry.name === "shift-table-32768");
+    const gc = start && end ? events.filter((entry) =>
+      entry.pid === start.pid && entry.tid === start.tid && entry.ts >= start.ts &&
+      entry.ts < end.ts && (entry.name === "MinorGC" || entry.name === "MajorGC")) : null;
+    console.log(JSON.stringify({
+      shiftDiagnostics: marks,
+      gcCount: gc?.length,
+      gcMs: gc?.reduce((total, entry) => total + (entry.dur ?? 0) / 1000, 0),
+      heapAtStop: metrics.find((metric) => metric.name === "JSHeapUsedSize")?.value,
+    }));
+    await session.detach();
+  };
+}
+
 test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
   tag: "@AC-PERF-09",
   annotation: { type: "AC-PERF-09" },
@@ -494,6 +545,7 @@ test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
   test.skip(process.platform === "darwin", AC_PERF_09_MAC_SKIP);
   const firstLine = (await fs.readFile(large20, "utf8")).split("\n")[0] ?? "";
   const { application, page } = await launchEditor(large20);
+  const stopDiagnostics = await startShiftDiagnostics(page);
   try {
     const started = Date.now();
     await openPreview(page, firstLine);
@@ -505,7 +557,11 @@ test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
     console.log(`AC-PERF-09 20MB render complete after ${String(Date.now() - started)}ms`);
     await expectSmoothScroll(page, "AC-PERF-09 20MB scroll");
   } finally {
-    await closeEditor(application, page);
+    try {
+      await stopDiagnostics?.();
+    } finally {
+      await closeEditor(application, page);
+    }
   }
 });
 

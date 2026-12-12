@@ -168,9 +168,34 @@ jobs:
         run: |
           sudo chown root:root node_modules/electron/dist/chrome-sandbox
           sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
+      - name: Compare the baseline and candidate on the same runner
+        env:
+          MDEDITOR_CPU_THROTTLE: 4
+          SHIFT_TABLE_DIAGNOSTICS: 1
+        run: |
+          baseline=7f982daccd9bd92ae63a651c6e5c137091e629a0
+          candidate=$(git rev-parse HEAD)
+          source=src/renderer/features/preview/previewDocuments.ts
+          git fetch --no-tags --depth=1 origin "$baseline"
+          trap 'git show "$candidate:$source" > "$source"' EXIT
+          result=0
+          for revision in "$baseline" "$candidate" "$candidate" "$baseline"; do
+            git show "$revision:$source" > "$source"
+            npm run build
+            status=0
+            node scripts/run-e2e.cjs test/e2e/preview-perf.spec.ts \
+              --grep 'fling-scrolling the 20 MB preview' || status=$?
+            echo "ShiftTable comparison: revision=$revision exit=$status"
+            if [ "$status" -ne 0 ]; then
+              result=$status
+            fi
+          done
+          exit "$result"
       - name: Build the app for end-to-end tests
+        if: success() || failure()
         run: npm run build
       - name: Run throttled performance end-to-end tests
+        if: success() || failure()
         env:
           MDEDITOR_CPU_THROTTLE: 4
         run: node scripts/run-e2e.cjs test/e2e/preview-perf.spec.ts test/e2e/io-worker.spec.ts
