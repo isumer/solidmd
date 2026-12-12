@@ -495,31 +495,25 @@ test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
   const firstLine = (await fs.readFile(large20, "utf8")).split("\n")[0] ?? "";
   const { application, page } = await launchEditor(large20);
   try {
-    const metricsSession = await page.context().newCDPSession(page);
-    await metricsSession.send("Performance.enable");
-    const metricNames = new Set([
-      "Timestamp", "Nodes", "LayoutDuration", "RecalcStyleDuration",
-      "ScriptDuration", "TaskDuration",
-    ]);
     page.on("console", (message) => {
       const line = message.text();
-      if (!line.startsWith("PR112 preview profile ")) return;
-      console.log(line);
-      if (!line.startsWith("PR112 preview profile DOM ")) return;
-      void metricsSession.send("Performance.getMetrics").then(({ metrics }) => {
-        const values = Object.fromEntries(metrics.filter(({ name }) => metricNames.has(name))
-          .map(({ name, value }) => [name, value]));
-        console.log(`PR112 browser metrics ${line.slice(line.indexOf("{"))} ${JSON.stringify(values)}`);
-      }).catch((error: unknown) => {
-        console.log(`PR112 browser metrics unavailable: ${String(error)}`);
-      });
+      if (line.startsWith("PR112 preview profile ")) console.log(line);
     });
+    if (process.env["PR112_FILL_PRIORITY"] === "user-visible") {
+      await page.evaluate(() => {
+        const postTask = scheduler.postTask.bind(scheduler);
+        scheduler.postTask = (callback, options) => postTask(
+          callback,
+          options?.priority === "background"
+            ? { ...options, priority: "user-visible" }
+            : options,
+        );
+      });
+    }
     const started = Date.now();
     await openPreview(page, firstLine);
-    // Compare the existing intersection with a selector rooted at the preview ID.
-    const renderComplete = process.env["PR112_ID_ROOTED_WAIT"] === "1"
-      ? page.locator('#preview[data-testid="preview"][data-render-complete="true"]')
-      : page.getByTestId("preview").and(page.locator('[data-render-complete="true"]'));
+    const renderComplete = page.getByTestId("preview")
+      .and(page.locator('[data-render-complete="true"]'));
     await renderComplete.waitFor({ state: "attached", timeout: 360_000 });
     // Bounded fill batches need about 4.4 minutes for 114,567 blocks on this machine.
     console.log(`AC-PERF-09 20MB render complete after ${String(Date.now() - started)}ms`);

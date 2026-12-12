@@ -142,20 +142,20 @@ jobs:
         env:
           MDEDITOR_CPU_THROTTLE: 4
         run: node scripts/run-e2e.cjs test/e2e/preview-perf.spec.ts test/e2e/io-worker.spec.ts
-      - name: Compare PR 112 preview completion selectors
+      - name: Compare PR 112 preview fill task priorities
         if: "!cancelled() && steps.throttled-build.outcome == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/feature/sidebar-e2e-load-flake'"
         env:
           MDEDITOR_CPU_THROTTLE: 4
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          for mode in 0 1; do
+          for priority in background user-visible; do
             status=0
-            echo "PR112 selector mode: $mode"
-            PR112_ID_ROOTED_WAIT="$mode" PLAYWRIGHT_JUNIT_OUTPUT_FILE="reports/pr112-selector-$mode.xml" \
+            echo "PR112 fill priority: $priority"
+            PR112_FILL_PRIORITY="$priority" PLAYWRIGHT_JUNIT_OUTPUT_FILE="reports/pr112-priority-$priority.xml" \
               node scripts/run-e2e.cjs test/e2e/preview-perf.spec.ts \
-              --output "test-results/pr112-selector-$mode" --grep 'fling-scrolling the 20 MB' || status=$?
-            echo "PR112 selector mode $mode exit: $status"
+              --output "test-results/pr112-priority-$priority" --grep 'fling-scrolling the 20 MB' || status=$?
+            echo "PR112 fill priority $priority exit: $status"
           done
       - name: Upload failure diagnostics
         if: failure()
