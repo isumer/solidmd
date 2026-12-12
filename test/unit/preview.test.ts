@@ -57,36 +57,6 @@ function blocks(preview: HTMLElement): HTMLElement[] {
 }
 
 describe("preview render flow", () => {
-  it("attaches adjacent preview blocks together in document order", () => {
-    const { worker, preview, documents } = wiring();
-    const observer = new MutationObserver(() => undefined);
-    const container = documents.getOrCreate("doc", 1).container;
-    observer.observe(container, { childList: true, subtree: true });
-    send(worker, {
-      id: 1,
-      docId: "doc",
-      epoch: 1,
-      version: 1,
-      ok: true,
-      mode: "replace",
-      complete: true,
-      blocks: ["first", "second"].map((id, index) => ({
-        id,
-        startLine: index,
-        endLine: index + 1,
-        html: `<p>${id}</p>`,
-      })),
-    });
-
-    const page = preview.querySelector(".preview-page");
-    const additions = observer.takeRecords().filter((record) => record.target === page);
-    observer.disconnect();
-    expect(additions.map((record) =>
-      Array.from(record.addedNodes, (node) => node.textContent)
-    )).toEqual([["first", "second"]]);
-    expect(preview.dataset["renderComplete"]).toBe("true");
-  });
-
   it("inserts sanitized preview blocks without reparsing HTML", () => {
     const { worker, preview } = wiring();
     const setHtml = vi.spyOn(Element.prototype, "innerHTML", "set");

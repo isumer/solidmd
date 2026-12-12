@@ -110,32 +110,16 @@ test("an argv file is editable within the cold-start budget", {
   annotation: { type: "AC-PERF-03" },
 }, async () => {
   const startedAt = performance.now();
-  let connected = 0;
-  let windowReady = 0;
-  const { application, page } = await launchEditor(fixturePath, {
-    onConnected: () => { connected = performance.now() - startedAt; },
-    onPage: () => { windowReady = performance.now() - startedAt; },
-  });
-  const titleReady = performance.now() - startedAt;
+  const { application, page } = await launchEditor(fixturePath);
   try {
     const editor = page.getByTestId("editor").locator(".cm-content");
     await expect(editor).toContainText("Sample document");
-    const hydrated = performance.now() - startedAt;
     await editor.click();
-    const focused = performance.now() - startedAt;
     await page.keyboard.press("Control+End");
-    const endKey = performance.now() - startedAt;
     await page.keyboard.type(" cold-start-ready");
-    const typed = performance.now() - startedAt;
     await expect(editor).toContainText("cold-start-ready");
 
-    const editable = performance.now() - startedAt;
-    console.log(`PR112 cold start ${JSON.stringify({ connected, windowReady, titleReady, hydrated, focused, endKey, typed, editable })}`);
-    const marks = await page.evaluate(() => performance.getEntriesByType("mark")
-      .filter(({ name }) => name.startsWith("pr112-"))
-      .map(({ name, startTime }) => ({ name, startTime })));
-    console.log(`PR112 cold renderer ${JSON.stringify(marks)}`);
-    expect(editable).toBeLessThan(2_000);
+    expect(performance.now() - startedAt).toBeLessThan(2_000);
   } finally {
     await closeEditor(application, page);
   }
