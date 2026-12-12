@@ -494,11 +494,26 @@ test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
   test.skip(process.platform === "darwin", AC_PERF_09_MAC_SKIP);
   const firstLine = (await fs.readFile(large20, "utf8")).split("\n")[0] ?? "";
   const { application, page } = await launchEditor(large20);
-  page.on("console", (message) => {
-    const line = message.text();
-    if (line.startsWith("PR112 preview profile ")) console.log(line);
-  });
   try {
+    const metricsSession = await page.context().newCDPSession(page);
+    await metricsSession.send("Performance.enable");
+    const metricNames = new Set([
+      "Timestamp", "Nodes", "LayoutDuration", "RecalcStyleDuration",
+      "ScriptDuration", "TaskDuration",
+    ]);
+    page.on("console", (message) => {
+      const line = message.text();
+      if (!line.startsWith("PR112 preview profile ")) return;
+      console.log(line);
+      if (!line.startsWith("PR112 preview profile DOM ")) return;
+      void metricsSession.send("Performance.getMetrics").then(({ metrics }) => {
+        const values = Object.fromEntries(metrics.filter(({ name }) => metricNames.has(name))
+          .map(({ name, value }) => [name, value]));
+        console.log(`PR112 browser metrics ${line.slice(line.indexOf("{"))} ${JSON.stringify(values)}`);
+      }).catch((error: unknown) => {
+        console.log(`PR112 browser metrics unavailable: ${String(error)}`);
+      });
+    });
     const started = Date.now();
     await openPreview(page, firstLine);
     // Keep the wait in the renderer so each poll does not capture a Playwright DOM snapshot.
