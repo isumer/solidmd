@@ -135,6 +135,11 @@ function appendBlocks(
       break;
     }
   }
+  const first = blocks[0]?.id ?? "";
+  const index = Number(first.slice(6));
+  if ((index >= 2048 && index < 2210) || (index >= 26624 && index < 26786)) {
+    console.log(`fill-trace dom ${first} ${String(appendedBlockCount)} ${String(performance.timeOrigin + start)} ${String(performance.timeOrigin + performance.now())}`);
+  }
   if (appendMeasureCount === 0) {
     performance.clearMeasures("preview-append");
     performance.measure("preview-append", { start, end: performance.now() });
@@ -401,6 +406,11 @@ export function wireRenderWorker(
     pending: NonNullable<typeof pendingAppend>,
     waitForFrame: boolean,
   ): void => {
+    const first = pending.response.blocks[0]?.id ?? "";
+    const index = Number(first.slice(6));
+    if ((index >= 2048 && index < 2210) || (index >= 26624 && index < 26786)) {
+      console.log(`fill-trace enqueue ${first} ${String(performance.timeOrigin + performance.now())}`);
+    }
     if (waitForFrame) {
       pending.frame = requestAnimationFrame(() => {
         pending.timer = window.setTimeout(flushAppend, 0);

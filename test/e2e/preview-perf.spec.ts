@@ -496,6 +496,13 @@ test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
   const { application, page } = await launchEditor(large20);
   try {
     const started = Date.now();
+    page.on("console", (message) => {
+      const trace = message.text();
+      if (trace.startsWith("fill-trace ")) {
+        console.log(trace);
+      }
+    });
+    console.log(`fill-trace test-start ${String(started)}`);
     await openPreview(page, firstLine);
     // Keep the wait in the renderer so each poll does not capture a Playwright DOM snapshot.
     await page.getByTestId("preview")
@@ -505,6 +512,7 @@ test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
     console.log(`AC-PERF-09 20MB render complete after ${String(Date.now() - started)}ms`);
     await expectSmoothScroll(page, "AC-PERF-09 20MB scroll");
   } finally {
+    console.log(`fill-trace test-end ${String(Date.now())}`);
     await closeEditor(application, page);
   }
 });
