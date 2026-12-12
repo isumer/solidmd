@@ -111,15 +111,20 @@ test("an argv file is editable within the cold-start budget", {
 }, async () => {
   const startedAt = performance.now();
   const { application, page } = await launchEditor(fixturePath);
+  const launched = performance.now() - startedAt;
   try {
     const editor = page.getByTestId("editor").locator(".cm-content");
     await expect(editor).toContainText("Sample document");
+    const hydrated = performance.now() - startedAt;
     await editor.click();
+    const focused = performance.now() - startedAt;
     await page.keyboard.press("Control+End");
     await page.keyboard.type(" cold-start-ready");
     await expect(editor).toContainText("cold-start-ready");
 
-    expect(performance.now() - startedAt).toBeLessThan(2_000);
+    const editable = performance.now() - startedAt;
+    console.log(`PR112 cold start ${JSON.stringify({ launched, hydrated, focused, editable })}`);
+    expect(editable).toBeLessThan(2_000);
   } finally {
     await closeEditor(application, page);
   }
