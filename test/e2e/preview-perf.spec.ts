@@ -495,26 +495,12 @@ test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
   const firstLine = (await fs.readFile(large20, "utf8")).split("\n")[0] ?? "";
   const { application, page } = await launchEditor(large20);
   try {
-    page.on("console", (message) => {
-      const line = message.text();
-      if (line.startsWith("PR112 preview profile ")) console.log(line);
-    });
-    if (process.env["PR112_FILL_PRIORITY"] === "user-visible") {
-      await page.evaluate(() => {
-        const postTask = scheduler.postTask.bind(scheduler);
-        scheduler.postTask = (callback, options) => postTask(
-          callback,
-          options?.priority === "background"
-            ? { ...options, priority: "user-visible" }
-            : options,
-        );
-      });
-    }
     const started = Date.now();
     await openPreview(page, firstLine);
-    const renderComplete = page.getByTestId("preview")
-      .and(page.locator('[data-render-complete="true"]'));
-    await renderComplete.waitFor({ state: "attached", timeout: 360_000 });
+    // Keep the wait in the renderer so each poll does not capture a Playwright DOM snapshot.
+    await page.getByTestId("preview")
+      .and(page.locator('[data-render-complete="true"]'))
+      .waitFor({ state: "attached", timeout: 360_000 });
     // Bounded fill batches need about 4.4 minutes for 114,567 blocks on this machine.
     console.log(`AC-PERF-09 20MB render complete after ${String(Date.now() - started)}ms`);
     await expectSmoothScroll(page, "AC-PERF-09 20MB scroll");

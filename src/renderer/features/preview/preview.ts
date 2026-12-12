@@ -113,16 +113,6 @@ function updateBlock(
   element.replaceChildren(fragment);
 }
 
-const previewProfile = {
-  blocks: 0, slices: 0, domMs: 0, acks: 0, ackWaitMs: 0, frames: 0, frameWaitMs: 0,
-  tasksQueued: 0, tasksStarted: 0, tasksFlushed: 0, taskWaitMs: 0,
-  fillTriggers: 0, workerReplies: 0, workerReplyMs: 0,
-  workerFillsHandled: 0, workerFillDispatchMs: 0,
-};
-
-const PROFILE_BLOCK_INTERVAL = 2048;
-let profileLastAckAt: number | undefined;
-
 function appendBlocks(
   blocks: readonly RenderBlock[],
   version: number,
@@ -150,12 +140,6 @@ function appendBlocks(
     performance.measure("preview-append", { start, end: performance.now() });
   }
   appendMeasureCount = (appendMeasureCount + 1) % APPEND_MEASURE_INTERVAL;
-  previewProfile.blocks += appendedBlockCount;
-  previewProfile.slices += 1;
-  previewProfile.domMs += performance.now() - start;
-  if (previewProfile.blocks % PROFILE_BLOCK_INTERVAL < appendedBlockCount) {
-    console.info(`PR112 preview profile ${JSON.stringify(previewProfile)}`);
-  }
   return appendedBlockCount;
 }
 
@@ -310,7 +294,6 @@ function applyBlocks(
   }
   const appliedCompleteResult = result.mode === "patch" ||
     appliedBlockCount === result.blocks.length;
-
   wiring.preview.dataset["renderComplete"] = String(
     result.complete && appliedCompleteResult,
   );
@@ -360,12 +343,7 @@ function requestNextFill(
   response: RenderResult & { ok: true; mode: "append" },
   deferToTask: boolean,
 ): void {
-  const queuedAt = performance.now();
-  previewProfile.fillTriggers += 1;
   const postFillReady = (): void => {
-    previewProfile.acks += 1;
-    profileLastAckAt = performance.now();
-    previewProfile.ackWaitMs += profileLastAckAt - queuedAt;
     renderWorker.postMessage({
       op: "fill-ready",
       docId: response.docId,
@@ -401,7 +379,6 @@ export function wireRenderWorker(
     timer: number;
   } | null = null;
   const queuedResponses: RenderResponse[] = [];
-  const fillReceivedAt = new WeakMap<RenderResponse, number>();
   let queuedResponseTimer = 0;
 
   function scheduleQueuedResponse(): void {
@@ -425,10 +402,7 @@ export function wireRenderWorker(
     waitForFrame: boolean,
   ): void => {
     if (waitForFrame) {
-      const queuedAt = performance.now();
       pending.frame = requestAnimationFrame(() => {
-        previewProfile.frames += 1;
-        previewProfile.frameWaitMs += performance.now() - queuedAt;
         pending.timer = window.setTimeout(flushAppend, 0);
       });
       return;
@@ -440,13 +414,8 @@ export function wireRenderWorker(
     };
     if (pending.requestFill && scheduler !== undefined) {
       // Yield to input without paying nested timer delays between fill slices.
-      const queuedAt = performance.now();
-      previewProfile.tasksQueued += 1;
       void scheduler.postTask(() => {
-        previewProfile.tasksStarted += 1;
-        previewProfile.taskWaitMs += performance.now() - queuedAt;
         if (pendingAppend === pending) {
-          previewProfile.tasksFlushed += 1;
           flushAppend();
         }
       }, { priority: "background" });
@@ -550,12 +519,6 @@ export function wireRenderWorker(
       return;
     }
     if (response.ok && response.mode === "append") {
-      const receivedAt = fillReceivedAt.get(response);
-      if (receivedAt !== undefined) {
-        previewProfile.workerFillsHandled += 1;
-        previewProfile.workerFillDispatchMs += performance.now() - receivedAt;
-        fillReceivedAt.delete(response);
-      }
       const applied = applyAccepted(response, true);
       if (!applied.accepted ||
         applied.appliedBlockCount === response.blocks.length) {
@@ -596,16 +559,6 @@ export function wireRenderWorker(
   }
 
   renderWorker.onmessage = (event: MessageEvent<RenderResponse>) => {
-    const response = event.data;
-    if (!("op" in response) && response.ok && response.mode === "append") {
-      const receivedAt = performance.now();
-      fillReceivedAt.set(response, receivedAt);
-      if (profileLastAckAt !== undefined) {
-        previewProfile.workerReplies += 1;
-        previewProfile.workerReplyMs += receivedAt - profileLastAckAt;
-        profileLastAckAt = undefined;
-      }
-    }
     if (pendingAppend !== null) {
       flushAppend();
       if (pendingAppend !== null || queuedResponses.length > 0) {
