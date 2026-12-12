@@ -98,6 +98,69 @@ function createBlock(
   return element;
 }
 
+function newPhaseWindow() {
+  return {
+    blocks: 0, queueMs: 0, applyMs: 0, sanitizeMs: 0, contentMs: 0,
+    eligible: 0, hits: 0, lookupMs: 0, hitCloneMs: 0, missCloneMs: 0,
+    hitSanitizeMs: 0, cachedMisses: 0, evictions: 0,
+  };
+}
+
+let phaseWindow = newPhaseWindow();
+let phaseStart = 0;
+let phaseBlocks = 0;
+let phaseReports = 0;
+const phaseCache = new Map<string, DocumentFragment>();
+window.addEventListener("measure-preview-fill", () => {
+  phaseStart = performance.now();
+}, { once: true });
+
+function measureSanitize(html: string): DocumentFragment {
+  const start = performance.now();
+  const fragment = sanitizeRenderedFragment(html);
+  const sanitized = performance.now();
+  phaseWindow.sanitizeMs += sanitized - start;
+  phaseWindow.blocks += 1;
+  if (html.length > 4096) return fragment;
+
+  phaseWindow.eligible += 1;
+  const cached = phaseCache.get(html);
+  const lookedUp = performance.now();
+  phaseWindow.lookupMs += lookedUp - sanitized;
+  if (cached !== undefined) {
+    cached.cloneNode(true);
+    phaseWindow.hits += 1;
+    phaseWindow.hitCloneMs += performance.now() - lookedUp;
+    phaseWindow.hitSanitizeMs += sanitized - start;
+  } else {
+    if (phaseCache.size === 256) {
+      const oldest = phaseCache.keys().next();
+      if (!oldest.done) phaseCache.delete(oldest.value);
+      phaseWindow.evictions += 1;
+    }
+    phaseCache.set(html, fragment.cloneNode(true) as DocumentFragment);
+    phaseWindow.cachedMisses += 1;
+    phaseWindow.missCloneMs += performance.now() - lookedUp;
+  }
+  return fragment;
+}
+
+function reportPhaseWindow(now: number, complete: boolean): void {
+  if (phaseWindow.blocks === 0 || (phaseWindow.blocks < 4096 && !complete)) return;
+  const from = phaseBlocks;
+  phaseBlocks += phaseWindow.blocks;
+  console.log("preview-fill-phases " + JSON.stringify({
+    from, to: phaseBlocks, startMs: phaseStart, endMs: now, ...phaseWindow,
+  }));
+  phaseWindow = newPhaseWindow();
+  phaseStart = now;
+  phaseReports += 1;
+  if (complete || phaseReports === 128) {
+    phaseStart = 0;
+    phaseCache.clear();
+  }
+}
+
 function updateBlock(
   element: HTMLDivElement,
   block: RenderBlock,
@@ -108,9 +171,13 @@ function updateBlock(
   element.dataset["line"] = String(block.startLine);
   element.dataset["version"] = String(version);
   recordShiftTable(element, wiring.preview, shifts);
-  const fragment = sanitizeRenderedFragment(block.html);
+  const fragment = phaseStart === 0
+    ? sanitizeRenderedFragment(block.html)
+    : measureSanitize(block.html);
+  const contentStart = phaseStart === 0 ? 0 : performance.now();
   wiring.rewritePreviewAssets(fragment);
   element.replaceChildren(fragment);
+  if (contentStart !== 0) phaseWindow.contentMs += performance.now() - contentStart;
 }
 
 function appendBlocks(
@@ -377,6 +444,7 @@ export function wireRenderWorker(
     requestFill: boolean;
     frame: number;
     timer: number;
+    queuedAt?: number;
   } | null = null;
   const queuedResponses: RenderResponse[] = [];
   let queuedResponseTimer = 0;
@@ -401,6 +469,7 @@ export function wireRenderWorker(
     pending: NonNullable<typeof pendingAppend>,
     waitForFrame: boolean,
   ): void => {
+    if (phaseStart !== 0) pending.queuedAt = performance.now();
     if (waitForFrame) {
       pending.frame = requestAnimationFrame(() => {
         pending.timer = window.setTimeout(flushAppend, 0);
@@ -427,7 +496,9 @@ export function wireRenderWorker(
   const applyAccepted = (
     response: RenderResult,
     requestFill: boolean,
+    queuedAt?: number,
   ): AppliedRenderResult => {
+    const start = phaseStart === 0 ? 0 : performance.now();
     performance.clearMarks("preview-apply-start");
     performance.clearMarks("preview-apply-end");
     performance.mark("preview-apply-start");
@@ -459,6 +530,13 @@ export function wireRenderWorker(
         );
       }
     }
+    if (start !== 0 && applied.accepted && response.ok) {
+      const end = performance.now();
+      if (queuedAt !== undefined) phaseWindow.queueMs += start - queuedAt;
+      phaseWindow.applyMs += end - start;
+      reportPhaseWindow(end, response.complete &&
+        applied.appliedBlockCount === response.blocks.length);
+    }
     return applied;
   };
 
@@ -476,7 +554,7 @@ export function wireRenderWorker(
       scheduleQueuedResponse();
       return;
     }
-    const applied = applyAccepted(pending.response, pending.requestFill);
+    const applied = applyAccepted(pending.response, pending.requestFill, pending.queuedAt);
     if (!applied.accepted) {
       scheduleQueuedResponse();
       return;

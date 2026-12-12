@@ -487,6 +487,29 @@ test("AC-PERF-09: fling-scrolling the 500 KB preview has no frame over 32 ms", {
   }
 });
 
+async function observeFillPhases(page: Page): Promise<void> {
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Performance.enable");
+  const names = ["Timestamp", "TaskDuration", "ScriptDuration", "LayoutDuration", "RecalcStyleDuration"];
+  const reportMetrics = async (to: number): Promise<void> => {
+    const { metrics } = await cdp.send("Performance.getMetrics");
+    console.log("preview-fill-cdp " + JSON.stringify({
+      to,
+      ...Object.fromEntries(metrics.filter(({ name }) => names.includes(name))
+        .map(({ name, value }) => [name, value])),
+    }));
+  };
+  await reportMetrics(0);
+  page.on("console", (message) => {
+    const line = message.text();
+    if (!/^preview-fill-phases \{["0-9.:,A-Za-z+-]+\}$/.test(line)) return;
+    console.log(line);
+    void reportMetrics(Number(/"to":(\d+)/.exec(line)?.[1]))
+      .catch(() => console.log("preview-fill-cdp unavailable"));
+  });
+  await page.evaluate(() => window.dispatchEvent(new Event("measure-preview-fill")));
+}
+
 test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
   tag: "@AC-PERF-09",
   annotation: { type: "AC-PERF-09" },
@@ -495,6 +518,9 @@ test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
   const firstLine = (await fs.readFile(large20, "utf8")).split("\n")[0] ?? "";
   const { application, page } = await launchEditor(large20);
   try {
+    if (process.platform === "linux" && process.env["MDEDITOR_CPU_THROTTLE"] === "4") {
+      await observeFillPhases(page);
+    }
     const started = Date.now();
     await openPreview(page, firstLine);
     // Keep the wait in the renderer so each poll does not capture a Playwright DOM snapshot.
