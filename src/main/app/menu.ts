@@ -182,7 +182,9 @@ export function createMenu(checkForUpdates: () => void = () => undefined): void 
     electronMenuHost(),
     { checkForUpdates, send: sendMenuCommand },
   );
+  performance.mark("cold-start-menu-start");
   menuController.installSkeleton();
+  performance.mark("cold-start-menu-end");
 }
 
 export function applyMenuContribution(contribution: MenuContribution): void {

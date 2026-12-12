@@ -188,7 +188,9 @@ export function createOpenRequests(fileService: DocumentGrantService): OpenReque
 
 export function registerOpenRequestIpcHandler(openRequests: OpenRequests): void {
   handle(fileContracts.openRequestsReady, async (_request, context) => {
+    performance.mark("cold-start-ready-ipc-start");
     await openRequests.setRendererReady();
+    performance.mark("cold-start-ready-ipc-end");
     return {
       notice: startupNotice,
       productName: app.getName(),
