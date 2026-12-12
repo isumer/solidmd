@@ -136,11 +136,27 @@ jobs:
           sudo chown root:root node_modules/electron/dist/chrome-sandbox
           sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
       - name: Build the app for end-to-end tests
+        id: throttled-build
         run: npm run build
       - name: Run throttled performance end-to-end tests
         env:
           MDEDITOR_CPU_THROTTLE: 4
         run: node scripts/run-e2e.cjs test/e2e/preview-perf.spec.ts test/e2e/io-worker.spec.ts
+      - name: Compare PR 112 preview completion selectors
+        if: "!cancelled() && steps.throttled-build.outcome == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/feature/sidebar-e2e-load-flake'"
+        env:
+          MDEDITOR_CPU_THROTTLE: 4
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          for mode in 0 1; do
+            status=0
+            echo "PR112 selector mode: $mode"
+            PR112_ID_ROOTED_WAIT="$mode" PLAYWRIGHT_JUNIT_OUTPUT_FILE="reports/pr112-selector-$mode.xml" \
+              node scripts/run-e2e.cjs test/e2e/preview-perf.spec.ts \
+              --output "test-results/pr112-selector-$mode" --grep 'fling-scrolling the 20 MB' || status=$?
+            echo "PR112 selector mode $mode exit: $status"
+          done
       - name: Upload failure diagnostics
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
