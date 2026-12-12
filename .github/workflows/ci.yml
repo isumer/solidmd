@@ -171,34 +171,9 @@ jobs:
       - name: Build the app for end-to-end tests
         run: npm run build
       - name: Run throttled performance end-to-end tests
-        id: throttled_suite
         env:
           MDEDITOR_CPU_THROTTLE: 4
         run: node scripts/run-e2e.cjs test/e2e/preview-perf.spec.ts test/e2e/io-worker.spec.ts
-      - name: Compare 500 KB preview on the same throttled runner
-        if: ${{ !cancelled() && steps.throttled_suite.outcome != 'skipped' }}
-        env:
-          MDEDITOR_CPU_THROTTLE: 4
-        run: |
-          original_head=$(git rev-parse HEAD)
-          trap 'git switch --detach "$original_head"' EXIT
-          baseline=332b3ae42400797d6eb55a4c8e7ac0eea10d521e
-          candidate=4f0aa0651a7cbe17b9b286b44901f06decaed0ae
-          git fetch --no-tags --depth=1 origin "$baseline" "$candidate"
-          result=0
-          for revision in "$baseline" "$candidate"; do
-            git switch --detach "$revision"
-            npm run build
-            test_result=0
-            node scripts/run-e2e.cjs test/e2e/preview-perf.spec.ts \
-              --grep 'fling-scrolling the 500 KB preview' --reporter=line \
-              --output "test-results/comparison-$revision" || test_result=$?
-            echo "$revision 500 KB scroll exit=$test_result"
-            if [ "$test_result" -ne 0 ]; then
-              result=$test_result
-            fi
-          done
-          exit "$result"
       - name: Upload failure diagnostics
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
