@@ -498,6 +498,8 @@ type PreviewTraceEvent = {
 
 const previewTracePaths = {
   RunTask: "task",
+  "ThreadControllerImpl::RunTask": "task",
+  "ThreadController::Task": "task",
   FunctionCall: "script",
   EvaluateScript: "script",
   UpdateLayoutTree: "style",
@@ -534,6 +536,37 @@ function previewTraceIntervals(events: readonly PreviewTraceEvent[]): PreviewTra
   return intervals.sort((left, right) => left.ts - right.ts);
 }
 
+function previewTaskSpans(events: readonly PreviewTraceEvent[]): [number, number][] {
+  const spans: [number, number][] = [];
+  for (const event of events) {
+    const end = event.ts + (event.dur ?? 0);
+    const previous = spans.at(-1);
+    if (previous !== undefined && previous[1] >= event.ts) {
+      previous[1] = Math.max(previous[1], end);
+    } else {
+      spans.push([event.ts, end]);
+    }
+  }
+  return spans;
+}
+
+function previewTaskOverlap(spans: readonly [number, number][], from: number, to: number): number {
+  let low = 0;
+  let high = spans.length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if ((spans[middle]?.[1] ?? Infinity) <= from) low = middle + 1;
+    else high = middle;
+  }
+  let overlap = 0;
+  for (let index = low; index < spans.length; index += 1) {
+    const span = spans[index];
+    if (span === undefined || span[0] >= to) break;
+    overlap += Math.max(0, Math.min(to, span[1]) - Math.max(from, span[0]));
+  }
+  return overlap / 1_000;
+}
+
 function reportPreviewTrace(events: PreviewTraceEvent[], dataLoss: boolean): void {
   const marks = events.filter(({ name }) => /^solidmd-preview-blocks-\d+-\d+$/u.test(name))
     .sort((left, right) => left.ts - right.ts);
@@ -541,22 +574,32 @@ function reportPreviewTrace(events: PreviewTraceEvent[], dataLoss: boolean): voi
   const sameThread = events.filter((event) =>
     event.pid === target?.pid && event.tid === target.tid
   ).sort((left, right) => left.ts - right.ts);
-  const targetEvents = previewTraceIntervals(sameThread);
+  const intervals = previewTraceIntervals(sameThread);
+  const taskEvent = ["RunTask", "ThreadControllerImpl::RunTask", "ThreadController::Task"]
+    .find((name) => intervals.some((event) => event.name === name));
+  const tasks = intervals.filter((event) => event.name === taskEvent);
+  const spans = previewTaskSpans(tasks);
+  const targetEvents = intervals.filter((event) => previewTracePath(event.name) !== "task" ||
+    event.name === taskEvent);
   console.log("preview-main-trace " + JSON.stringify({
-    dataLoss, marks: marks.length, tasks: targetEvents.filter(({ name }) => name === "RunTask").length,
+    dataLoss, marks: marks.length, taskEvent, tasks: tasks.length,
   }));
   for (const [index, end] of marks.entries()) {
     const start = marks[index - 1];
     if (start === undefined) continue;
-    const paths = new Map<string, { count: number; ms: number; coveredUntil: number }>();
+    const paths = new Map<string, { count: number; ms: number; taskMs: number; coveredUntil: number }>();
     for (const event of targetEvents) {
       const path = previewTracePath(event.name);
       const from = Math.max(start.ts, event.ts);
       const to = Math.min(end.ts, event.ts + (event.dur ?? 0));
       if (path === undefined || to <= from) continue;
-      const row = paths.get(path) ?? { count: 0, ms: 0, coveredUntil: from };
+      const row = paths.get(path) ?? { count: 0, ms: 0, taskMs: 0, coveredUntil: from };
       row.count += 1;
-      row.ms += Math.max(0, to - Math.max(from, row.coveredUntil)) / 1_000;
+      const uncoveredFrom = Math.max(from, row.coveredUntil);
+      row.ms += Math.max(0, to - uncoveredFrom) / 1_000;
+      if (path !== "task" && to > uncoveredFrom) {
+        row.taskMs += previewTaskOverlap(spans, uncoveredFrom, to);
+      }
       row.coveredUntil = Math.max(row.coveredUntil, to);
       paths.set(path, row);
     }
@@ -565,7 +608,7 @@ function reportPreviewTrace(events: PreviewTraceEvent[], dataLoss: boolean): voi
       to: end.name.slice("solidmd-preview-blocks-".length),
       wallMs: Math.round((end.ts - start.ts) / 1_000),
       paths: Object.fromEntries([...paths].map(([path, row]) =>
-        [path, { count: row.count, ms: Math.round(row.ms) }]
+        [path, { count: row.count, ms: Math.round(row.ms), taskMs: Math.round(row.taskMs) }]
       )),
     }));
   }
@@ -652,7 +695,7 @@ async function startPreviewTrace(page: Page): Promise<() => Promise<void>> {
   try {
     await page.exposeFunction("solidmdStopPreviewTrace", stop);
     await session.send("Tracing.start", {
-      categories: "toplevel,devtools.timeline,blink.user_timing,v8",
+      categories: "toplevel,devtools.timeline,disabled-by-default-devtools.timeline,blink.user_timing,v8",
       options: "record-until-full",
       transferMode: "ReportEvents",
     });
