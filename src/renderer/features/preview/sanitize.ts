@@ -4,6 +4,8 @@ import DOMPurify, { type Config } from "dompurify";
 // narrows that scheme to image sources so links cannot use it.
 const ALLOWED_URI =
   /^(?:doc-asset:|(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i;
+// Only accept the renderer's paragraph shape with literal text and a decimal line.
+const PLAIN_PARAGRAPH = /^<p data-line="([0-9]+)">([ -%'-;=?-~\t\n]*)<\/p>(\n?)(?![\s\S])/u;
 const DOC_ASSET_URL = /^\s*doc-asset:/i;
 
 // A private instance configured once, so the hook and settings apply to every
@@ -32,7 +34,20 @@ const config = {
 purifier.setConfig(config);
 
 export function sanitizeRenderedFragment(html: string): DocumentFragment {
-  return purifier.sanitize(html, config);
+  const [, line, text, newline] = PLAIN_PARAGRAPH.exec(html) ?? [];
+  if (line === undefined || text === undefined || newline === undefined) {
+    return purifier.sanitize(html, config);
+  }
+
+  const fragment = document.createDocumentFragment();
+  const paragraph = document.createElement("p");
+  paragraph.setAttribute("data-line", line);
+  paragraph.textContent = text;
+  fragment.append(paragraph);
+  if (newline !== "") {
+    fragment.append(newline);
+  }
+  return fragment;
 }
 
 export function sanitizeRenderedHtml(html: string): string {
