@@ -505,6 +505,34 @@ test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
     console.log(`AC-PERF-09 20MB render complete after ${String(Date.now() - started)}ms`);
     await expectSmoothScroll(page, "AC-PERF-09 20MB scroll");
   } finally {
+    try {
+      const phases = await page.evaluate((heading) => {
+        if (document.querySelector('[data-testid="preview"] h1')?.textContent !== heading) {
+          return null;
+        }
+        const mark = performance.getEntriesByName("preview-block-phases", "mark").at(-1);
+        if (!(mark instanceof PerformanceMark)) return null;
+        const detail: unknown = mark.detail;
+        if (typeof detail !== "object" || detail === null) return null;
+
+        const fields = [
+          "blocks",
+          "sanitizeMs",
+          "rewriteAssetsMs",
+          "replaceChildrenMs",
+          "deferredSlices",
+          "deferredWaitMs",
+        ] as const;
+        const values = fields.map((field) => Reflect.get(detail, field) as unknown);
+        if (!values.every((value) => typeof value === "number" && Number.isFinite(value))) {
+          return null;
+        }
+        return fields.map((field, index) => `${field}=${String(values[index])}`).join(" ");
+      }, firstLine.replace(/^#+\s*/u, ""));
+      if (phases !== null) console.log(`AC-PERF-09 20MB preview phases ${phases}`);
+    } catch {
+      // The diagnostic must not replace the test result if the renderer closes.
+    }
     await closeEditor(application, page);
   }
 });
