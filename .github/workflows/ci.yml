@@ -48,6 +48,7 @@ jobs:
         # npm 12 does not run install scripts, so fetch the binary explicitly.
         run: node node_modules/electron/install.js
       - name: Enable Electron's setuid sandbox helper
+        id: electron-sandbox
         # Ubuntu 24.04 restricts unprivileged user namespaces; the helper must
         # be root-owned and setuid. Disabling the sandbox would hide the very
         # setting the security tests assert.
@@ -91,7 +92,7 @@ jobs:
       - name: Check acceptance criteria
         run: npm run check:acceptance
       - name: Run full verification on the published revision
-        if: runner.os == 'Linux' && github.event_name == 'push'
+        if: ${{ !cancelled() && runner.os == 'Linux' && github.event_name == 'push' && steps.electron-sandbox.outcome == 'success' }}
         shell: bash
         run: |
           published_ref="$GITHUB_REF"
@@ -102,15 +103,24 @@ jobs:
           published_sha=$(git ls-remote --exit-code origin "$published_ref" | cut -f1)
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$published_sha" = "$GITHUB_SHA"
-          merged_report=$(mktemp)
-          mv reports/e2e-junit.xml "$merged_report"
+          test -z "$(git status --porcelain)"
+          for directory in reports test-results playwright-report; do
+            if [[ -d "$directory" ]]; then
+              mkdir -p ci-before-verify
+              cp -a "$directory" ci-before-verify/
+            fi
+          done
           restore_report() {
+            mkdir -p reports
             if [[ -f reports/e2e-junit.xml ]]; then
               mv reports/e2e-junit.xml reports/verify-e2e-junit.xml
             fi
-            mv "$merged_report" reports/e2e-junit.xml
+            cp ci-before-verify/reports/e2e-junit.xml reports/e2e-junit.xml
           }
-          trap restore_report EXIT
+          if [[ -f reports/e2e-junit.xml ]]; then
+            mv reports/e2e-junit.xml ci-before-verify/reports/e2e-junit.xml
+            trap restore_report EXIT
+          fi
           npm run verify
       - name: Add JUnit summary
         if: always()
@@ -124,6 +134,7 @@ jobs:
             reports/
             test-results/
             playwright-report/
+            ci-before-verify/
           if-no-files-found: ignore
       - name: Upload coverage
         if: always()
