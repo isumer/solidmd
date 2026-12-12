@@ -656,7 +656,16 @@ export class IncrementalRenderState {
     const startLine = this.startOf(index);
     const endLine = this.endOf(index);
     const source = sourceOf(textReader(this.document), startLine, endLine);
+    const measure = index < 4096 && this.document.length >= 20_000_000;
+    const started = measure ? performance.now() : 0;
     const html = this.renderText(source, this.environment());
+    if (measure) {
+      const finished = performance.now();
+      const type = /^<(h[1-6]|p|pre|ul|ol|blockquote|table)\b/.exec(html)?.[1] ?? "other";
+      const name = `pr112:parse:${String(index)}:${type}`;
+      performance.measure(name, { start: started, end: finished });
+      performance.clearMeasures(name);
+    }
     return {
       block: {
         id: chunk.id,

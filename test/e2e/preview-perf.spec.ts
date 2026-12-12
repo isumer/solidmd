@@ -487,6 +487,69 @@ test("AC-PERF-09: fling-scrolling the 500 KB preview has no frame over 32 ms", {
   }
 });
 
+type BlockTraceEvent = {
+  name: string;
+  ph: string;
+  ts: number;
+  tts?: number;
+  dur?: number;
+  tdur?: number;
+};
+
+async function startBlockTrace(page: Page) {
+  if (process.env["MDEDITOR_CPU_THROTTLE"] !== "4") {
+    return async () => {};
+  }
+  const session = await page.context().newCDPSession(page);
+  const samples = new Map<string, { wall: number; cpu: number | undefined }>();
+  const starts = new Map<string, BlockTraceEvent>();
+  session.on("Tracing.dataCollected", ({ value }) => {
+    const events = value as unknown as BlockTraceEvent[];
+    for (const event of events) {
+      if (!event.name.startsWith("pr112:")) continue;
+      if (event.ph === "b" || event.ph === "B") starts.set(event.name, event);
+      const start = starts.get(event.name);
+      if (event.dur !== undefined) {
+        samples.set(event.name, { wall: event.dur, cpu: event.tdur });
+      } else if ((event.ph === "e" || event.ph === "E") && start) {
+        samples.set(event.name, {
+          wall: event.ts - start.ts,
+          cpu: event.tts === undefined || start.tts === undefined ? undefined : event.tts - start.tts,
+        });
+      }
+    }
+  });
+  await session.send("Tracing.start", { categories: "blink.user_timing" });
+  return async () => {
+    const completed = new Promise<void>((resolve) => {
+      session.once("Tracing.tracingComplete", () => { resolve(); });
+    });
+    await session.send("Tracing.end");
+    await completed;
+    const totals = new Map<string, { count: number; wallUs: number; cpuSamples: number; cpuUs: number }>();
+    for (const [name, parse] of samples) {
+      if (!name.startsWith("pr112:parse:")) continue;
+      const key = name.slice("pr112:parse:".length);
+      const sanitize = samples.get(`pr112:sanitize:${key}`);
+      if (!sanitize) continue;
+      const type = key.slice(key.indexOf(":") + 1);
+      for (const [phase, sample] of [["parse", parse], ["sanitize", sanitize]] as const) {
+        const key = `${phase}:${type}`;
+        const total = totals.get(key) ?? { count: 0, wallUs: 0, cpuSamples: 0, cpuUs: 0 };
+        total.count += 1;
+        total.wallUs += sample.wall;
+        if (sample.cpu !== undefined) {
+          total.cpuSamples += 1;
+          total.cpuUs += sample.cpu;
+        }
+        totals.set(key, total);
+      }
+    }
+    console.log(`PR112 matched block durations ${JSON.stringify(Object.fromEntries(totals))}`);
+    await session.detach();
+  };
+}
+
 test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
   tag: "@AC-PERF-09",
   annotation: { type: "AC-PERF-09" },
@@ -494,6 +557,7 @@ test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
   test.skip(process.platform === "darwin", AC_PERF_09_MAC_SKIP);
   const firstLine = (await fs.readFile(large20, "utf8")).split("\n")[0] ?? "";
   const { application, page } = await launchEditor(large20);
+  const stopTrace = await startBlockTrace(page);
   try {
     const started = Date.now();
     await openPreview(page, firstLine);
@@ -505,7 +569,11 @@ test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
     console.log(`AC-PERF-09 20MB render complete after ${String(Date.now() - started)}ms`);
     await expectSmoothScroll(page, "AC-PERF-09 20MB scroll");
   } finally {
-    await closeEditor(application, page);
+    try {
+      await stopTrace();
+    } finally {
+      await closeEditor(application, page);
+    }
   }
 });
 
