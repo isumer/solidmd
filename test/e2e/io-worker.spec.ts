@@ -110,7 +110,14 @@ test("an argv file is editable within the cold-start budget", {
   annotation: { type: "AC-PERF-03" },
 }, async () => {
   const startedAt = performance.now();
-  const { application, page } = await launchEditor(fixturePath);
+  let firstWindowMs = Number.NaN;
+  let editableMs = Number.NaN;
+  const { application, page } = await launchEditor(fixturePath, {
+    onPage: () => {
+      firstWindowMs = performance.now() - startedAt;
+    },
+  });
+  const titleMs = performance.now() - startedAt;
   try {
     const editor = page.getByTestId("editor").locator(".cm-content");
     await expect(editor).toContainText("Sample document");
@@ -119,8 +126,54 @@ test("an argv file is editable within the cold-start budget", {
     await page.keyboard.type(" cold-start-ready");
     await expect(editor).toContainText("cold-start-ready");
 
-    expect(performance.now() - startedAt).toBeLessThan(2_000);
+    editableMs = performance.now() - startedAt;
+    expect(editableMs).toBeLessThan(2_000);
   } finally {
+    if (process.platform === "darwin") {
+      try {
+        const testOrigin = performance.timeOrigin + startedAt;
+        const [main, renderer] = await Promise.all([
+          application.evaluate(() => {
+            const time = (name: string): number | null => {
+              const mark = performance.getEntriesByName(name, "mark")[0];
+              return mark ? performance.timeOrigin + mark.startTime : null;
+            };
+            return {
+              mainStartMs: performance.timeOrigin,
+              appReadyMs: time("cold-start-app-ready"),
+              windowReadyMs: time("cold-start-window-ready"),
+              argvEnqueuedMs: time("cold-start-argv-enqueued"),
+              argvResolvedMs: time("cold-start-argv-resolved"),
+            };
+          }),
+          page.evaluate(() => {
+            const time = (name: string): number | null => {
+              const mark = performance.getEntriesByName(name, "mark")[0];
+              return mark ? performance.timeOrigin + mark.startTime : null;
+            };
+            return {
+              hydrateStartMs: time("cold-start-hydrate-start"),
+              hydrateEndMs: time("cold-start-hydrate-end"),
+            };
+          }),
+        ]);
+        const phases = {
+          firstWindowMs,
+          titleMs,
+          editableMs,
+          ...Object.fromEntries(Object.entries({ ...main, ...renderer }).map(
+            ([key, value]) => [key, value === null ? Number.NaN : value - testOrigin],
+          )),
+        };
+        const summary = Object.entries(phases)
+          .filter(([, value]) => Number.isFinite(value))
+          .map(([key, value]) => `${key}=${value.toFixed(1)}`)
+          .join(" ");
+        console.log(`AC-PERF-03 macOS cold start ${summary}`);
+      } catch {
+        // Preserve the test result if either process is unavailable.
+      }
+    }
     await closeEditor(application, page);
   }
 });
