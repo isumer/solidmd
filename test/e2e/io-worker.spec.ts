@@ -111,8 +111,6 @@ test("an argv file is editable within the cold-start budget", {
 }, async () => {
   const startedAt = performance.now();
   const { application, page } = await launchEditor(fixturePath);
-  const launchReadyMs = performance.now() - startedAt;
-  let editableMs = Number.NaN;
   try {
     const editor = page.getByTestId("editor").locator(".cm-content");
     await expect(editor).toContainText("Sample document");
@@ -121,32 +119,8 @@ test("an argv file is editable within the cold-start budget", {
     await page.keyboard.type(" cold-start-ready");
     await expect(editor).toContainText("cold-start-ready");
 
-    editableMs = performance.now() - startedAt;
-    expect(editableMs).toBeLessThan(2_000);
+    expect(performance.now() - startedAt).toBeLessThan(2_000);
   } finally {
-    if (process.platform === "darwin") {
-      const testOrigin = performance.timeOrigin + startedAt;
-      await application.evaluate(() => {
-        const names = [
-          "cold-start-menu-start",
-          "cold-start-menu-end",
-          "cold-start-ready-ipc-start",
-          "cold-start-ready-ipc-end",
-        ];
-        return Object.fromEntries(names.map((name) => {
-          const mark = performance.getEntriesByName(name, "mark")[0];
-          return [name, mark ? performance.timeOrigin + mark.startTime : Number.NaN];
-        }));
-      }).then((marks) => {
-        const phases = Object.entries(marks)
-          .map(([name, value]) => `${name}=${(value - testOrigin).toFixed(1)}`)
-          .join(" ");
-        console.log(
-          `AC-PERF-03 macOS launchReadyMs=${launchReadyMs.toFixed(1)} ` +
-          `editableMs=${editableMs.toFixed(1)} ${phases}`,
-        );
-      }).catch(() => undefined);
-    }
     await closeEditor(application, page);
   }
 });
