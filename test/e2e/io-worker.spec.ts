@@ -105,59 +105,12 @@ if (process.platform !== "win32") {
   });
 }
 
-async function reportColdStart(
-  application: ElectronApplication,
-  page: Page,
-  testOrigin: number,
-  timings: { launchReadyMs: number; elapsedMs: number; editableMs: number },
-): Promise<void> {
-  const [main, renderer] = await Promise.allSettled([
-    application.evaluate(() => {
-      const mark = (name: string) =>
-        performance.getEntriesByName(`cold-start-${name}`, "mark")[0]?.startTime;
-      return {
-        processMs: performance.timeOrigin,
-        windowMs: performance.timeOrigin + (mark("window-ready") ?? Number.NaN),
-        argvEnqueuedMs: performance.timeOrigin + (mark("argv-enqueued") ?? Number.NaN),
-        argvResolvedMs: performance.timeOrigin + (mark("argv-resolved") ?? Number.NaN),
-        deliveryStartMs: performance.timeOrigin + (mark("delivery-start") ?? Number.NaN),
-        deliveryEndMs: performance.timeOrigin + (mark("delivery-end") ?? Number.NaN),
-      };
-    }),
-    page.evaluate(() => {
-      const mark = (name: string) =>
-        performance.getEntriesByName(`cold-start-${name}`, "mark")[0]?.startTime;
-      return {
-        rendererMs: performance.timeOrigin,
-        lifecycleReadyMs: performance.timeOrigin + (mark("lifecycle-ready") ?? Number.NaN),
-        hydrateStartMs: performance.timeOrigin + (mark("hydrate-start") ?? Number.NaN),
-        hydrateEndMs: performance.timeOrigin + (mark("hydrate-end") ?? Number.NaN),
-      };
-    }),
-  ]);
-  const phases = {
-    ...timings,
-    ...Object.fromEntries(Object.entries({
-      ...(main.status === "fulfilled" ? main.value : {}),
-      ...(renderer.status === "fulfilled" ? renderer.value : {}),
-    }).map(([key, value]) => [key, value - testOrigin])),
-  };
-  const summary = Object.entries(phases)
-    .filter(([, value]) => Number.isFinite(value))
-    .map(([key, value]) => `${key}=${value.toFixed(1)}`)
-    .join(" ");
-  const sample = process.env["SOLIDMD_COLD_START_SAMPLE"] === "1" ? "sample" : "gate";
-  console.log(`AC-PERF-03 macOS ${sample} ${summary}`);
-}
-
 test("an argv file is editable within the cold-start budget", {
   tag: "@AC-PERF-03",
   annotation: { type: "AC-PERF-03" },
 }, async () => {
   const startedAt = performance.now();
   const { application, page } = await launchEditor(fixturePath);
-  const launchReadyMs = performance.now() - startedAt;
-  let editableMs = Number.NaN;
   try {
     const editor = page.getByTestId("editor").locator(".cm-content");
     await expect(editor).toContainText("Sample document");
@@ -166,15 +119,8 @@ test("an argv file is editable within the cold-start budget", {
     await page.keyboard.type(" cold-start-ready");
     await expect(editor).toContainText("cold-start-ready");
 
-    editableMs = performance.now() - startedAt;
-    expect(editableMs).toBeLessThan(2_000);
+    expect(performance.now() - startedAt).toBeLessThan(2_000);
   } finally {
-    const elapsedMs = performance.now() - startedAt;
-    if (process.platform === "darwin") {
-      await reportColdStart(
-        application, page, performance.timeOrigin + startedAt, { launchReadyMs, elapsedMs, editableMs },
-      ).catch(() => undefined);
-    }
     await closeEditor(application, page);
   }
 });

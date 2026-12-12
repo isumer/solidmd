@@ -75,9 +75,7 @@ export function sessionSnapshot(documents: readonly DocumentRecord[]): {
 export class DocumentLifecycle {
   private readonly inFlightSavePaths = new Set<string>();
 
-  constructor(private readonly options: DocumentLifecycleOptions) {
-    performance.mark("cold-start-lifecycle-ready");
-  }
+  constructor(private readonly options: DocumentLifecycleOptions) {}
 
   async open(): Promise<void> {
     try {
@@ -97,7 +95,6 @@ export class DocumentLifecycle {
       await this.releaseGrant(reference.grant);
       return;
     }
-    performance.mark("cold-start-hydrate-start");
     const read = this.value(await readDocument(reference.grant), reference.name);
     if (!read) {
       await this.releaseGrant(reference.grant);
@@ -123,7 +120,6 @@ export class DocumentLifecycle {
     });
     this.options.removePristineUntitled();
     this.options.activate(document);
-    performance.mark("cold-start-hydrate-end");
   }
 
   handleOpenRequest(request: Result<DocumentReference>): void {

@@ -72,7 +72,6 @@ jobs:
         if: runner.os == 'Linux'
         run: npm run check:coverage
       - name: Build the app for end-to-end tests
-        id: e2e-build
         run: npm run build
       - name: Run performance end-to-end tests
         env:
@@ -123,18 +122,6 @@ jobs:
             trap restore_report EXIT
           fi
           npm run verify
-      - name: Sample macOS cold-start phases
-        if: ${{ !cancelled() && runner.os == 'macOS' && steps.e2e-build.outcome == 'success' }}
-        env:
-          SOLIDMD_COLD_START_SAMPLE: "1"
-        shell: bash
-        run: |
-          sample_log=$(mktemp)
-          trap 'rm -f "$sample_log"' EXIT
-          status=0
-          node scripts/run-e2e.cjs test/e2e/io-worker.spec.ts --grep @AC-PERF-03 --repeat-each 6 --reporter=list --output=cold-start-samples >"$sample_log" 2>&1 || status=$?
-          grep -E '^AC-PERF-03 macOS sample( [A-Za-z]+Ms=-?[0-9]+\.[0-9]+)+$' "$sample_log" || true
-          echo "AC-PERF-03 diagnostic sample exit=$status"
       - name: Add JUnit summary
         if: always()
         run: node scripts/summarize-junit.mjs

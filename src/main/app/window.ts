@@ -96,7 +96,6 @@ export function createWindow(
     });
   });
   window.once("ready-to-show", () => {
-    performance.mark("cold-start-window-ready");
     if (!window.isDestroyed()) {
       window.show();
     }
