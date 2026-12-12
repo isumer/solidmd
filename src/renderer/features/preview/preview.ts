@@ -52,7 +52,7 @@ const APPEND_MEASURE_INTERVAL = 64;
 let appendMeasureCount = 0;
 // Worker fills have at most eight blocks; only the larger initial batch is
 // frame-paced.
-const FILL_SLICE_BLOCK_LIMIT = 8;
+const APPEND_FRAME_BLOCK_THRESHOLD = 8;
 // Keep the first screens responsive, then avoid a frame wait per fill once a
 // document has enough cached content for extended scrolling.
 const DEFERRED_FILL_BLOCK_LIMIT = 512;
@@ -120,7 +120,7 @@ function appendBlocks(
   wiring: RenderWorkerWiring,
   elements: BlockElements,
   layout: BlockLayout,
-  budget?: { milliseconds: number; now: () => number; blockLimit?: number },
+  budget?: { milliseconds: number; now: () => number },
 ): number {
   const start = performance.now();
   const taskStartedAt = budget?.now() ?? 0;
@@ -131,8 +131,7 @@ function appendBlocks(
     placeBlock(element, wiring, layout);
     appendedBlockCount += 1;
     if (budget !== undefined &&
-      (appendedBlockCount === budget.blockLimit ||
-        budget.now() - taskStartedAt >= budget.milliseconds)) {
+      budget.now() - taskStartedAt >= budget.milliseconds) {
       break;
     }
   }
@@ -277,7 +276,7 @@ function applyBlocks(
       wiring,
       elements,
       layout,
-      { ...appendBudget, blockLimit: FILL_SLICE_BLOCK_LIMIT },
+      appendBudget,
     );
   } else {
     for (const shift of result.lineShifts ?? []) {
@@ -376,6 +375,7 @@ export function wireRenderWorker(
     // A first-screen remainder continues a replace; only worker fills are
     // acknowledged with fill-ready.
     requestFill: boolean;
+    frame: number;
     timer: number;
   } | null = null;
   const queuedResponses: RenderResponse[] = [];
@@ -397,7 +397,16 @@ export function wireRenderWorker(
     }, 0);
   }
 
-  const deferAppend = (pending: NonNullable<typeof pendingAppend>): void => {
+  const deferAppend = (
+    pending: NonNullable<typeof pendingAppend>,
+    waitForFrame: boolean,
+  ): void => {
+    if (waitForFrame) {
+      pending.frame = requestAnimationFrame(() => {
+        pending.timer = window.setTimeout(flushAppend, 0);
+      });
+      return;
+    }
     const { scheduler } = globalThis as typeof globalThis & {
       scheduler?: {
         postTask(callback: () => void, options: { priority: "background" }): Promise<void>;
@@ -458,6 +467,7 @@ export function wireRenderWorker(
     if (pending === null) {
       return;
     }
+    cancelAnimationFrame(pending.frame);
     window.clearTimeout(pending.timer);
     pendingAppend = null;
     const current = wiring.currentVersion();
@@ -482,10 +492,11 @@ export function wireRenderWorker(
     const nextPending = {
       response: remainder,
       requestFill: pending.requestFill,
+      frame: 0,
       timer: 0,
     };
     pendingAppend = nextPending;
-    deferAppend(nextPending);
+    deferAppend(nextPending, false);
   };
 
   function handleResponse(response: RenderResponse): void {
@@ -520,10 +531,11 @@ export function wireRenderWorker(
       const pending = {
         response: remainder,
         requestFill: true,
+        frame: 0,
         timer: 0,
       };
       pendingAppend = pending;
-      deferAppend(pending);
+      deferAppend(pending, response.blocks.length > APPEND_FRAME_BLOCK_THRESHOLD);
       return;
     }
     const applied = applyAccepted(response, true);
@@ -538,10 +550,11 @@ export function wireRenderWorker(
           fillToken: -1,
         },
         requestFill: false,
+        frame: 0,
         timer: 0,
       };
       pendingAppend = pending;
-      deferAppend(pending);
+      deferAppend(pending, false);
     }
   }
 

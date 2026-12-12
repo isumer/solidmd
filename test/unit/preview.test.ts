@@ -156,11 +156,6 @@ describe("preview render flow", () => {
       complete: false,
     });
     expect(blocks(preview).map((block) => block.dataset["blockId"]))
-      .toEqual(renderedBlocks.slice(0, 8).map((block) => block.id));
-    expect(frames).toHaveLength(0);
-    expect(worker.postMessage).not.toHaveBeenCalled();
-    vi.runOnlyPendingTimers();
-    expect(blocks(preview).map((block) => block.dataset["blockId"]))
       .toEqual(renderedBlocks.map((block) => block.id));
     expect(frames).toHaveLength(1);
     expect(worker.postMessage).not.toHaveBeenCalled();
@@ -712,37 +707,6 @@ describe("preview render flow", () => {
       });
     } finally {
       vi.useRealTimers();
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it("applies a fill window in two ordered tasks before marking it complete", () => {
-    const callbacks: Array<() => void> = [];
-    vi.stubGlobal("scheduler", {
-      postTask: (callback: () => void) => {
-        callbacks.push(callback);
-        return Promise.resolve();
-      },
-    });
-    try {
-      const { worker, preview } = wiring({ now: () => 0 });
-      const labels = Array.from({ length: 16 }, (_, index) => String(index));
-      send(worker, {
-        id: 2, docId: "doc", epoch: 1, version: 1, ok: true,
-        mode: "append", fillToken: 4, complete: true,
-        blocks: labels.map((label, index) => ({
-          id: label, startLine: index, endLine: index + 1, html: `<p>${label}</p>`,
-        })),
-      });
-
-      expect(blocks(preview).map((block) => block.textContent)).toEqual(labels.slice(0, 8));
-      expect(preview.dataset["renderComplete"]).toBe("false");
-      expect(worker.postMessage).not.toHaveBeenCalled();
-
-      callbacks.shift()?.();
-      expect(blocks(preview).map((block) => block.textContent)).toEqual(labels);
-      expect(preview.dataset["renderComplete"]).toBe("true");
-    } finally {
       vi.unstubAllGlobals();
     }
   });
