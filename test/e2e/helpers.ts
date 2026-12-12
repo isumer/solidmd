@@ -49,7 +49,6 @@ function prewarmElectronBinary(): void {
 prewarmElectronBinary();
 
 export interface LaunchEditorOptions {
-  onConnected?: () => void;
   // Runs after the first window exists and before the argv document is applied.
   // userDataDir is the profile launchEditor created and must remove on failure.
   onPage?: (editor: LaunchedEditor) => void;
@@ -150,7 +149,6 @@ export async function launchEditor(
     throw error;
   }
   try {
-    options.onConnected?.();
     const page = await application.firstWindow();
     const configuredCpuThrottle = process.env["MDEDITOR_CPU_THROTTLE"];
     if (configuredCpuThrottle !== undefined) {
