@@ -61,11 +61,10 @@ const DEFERRED_FILL_BLOCK_LIMIT = 512;
 // Patches insert into and remove from existing pages, so later pages can be
 // uneven: content-visibility needs a bounded page size, not an even one.
 
-function placeBlock(
-  element: HTMLDivElement,
+function pageForBlock(
   wiring: RenderWorkerWiring,
   layout: BlockLayout,
-): void {
+): HTMLDivElement {
   if (layout.page === null || layout.blocksInPage >= PAGE_BLOCK_LIMIT) {
     if (layout.section === null || layout.pagesInSection >= SECTION_PAGE_LIMIT) {
       const section = document.createElement("div");
@@ -81,8 +80,8 @@ function placeBlock(
     layout.pagesInSection += 1;
     layout.blocksInPage = 0;
   }
-  (layout.page as HTMLDivElement).append(element);
   layout.blocksInPage += 1;
+  return layout.page;
 }
 
 function createBlock(
@@ -113,6 +112,16 @@ function updateBlock(
   element.replaceChildren(fragment);
 }
 
+const batchDomInsertions: boolean = true;
+const insertionProfile = { blocks: 0, prepareMs: 0, flushMs: 0, insertions: 0, tasks: 0 };
+
+function measureInsertion(page: HTMLDivElement, content: Node): void {
+  const startedAt = performance.now();
+  page.append(content);
+  insertionProfile.flushMs += performance.now() - startedAt;
+  insertionProfile.insertions += 1;
+}
+
 function appendBlocks(
   blocks: readonly RenderBlock[],
   version: number,
@@ -125,16 +134,39 @@ function appendBlocks(
   const start = performance.now();
   const taskStartedAt = budget?.now() ?? 0;
   let appendedBlockCount = 0;
+  let page: HTMLDivElement | null = null;
+  let fragment: DocumentFragment | null = null;
+  const flush = (): void => {
+    if (page !== null && fragment !== null) {
+      measureInsertion(page, fragment);
+      fragment = null;
+    }
+  };
   for (const block of blocks) {
+    const prepareStart = performance.now();
     const element = createBlock(block, version, shifts, wiring);
     elements.set(block.id, element);
-    placeBlock(element, wiring, layout);
+    page = pageForBlock(wiring, layout);
+    if (batchDomInsertions) {
+      fragment ??= document.createDocumentFragment();
+      fragment.append(element);
+    }
+    insertionProfile.prepareMs += performance.now() - prepareStart;
+    if (!batchDomInsertions) {
+      measureInsertion(page, element);
+    } else if (layout.blocksInPage === PAGE_BLOCK_LIMIT) {
+      flush();
+    }
+    insertionProfile.blocks += 1;
     appendedBlockCount += 1;
-    if (budget !== undefined &&
-      budget.now() - taskStartedAt >= budget.milliseconds) {
+    if (insertionProfile.blocks % (PAGE_BLOCK_LIMIT * 100) === 0) {
+      console.info("PR112 DOM " + JSON.stringify(insertionProfile));
+    }
+    if (budget && budget.now() - taskStartedAt >= budget.milliseconds) {
       break;
     }
   }
+  flush();
   if (appendMeasureCount === 0) {
     performance.clearMeasures("preview-append");
     performance.measure("preview-append", { start, end: performance.now() });
@@ -218,10 +250,10 @@ function insertPatch(
     if (first) {
       first.before(element);
     } else {
-      placeBlock(element, wiring, layout);
+      pageForBlock(wiring, layout).append(element);
     }
   } else {
-    placeBlock(element, wiring, layout);
+    pageForBlock(wiring, layout).append(element);
   }
   elements.set(patch.block.id, element);
 }
@@ -397,13 +429,18 @@ export function wireRenderWorker(
     }, 0);
   }
 
+  const runAppendTask = (): void => {
+    insertionProfile.tasks += 1;
+    flushAppend();
+  };
+
   const deferAppend = (
     pending: NonNullable<typeof pendingAppend>,
     waitForFrame: boolean,
   ): void => {
     if (waitForFrame) {
       pending.frame = requestAnimationFrame(() => {
-        pending.timer = window.setTimeout(flushAppend, 0);
+        pending.timer = window.setTimeout(runAppendTask, 0);
       });
       return;
     }
@@ -416,12 +453,12 @@ export function wireRenderWorker(
       // Yield to input without paying nested timer delays between fill slices.
       void scheduler.postTask(() => {
         if (pendingAppend === pending) {
-          flushAppend();
+          runAppendTask();
         }
       }, { priority: "background" });
       return;
     }
-    pending.timer = window.setTimeout(flushAppend, 0);
+    pending.timer = window.setTimeout(runAppendTask, 0);
   };
 
   const applyAccepted = (
