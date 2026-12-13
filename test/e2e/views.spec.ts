@@ -100,24 +100,50 @@ test("AC-R2-01: the View menu switches all pane modes", async () => {
     const editor = page.getByTestId("editor");
     const preview = page.getByTestId("preview");
     await editor.locator(".cm-content").click();
+    const logView = async (stage: string) => {
+      const state = await editor.evaluate((element) => {
+        const scroller = element.querySelector(".cm-scroller");
+        const viewport = scroller?.getBoundingClientRect();
+        const lines = [...element.querySelectorAll(".cm-line")].filter((line) => {
+          const bounds = line.getBoundingClientRect();
+          return viewport !== undefined && bounds.height > 0 &&
+            bounds.bottom > viewport.top && bounds.top < viewport.bottom;
+        });
+        return {
+          at: Date.now(),
+          scrollTop: scroller?.scrollTop,
+          firstVisibleLine: lines[0]?.textContent,
+          lastVisibleLine: lines.at(-1)?.textContent,
+        };
+      });
+      console.log("[MDE-281 AC-R2-01]", stage, JSON.stringify(state));
+    };
+    const documentEndAt = Date.now();
     await page.keyboard.press(DOCUMENT_END);
+    console.log("[MDE-281 AC-R2-01] DOCUMENT_END", documentEndAt, Date.now());
     await preview.evaluate((element) => { element.scrollTop = 120; });
+    const baselineAt = Date.now();
     const text = await editor.locator(".cm-content").textContent();
     const activeLine = await editor.locator(".cm-activeLine").textContent();
     const editorScroll = await editor.locator(".cm-scroller")
       .evaluate((element) => element.scrollTop);
     const previewScroll = await preview.evaluate((element) => element.scrollTop);
 
+    console.log("[MDE-281 AC-R2-01] baseline", baselineAt, Date.now(), editorScroll);
+    await logView("split baseline");
     await clickMenuItem(application, "view-editor");
     await expect(editor).toBeVisible();
     await expect(preview).toBeHidden();
+    await logView("editor mode");
     await clickMenuItem(application, "view-preview");
     await expect(editor).toBeHidden();
     await expect(preview).toBeVisible();
+    await logView("preview mode");
     await page.keyboard.press(process.platform === "darwin" ? "Meta+1" : "Control+1");
 
     await expect(editor).toBeVisible();
     await expect(preview).toBeVisible();
+    await logView("split restored");
     await expect(editor.locator(".cm-content")).toHaveText(text ?? "");
     await expect(editor.locator(".cm-activeLine")).toHaveText(activeLine ?? "");
     expect(await editor.locator(".cm-scroller").evaluate((element) => element.scrollTop))
@@ -199,10 +225,31 @@ test("AC-R2-04: focus mode hides chrome and Escape restores each view mode", asy
       await expect(page.getByTestId("status")).toBeHidden();
       await expect.poll(() => nativeFullScreen(application)).toBe(true);
 
+      const logFocus = async (stage: string) => {
+        const native = await nativeFullScreen(application);
+        const state = await page.evaluate(() => {
+          const tabs = document.querySelector<HTMLElement>('[data-testid="tabs"]');
+          return {
+            fullscreenElement: document.fullscreenElement?.tagName ?? null,
+            focusMode: document.body.classList.contains("focus-mode"),
+            tabsHiddenAttribute: tabs?.hidden,
+            tabsDisplay: tabs && getComputedStyle(tabs).display,
+            tabsVisibility: tabs && getComputedStyle(tabs).visibility,
+            tabsHasLayout: Boolean(tabs?.getClientRects().length),
+          };
+        });
+        console.log("[MDE-281 AC-R2-04]", mode, stage, JSON.stringify({ nativeFullScreen: native, ...state }));
+      };
+      await logFocus("before Escape");
       await page.keyboard.press("Escape");
 
       await expect.poll(() => nativeFullScreen(application)).toBe(false);
-      await expect(page.getByTestId("tabs")).toBeVisible();
+      await logFocus("after native exit");
+      try {
+        await expect(page.getByTestId("tabs")).toBeVisible();
+      } finally {
+        await logFocus("after tabs assertion");
+      }
       await expect(page.getByRole("complementary", { name: "Workspace" })).toBeVisible();
       await expect(page.getByTestId("status")).toBeVisible();
       await expect(page.locator("#workspace")).toHaveAttribute("data-view-mode", priorMode ?? "");
