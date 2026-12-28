@@ -30,7 +30,7 @@ export interface RenderControllerOptions {
   current(): DocumentRecord | null;
   preview: HTMLElement;
   restartMessage: string;
-  rewritePreviewAssets(fragment: DocumentFragment): void;
+  rewriteHtml(html: string): string;
   showError(message?: string): void;
   showStatus(message?: string): void;
   workerUrl: URL;
@@ -77,7 +77,7 @@ export class RenderController {
         version: 0,
       },
       onResync: (response) => this.resync(response),
-      rewritePreviewAssets: this.options.rewritePreviewAssets,
+      rewriteHtml: this.options.rewriteHtml,
     });
     this.heartbeat.start();
     this.scheduler.schedule();

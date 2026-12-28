@@ -33,7 +33,7 @@ export interface FeatureHooks {
 export interface FeatureRegistration {
   readonly editorExtensions: readonly Extension[];
   create(context: FeatureContext): FeatureHooks;
-  rewriteAssets?(fragment: DocumentFragment, context: FeatureRewriteContext): void;
+  rewriteHtml?(html: string, context: FeatureRewriteContext): string;
 }
 
 export interface InstalledFeatures {

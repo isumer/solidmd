@@ -18,7 +18,7 @@ import {
   recordShiftTable,
   resetLayout,
 } from "./previewDocuments";
-import { sanitizeRenderedFragment } from "./sanitize";
+import { sanitizeRenderedHtml } from "./sanitize";
 
 export { PreviewDocuments } from "./previewDocuments";
 export { blockLine } from "./previewDocuments";
@@ -36,7 +36,7 @@ interface RenderWorkerWiring {
   showError(message?: string): void;
   currentVersion(): ReplicatedVersion;
   onResync(response: RenderResync): void;
-  rewritePreviewAssets(fragment: DocumentFragment): void;
+  rewriteHtml(html: string): string;
   now?: () => number;
 }
 
@@ -119,6 +119,12 @@ function updateSingleTextElement(element: HTMLDivElement, html: string): boolean
   return true;
 }
 
+function updateBlockHtml(element: HTMLDivElement, html: string): void {
+  if (!updateSingleTextElement(element, html)) {
+    element.innerHTML = html;
+  }
+}
+
 function updateBlock(
   element: HTMLDivElement,
   block: RenderBlock,
@@ -134,27 +140,17 @@ function updateBlock(
   if (measurePhases) {
     performance.mark("preview-sanitize-start");
   }
-  if (updateSingleTextElement(element, block.html)) {
-    // The generated shape is plain text; sanitize and rewrite leave it intact.
-    if (measurePhases) {
-      performance.mark("preview-sanitize-end");
-      performance.mark("preview-rewrite-start");
-      performance.mark("preview-rewrite-end");
-      performance.mark("preview-dom-start");
-    }
-  } else {
-    const fragment = sanitizeRenderedFragment(block.html);
-    if (measurePhases) {
-      performance.mark("preview-sanitize-end");
-      performance.mark("preview-rewrite-start");
-    }
-    wiring.rewritePreviewAssets(fragment);
-    if (measurePhases) {
-      performance.mark("preview-rewrite-end");
-      performance.mark("preview-dom-start");
-    }
-    element.replaceChildren(fragment);
+  const sanitized = sanitizeRenderedHtml(block.html);
+  if (measurePhases) {
+    performance.mark("preview-sanitize-end");
+    performance.mark("preview-rewrite-start");
   }
+  const rewritten = wiring.rewriteHtml(sanitized);
+  if (measurePhases) {
+    performance.mark("preview-rewrite-end");
+    performance.mark("preview-dom-start");
+  }
+  updateBlockHtml(element, rewritten);
   if (measurePhases) {
     performance.mark("preview-dom-end");
   }
@@ -402,12 +398,13 @@ function requestNextFill(
       token: response.fillToken,
     } satisfies RenderFillReadyMessage);
   };
-  if (!deferToTask) {
-    // The worker schedules the next batch in its own task.
-    postFillReady();
-    return;
-  }
-  requestAnimationFrame(() => window.setTimeout(postFillReady, 0));
+  requestAnimationFrame(() => {
+    if (deferToTask) {
+      window.setTimeout(postFillReady, 0);
+    } else {
+      postFillReady();
+    }
+  });
 }
 
 export function wireRenderWorker(
@@ -455,23 +452,9 @@ export function wireRenderWorker(
       pending.frame = requestAnimationFrame(() => {
         pending.timer = window.setTimeout(flushAppend, 0);
       });
-      return;
+    } else {
+      pending.timer = window.setTimeout(flushAppend, 0);
     }
-    const { scheduler } = globalThis as typeof globalThis & {
-      scheduler?: {
-        postTask(callback: () => void, options: { priority: "background" }): Promise<void>;
-      };
-    };
-    if (pending.requestFill && scheduler !== undefined) {
-      // Yield to input without paying nested timer delays between fill slices.
-      void scheduler.postTask(() => {
-        if (pendingAppend === pending) {
-          flushAppend();
-        }
-      }, { priority: "background" });
-      return;
-    }
-    pending.timer = window.setTimeout(flushAppend, 0);
   };
 
   const applyAccepted = (

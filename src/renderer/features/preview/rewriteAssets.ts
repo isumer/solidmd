@@ -4,6 +4,8 @@ export interface AssetRewriteContext {
 }
 
 const SCHEME = /^[a-z][a-z0-9+.-]*:/i;
+const ATTRIBUTE =
+  /(\s+)([^\s=/>]+)(\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g;
 
 function isRelativeUrl(value: string): boolean {
   const url = value.trim();
@@ -84,25 +86,75 @@ function rewriteSrcset(value: string, prefix: string): string {
   return changed ? candidates.map(formatSrcset).join(", ") : value;
 }
 
-export function rewriteAssetUrls(
-  fragment: DocumentFragment,
-  context: AssetRewriteContext,
-): void {
-  if (context.windowId === null || context.grant === null || context.grant === "") {
-    return;
-  }
-  const prefix = `doc-asset://${String(context.windowId)}/${context.grant}/`;
-  for (const image of fragment.querySelectorAll("img")) {
-    const src = image.getAttribute("src");
-    if (src !== null && isRelativeUrl(src)) {
-      image.setAttribute("src", assetUrl(prefix, src.trim()));
+function rewriteAttributes(tag: string, prefix: string): string {
+  return tag.replace(ATTRIBUTE, (
+    match,
+    leading: string,
+    name: string,
+    equals: string,
+    doubleQuoted: string | undefined,
+    singleQuoted: string | undefined,
+    unquoted: string | undefined,
+  ) => {
+    const attribute = name.toLowerCase();
+    if (attribute !== "src" && attribute !== "srcset") {
+      return match;
     }
-    const srcset = image.getAttribute("srcset");
-    if (srcset !== null) {
-      const rewritten = rewriteSrcset(srcset, prefix);
-      if (rewritten !== srcset) {
-        image.setAttribute("srcset", rewritten);
+    const value = doubleQuoted ?? singleQuoted ?? unquoted ?? "";
+    const quote = doubleQuoted !== undefined ? '"' : singleQuoted !== undefined ? "'" : "";
+    const rewritten = attribute === "src"
+      ? isRelativeUrl(value) ? assetUrl(prefix, value.trim()) : value
+      : rewriteSrcset(value, prefix);
+    return `${leading}${name}${equals}${quote}${rewritten}${quote}`;
+  });
+}
+
+function rewriteImageTags(html: string, prefix: string): string {
+  const tagStart = /<img\b/gi;
+  let output = "";
+  let index = 0;
+  for (;;) {
+    tagStart.lastIndex = index;
+    const match = tagStart.exec(html);
+    if (!match) {
+      return output + html.slice(index);
+    }
+    const start = match.index;
+    let cursor = start + match[0].length;
+    let quote: string | null = null;
+    while (cursor < html.length) {
+      const character = html[cursor];
+      if (quote !== null) {
+        quote = character === quote ? null : quote;
+      } else if (character === '"' || character === "'") {
+        quote = character;
+      } else if (character === ">") {
+        break;
       }
+      cursor += 1;
     }
+    if (cursor >= html.length) {
+      return output + html.slice(index);
+    }
+    output += html.slice(index, start) + rewriteAttributes(
+      html.slice(start, cursor + 1),
+      prefix,
+    );
+    index = cursor + 1;
   }
 }
+
+export function rewriteAssetUrls(
+  html: string,
+  context: AssetRewriteContext,
+): string {
+  if (context.windowId === null || context.grant === null || context.grant === "") {
+    return html;
+  }
+  return rewriteImageTags(
+    html,
+    `doc-asset://${String(context.windowId)}/${context.grant}/`,
+  );
+}
+
+export const rewriteAssets = rewriteAssetUrls;

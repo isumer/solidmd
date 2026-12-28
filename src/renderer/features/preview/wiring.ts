@@ -7,5 +7,5 @@ export const previewFeature: FeatureRegistration = {
   create: (context) => ({
     start: () => wirePreviewLinks(context.preview, context.showStatus),
   }),
-  rewriteAssets: rewriteAssetUrls,
+  rewriteHtml: rewriteAssetUrls,
 };
