@@ -1,10 +1,19 @@
 // @vitest-environment jsdom
 
-import { beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { viewsFeature } from "../../src/renderer/features/views/wiring";
 
+type DocumentListener = Parameters<Document["addEventListener"]>;
+const registeredListeners: DocumentListener[] = [];
+const addDocumentListener = document.addEventListener.bind(document);
+
 beforeEach(() => {
+  registeredListeners.length = 0;
+  document.addEventListener = ((...args: DocumentListener): void => {
+    registeredListeners.push(args);
+    addDocumentListener(...args);
+  }) as typeof document.addEventListener;
   document.body.innerHTML = `
     <main id="workspace">
       <section id="editor"></section>
@@ -13,6 +22,16 @@ beforeEach(() => {
     </main>`;
   localStorage.clear();
   document.body.className = "";
+});
+
+afterEach(() => {
+  document.addEventListener = addDocumentListener;
+  while (registeredListeners.length > 0) {
+    const entry = registeredListeners.pop();
+    if (entry !== undefined) {
+      document.removeEventListener(...entry);
+    }
+  }
 });
 
 function installViews() {
@@ -25,6 +44,7 @@ function installViews() {
   const hooks = viewsFeature.create({
     editor: { scrollDOM: editor },
     preview,
+    showStatus: vi.fn(),
     workspace,
   } as unknown as Parameters<typeof viewsFeature.create>[0]);
   return { hooks, workspace };

@@ -528,6 +528,7 @@ describe("main process", () => {
       "workspace:list-children",
       "workspace:open-file",
       "window:toggle-full-screen",
+      "window:set-full-screen",
       "session:load",
       "session:close-result",
       "settings:read",
