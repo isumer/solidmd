@@ -84,6 +84,7 @@ export function createWindow(
       webSecurity: true,
     },
   });
+  performance.mark("browser-window-constructed");
   registerTrustedWindow(window, APP_ENTRY_URL);
   wireWindowSecurity(
     window,
@@ -91,11 +92,13 @@ export function createWindow(
     dependencies.openExternalBackstop,
   );
   window.webContents.on("did-finish-load", () => {
+    performance.mark("wc-did-finish-load");
     void dependencies.attachIoPort(window).catch((error) => {
       dependencies.logProcessEvent("io-port", error);
     });
   });
   window.once("ready-to-show", () => {
+    performance.mark("ready-to-show");
     if (!window.isDestroyed()) {
       window.show();
     }

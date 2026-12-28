@@ -58,6 +58,16 @@ import { RenderController } from "./tabs/renderController";
 import { TabStrip } from "./tabs/tabStrip";
 import "./styles.css";
 
+const startupMarks = new Set<string>();
+
+function markStartup(name: string): void {
+  if (startupMarks.has(name)) return;
+  startupMarks.add(name);
+  performance.mark(name);
+}
+
+markStartup("renderer-script-start");
+
 function requiredElement<T extends HTMLElement>(selector: string): T {
   const element = document.querySelector<T>(selector);
   if (!element) {
@@ -83,6 +93,7 @@ let editor: EditorView;
 let lifecycle: DocumentLifecycle;
 let documentCommands: DocumentCommands | null = null;
 let installedFeatures: InstalledFeatures;
+let firstEditQueued = false;
 
 function showStatus(message = ""): void {
   statusFromPreview = false;
@@ -175,6 +186,15 @@ const callbacks: EditorCallbacks = {
     const message = document.replication.changed(changes);
     sendChanges(message);
     renderController.change(message);
+    if (!firstEditQueued) {
+      firstEditQueued = true;
+      markStartup("first-edit-start");
+      requestAnimationFrame(() => {
+        window.setTimeout(() => {
+          markStartup("first-edit-painted");
+        }, 0);
+      });
+    }
   },
   onStateChanged: (state) => {
     documentCommands?.refresh();
@@ -183,6 +203,7 @@ const callbacks: EditorCallbacks = {
 };
 
 editor = createEditor(editorHost, documentState, callbacks);
+markStartup("editor-mounted");
 installedFeatures = installFeatures({
   documents: () => registry.all(),
   editorHost,
@@ -194,6 +215,7 @@ installedFeatures = installFeatures({
   openDocument: (reference) => lifecycle.openReference(reference),
   showStatus,
 });
+markStartup("features-installed");
 
 const drafts = new DraftScheduler({
   onDraft: (docId) => lifecycle.sendDraft(docId),
@@ -245,6 +267,9 @@ function activateDocument(document: DocumentRecord): void {
   documentState.applyingDocument = true;
   editor.setState(document.state);
   documentState.applyingDocument = false;
+  if (document.grant !== null) {
+    markStartup("file-text-shown");
+  }
   syncDocumentState(document);
   editor.scrollDOM.scrollTop = document.scrollTop;
   requestAnimationFrame(() => {
@@ -258,6 +283,9 @@ function activateDocument(document: DocumentRecord): void {
   renderController.activate(document);
   installedFeatures.documentActivated(document);
   editor.focus();
+  if (document.grant !== null) {
+    markStartup("editor-editable");
+  }
 }
 
 function newDocument(input: {
@@ -456,7 +484,9 @@ async function initialize(): Promise<void> {
     }
   }
   renderController.start();
+  markStartup("render-started");
   installedFeatures.start();
+  markStartup("features-started");
   const readyRequest = beginStartup({
     openInitialDocument: () => {
       const untitled = createUntitled();
@@ -469,6 +499,7 @@ async function initialize(): Promise<void> {
   });
   try {
     const ready = valueOrStatus(await readyRequest);
+    markStartup("open-requests-ready-resolved");
     if (ready) {
       windowId = ready.windowId;
       documentState.productName = ready.productName;

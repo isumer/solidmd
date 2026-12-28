@@ -110,16 +110,61 @@ test("an argv file is editable within the cold-start budget", {
   annotation: { type: "AC-PERF-03" },
 }, async () => {
   const startedAt = performance.now();
-  const { application, page } = await launchEditor(fixturePath);
+  const startedEpoch = Date.now();
+  const launchPhases: Record<string, number> = {};
+  const { application, page } = await launchEditor(fixturePath, {
+    onPhase: (phase, elapsedMs) => {
+      launchPhases[phase] = Number(elapsedMs.toFixed(3));
+    },
+  });
+  const launchReturnedAt = performance.now();
   try {
     const editor = page.getByTestId("editor").locator(".cm-content");
     await expect(editor).toContainText("Sample document");
+    const fixtureTextObservedAt = performance.now();
     await editor.click();
+    const editorClickedAt = performance.now();
     await page.keyboard.press("Control+End");
+    const controlEndAt = performance.now();
     await page.keyboard.type(" cold-start-ready");
+    const typedAt = performance.now();
     await expect(editor).toContainText("cold-start-ready");
+    const writtenTextObservedAt = performance.now();
+    const totalMs = writtenTextObservedAt - startedAt;
 
-    expect(performance.now() - startedAt).toBeLessThan(2_000);
+    const mainTimeline = await application.evaluate(() => ({
+      origin: performance.timeOrigin,
+      marks: performance.getEntriesByType("mark").map(({ name, startTime }) => ({
+        name,
+        at: Math.round(performance.timeOrigin + startTime),
+      })),
+    }));
+    const rendererTimeline = await page.evaluate(() => ({
+      origin: performance.timeOrigin,
+      marks: performance.getEntriesByType("mark").map(({ name, startTime }) => ({
+        name,
+        at: Math.round(performance.timeOrigin + startTime),
+      })),
+    }));
+    const alignedMarks = [
+      ...mainTimeline.marks.map((mark) => ({ name: `main:${mark.name}`, at: mark.at - startedEpoch })),
+      ...rendererTimeline.marks.map((mark) => ({ name: `renderer:${mark.name}`, at: mark.at - startedEpoch })),
+    ].sort((left, right) => left.at - right.at);
+
+    console.log(
+      `[AC-PERF-03] platform=${process.platform} cores=${String(os.cpus().length)} `
+      + `load=${os.loadavg().map((value) => value.toFixed(2)).join(",")} `
+      + `launchPhases=${JSON.stringify(launchPhases)} `
+      + `launchReturnedMs=${(launchReturnedAt - startedAt).toFixed(3)} `
+      + `fixtureTextObservedMs=${(fixtureTextObservedAt - startedAt).toFixed(3)} `
+      + `editorClickedMs=${(editorClickedAt - startedAt).toFixed(3)} `
+      + `controlEndMs=${(controlEndAt - startedAt).toFixed(3)} `
+      + `typedMs=${(typedAt - startedAt).toFixed(3)} `
+      + `writtenTextObservedMs=${totalMs.toFixed(3)}`,
+    );
+    console.log(`[AC-PERF-03] marks=${JSON.stringify(alignedMarks)}`);
+
+    expect(totalMs).toBeLessThan(2_000);
   } finally {
     await closeEditor(application, page);
   }
