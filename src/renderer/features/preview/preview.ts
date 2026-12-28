@@ -398,12 +398,14 @@ function requestNextFill(
       token: response.fillToken,
     } satisfies RenderFillReadyMessage);
   };
+  if (!deferToTask) {
+    // Once enough blocks are cached for extended scrolling, avoid stalling each
+    // batch on an animation frame; the worker posts the next batch in a new task.
+    postFillReady();
+    return;
+  }
   requestAnimationFrame(() => {
-    if (deferToTask) {
-      window.setTimeout(postFillReady, 0);
-    } else {
-      postFillReady();
-    }
+    window.setTimeout(postFillReady, 0);
   });
 }
 
@@ -452,9 +454,23 @@ export function wireRenderWorker(
       pending.frame = requestAnimationFrame(() => {
         pending.timer = window.setTimeout(flushAppend, 0);
       });
-    } else {
-      pending.timer = window.setTimeout(flushAppend, 0);
+      return;
     }
+    const { scheduler } = globalThis as typeof globalThis & {
+      scheduler?: {
+        postTask(callback: () => void, options: { priority: "background" }): Promise<void>;
+      };
+    };
+    if (pending.requestFill && scheduler !== undefined) {
+      // Yield to user input without paying nested timer clamps between fill slices.
+      void scheduler.postTask(() => {
+        if (pendingAppend === pending) {
+          flushAppend();
+        }
+      }, { priority: "background" });
+      return;
+    }
+    pending.timer = window.setTimeout(flushAppend, 0);
   };
 
   const applyAccepted = (

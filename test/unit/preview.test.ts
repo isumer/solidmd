@@ -335,13 +335,58 @@ describe("preview render flow", () => {
     vi.runOnlyPendingTimers();
     expect(blocks(preview).map((block) => block.dataset["blockId"]))
       .toEqual(["new-1", "new-2", "new-3"]);
-    expect(frames).toHaveLength(1);
-    expect(worker.postMessage).not.toHaveBeenCalled();
-    frames[0]?.(16);
+    expect(frames).toHaveLength(0);
     expect(worker.postMessage).toHaveBeenCalledExactlyOnceWith({
       op: "fill-ready", docId: "doc", epoch: 1, version: 1, token: 5,
     });
     vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("AC-PERF-10: yields split fill slices through background scheduler tasks when available", () => {
+    const tasks: Array<() => void> = [];
+    const postTask = vi.fn((callback: () => void) => {
+      tasks.push(callback);
+      return Promise.resolve();
+    });
+    vi.stubGlobal("scheduler", { postTask });
+    let currentTime = 0;
+    const { worker, preview, documents } = wiring({
+      now: () => currentTime,
+      rewriteHtml: (html) => {
+        currentTime += 4;
+        return html;
+      },
+    });
+    const documentPreview = documents.getOrCreate("doc", 1);
+    const existing = document.createElement("div");
+    for (let index = 0; index < 513; index += 1) {
+      documentPreview.elements.set(`existing-${String(index)}`, existing);
+    }
+    send(worker, {
+      id: 1,
+      docId: "doc",
+      epoch: 1,
+      version: 1,
+      ok: true,
+      mode: "append",
+      blocks: [
+        { id: "new-1", startLine: 513, endLine: 514, html: "<p>one</p>" },
+        { id: "new-2", startLine: 514, endLine: 515, html: "<p>two</p>" },
+      ],
+      fillToken: 6,
+      complete: false,
+    });
+
+    expect(blocks(preview).map((block) => block.dataset["blockId"])).toEqual(["new-1"]);
+    expect(postTask).toHaveBeenCalledOnce();
+    expect(postTask).toHaveBeenCalledWith(expect.any(Function), { priority: "background" });
+    tasks.shift()?.();
+    expect(blocks(preview).map((block) => block.dataset["blockId"]))
+      .toEqual(["new-1", "new-2"]);
+    expect(worker.postMessage).toHaveBeenCalledExactlyOnceWith({
+      op: "fill-ready", docId: "doc", epoch: 1, version: 1, token: 6,
+    });
     vi.unstubAllGlobals();
   });
 
