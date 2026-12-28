@@ -906,23 +906,169 @@ test("AC-PERF-09: fling-scrolling the 500 KB preview has no frame over 32 ms", {
   }
 });
 
+interface FillProbe {
+  appends: number;
+  appendBlocks: number;
+  minBatch: number;
+  maxBatch: number;
+  fillReadies: number;
+  applyCalls: number;
+  totalApplyMs: number;
+  maxApplyMs: number;
+  mainToAckMs: number;
+  workerWaitMs: number;
+  longtasks: number;
+  maxLongTaskMs: number;
+}
+
+async function installFillProbe(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const probe: FillProbe = {
+      appends: 0,
+      appendBlocks: 0,
+      minBatch: Number.MAX_SAFE_INTEGER,
+      maxBatch: 0,
+      fillReadies: 0,
+      applyCalls: 0,
+      totalApplyMs: 0,
+      maxApplyMs: 0,
+      mainToAckMs: 0,
+      workerWaitMs: 0,
+      longtasks: 0,
+      maxLongTaskMs: 0,
+    };
+    (window as unknown as { __fillProbe?: FillProbe }).__fillProbe = probe;
+    let lastAppendAt = 0;
+    let lastFillReadyAt = 0;
+    let applyStart = -1;
+    const NativeWorker = window.Worker;
+    window.Worker = new Proxy(NativeWorker, {
+      construct(Target, argumentsList) {
+        const worker = Reflect.construct(Target, argumentsList) as Worker;
+        const nativePostMessage = worker.postMessage;
+        worker.postMessage = new Proxy(nativePostMessage, {
+          apply(postMessage, receiver, messageArguments) {
+            const message = messageArguments[0] as { op?: unknown } | undefined;
+            if (message?.op === "fill-ready") {
+              const now = performance.now();
+              probe.fillReadies += 1;
+              if (lastAppendAt > 0) {
+                probe.mainToAckMs += now - lastAppendAt;
+                lastAppendAt = 0;
+              }
+              lastFillReadyAt = now;
+            }
+            return Reflect.apply(postMessage, receiver, messageArguments) as void;
+          },
+        });
+        worker.addEventListener("message", (event: MessageEvent<unknown>) => {
+          const message = event.data as {
+            ok?: unknown;
+            mode?: unknown;
+            blocks?: unknown;
+          } | null;
+          if (message !== null && typeof message === "object" &&
+            message.ok === true && message.mode === "append" &&
+            Array.isArray(message.blocks)) {
+            const now = performance.now();
+            const count = message.blocks.length;
+            probe.appends += 1;
+            probe.appendBlocks += count;
+            probe.minBatch = Math.min(probe.minBatch, count);
+            probe.maxBatch = Math.max(probe.maxBatch, count);
+            if (lastFillReadyAt > 0) {
+              probe.workerWaitMs += now - lastFillReadyAt;
+              lastFillReadyAt = 0;
+            }
+            lastAppendAt = now;
+          }
+        });
+        return worker;
+      },
+    });
+    new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) {
+        if (entry.entryType === "mark") {
+          if (entry.name === "preview-apply-start") {
+            applyStart = entry.startTime;
+          } else if (entry.name === "preview-apply-end" && applyStart >= 0) {
+            const duration = Math.max(0, entry.startTime - applyStart);
+            probe.applyCalls += 1;
+            probe.totalApplyMs += duration;
+            probe.maxApplyMs = Math.max(probe.maxApplyMs, duration);
+            applyStart = -1;
+          }
+        } else if (entry.entryType === "longtask") {
+          probe.longtasks += 1;
+          probe.maxLongTaskMs = Math.max(probe.maxLongTaskMs, entry.duration);
+        }
+      }
+    }).observe({ entryTypes: ["mark", "longtask"] });
+  });
+}
+
+async function reportFillProbe(page: Page, elapsedMs: number): Promise<void> {
+  const snapshot = await page.evaluate(() => {
+    const probe = (window as unknown as { __fillProbe?: FillProbe }).__fillProbe;
+    return {
+      probe: probe ?? null,
+      blocks: document.querySelectorAll("#preview .preview-block").length,
+      renderComplete: document.querySelector<HTMLElement>("#preview")?.dataset["renderComplete"] ?? "",
+    };
+  });
+  const probe = snapshot.probe;
+  if (probe === null) {
+    console.log(
+      `20MB fill stats: elapsed=${String(elapsedMs)}ms blocks=${String(snapshot.blocks)} ` +
+      `renderComplete=${snapshot.renderComplete} probe=missing`,
+    );
+    return;
+  }
+  const avgBatch = probe.appends > 0 ? probe.appendBlocks / probe.appends : 0;
+  const minBatch = probe.appends > 0 ? probe.minBatch : 0;
+  console.log(
+    `20MB fill stats: elapsed=${String(elapsedMs)}ms blocks=${String(snapshot.blocks)} ` +
+    `renderComplete=${snapshot.renderComplete} appends=${String(probe.appends)} ` +
+    `avgBatch=${avgBatch.toFixed(2)} minBatch=${String(minBatch)} maxBatch=${String(probe.maxBatch)} ` +
+    `fillReadies=${String(probe.fillReadies)} applyCalls=${String(probe.applyCalls)} ` +
+    `totalApplyMs=${probe.totalApplyMs.toFixed(1)} maxApplyMs=${probe.maxApplyMs.toFixed(1)} ` +
+    `mainToAckMs=${probe.mainToAckMs.toFixed(1)} workerWaitMs=${probe.workerWaitMs.toFixed(1)} ` +
+    `longtasks=${String(probe.longtasks)} maxLongTaskMs=${probe.maxLongTaskMs.toFixed(1)}`,
+  );
+}
+
 test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
   tag: "@AC-PERF-09",
   annotation: { type: "AC-PERF-09" },
 }, async () => {
   test.skip(process.platform === "darwin", AC_PERF_09_MAC_SKIP);
   const firstLine = (await fs.readFile(large20, "utf8")).split("\n")[0] ?? "";
-  const { application, page } = await launchEditor(large20);
+  let probeInstalled: Promise<void> = Promise.resolve();
+  const { application, page } = await launchEditor(large20, {
+    onPage: ({ page: startupPage }) => {
+      probeInstalled = installFillProbe(startupPage);
+    },
+  });
+  const started = Date.now();
   try {
-    const started = Date.now();
+    await probeInstalled.catch(() => undefined);
     await openPreview(page, firstLine);
-    await expect.poll(() => page.getByTestId("preview").evaluate(
-      (element) => (element as HTMLElement).dataset["renderComplete"],
-    ), { timeout: 360_000 }).toBe("true");
+    let nextReportAt = started + 30_000;
+    await expect.poll(async () => {
+      const now = Date.now();
+      if (now >= nextReportAt) {
+        nextReportAt = now + 30_000;
+        await reportFillProbe(page, now - started).catch(() => undefined);
+      }
+      return page.getByTestId("preview").evaluate(
+        (element) => (element as HTMLElement).dataset["renderComplete"],
+      );
+    }, { timeout: 360_000 }).toBe("true");
     // Bounded fill batches need about 4.4 minutes for 114,567 blocks on this machine.
     console.log(`AC-PERF-09 20MB render complete after ${String(Date.now() - started)}ms`);
     await expectSmoothScroll(page, "AC-PERF-09 20MB scroll");
   } finally {
+    await reportFillProbe(page, Date.now() - started).catch(() => undefined);
     await closeEditor(application, page);
   }
 });
