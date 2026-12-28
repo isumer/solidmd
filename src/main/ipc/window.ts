@@ -11,4 +11,13 @@ export function registerWindowIpcHandler(): void {
     }
     window.setFullScreen(!window.isFullScreen());
   });
+  handle(windowContracts.setFullScreen, async (request, context) => {
+    const window = BrowserWindow.fromId(context.windowId);
+    if (window === null || window.isDestroyed()) {
+      return;
+    }
+    if (window.isFullScreen() !== request.fullScreen) {
+      window.setFullScreen(request.fullScreen);
+    }
+  });
 }

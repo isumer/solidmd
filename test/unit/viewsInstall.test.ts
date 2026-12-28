@@ -122,3 +122,67 @@ it("AC-R2-04: Escape leaves focus mode", async () => {
     else Object.defineProperty(document, "exitFullscreen", exitDescriptor);
   }
 });
+
+it("AC-R2-04: uses native full-screen IPC when exposed on window.api", async () => {
+  const apiDescriptor = Object.getOwnPropertyDescriptor(window, "api");
+  const fullScreenListeners: Array<(message: { fullScreen: boolean }) => void> = [];
+  const setFullScreen = vi.fn<Window["api"]["setFullScreen"]>(async () => ({
+    ok: true,
+    value: undefined,
+  }));
+  const onFullScreenChange = vi.fn<Window["api"]["onFullScreenChange"]>((listener) => {
+    fullScreenListeners.push(listener);
+    return () => undefined;
+  });
+  Object.defineProperty(window, "api", {
+    configurable: true,
+    value: { onFullScreenChange, setFullScreen },
+  });
+  try {
+    const showStatus = vi.fn();
+    const workspace = document.querySelector<HTMLElement>("#workspace");
+    const preview = document.querySelector<HTMLElement>("#preview");
+    const editor = document.querySelector<HTMLElement>("#editor");
+    if (workspace === null || preview === null || editor === null) {
+      throw new Error("Missing view fixture");
+    }
+    const hooks = viewsFeature.create({
+      editor: { scrollDOM: editor },
+      preview,
+      showStatus,
+      workspace,
+    } as unknown as Parameters<typeof viewsFeature.create>[0]);
+
+    hooks.commands?.["view.focusMode"]?.();
+    await vi.waitFor(() => expect(setFullScreen).toHaveBeenCalledWith({ fullScreen: true }));
+    expect(document.body.classList.contains("focus-mode")).toBe(true);
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Escape" }));
+    await vi.waitFor(() => expect(document.body.classList.contains("focus-mode")).toBe(false));
+    expect(setFullScreen).toHaveBeenLastCalledWith({ fullScreen: false });
+
+    hooks.commands?.["view.focusMode"]?.();
+    await vi.waitFor(() => expect(setFullScreen).toHaveBeenCalledTimes(3));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(document.body.classList.contains("focus-mode")).toBe(true);
+    fullScreenListeners[0]?.({ fullScreen: false });
+    expect(document.body.classList.contains("focus-mode")).toBe(false);
+
+    setFullScreen.mockResolvedValueOnce({
+      ok: false,
+      error: {
+        code: "BAD_REQUEST",
+        messageKey: "request.invalid",
+        params: {},
+        retryable: false,
+      },
+    });
+    hooks.commands?.["view.focusMode"]?.();
+    await vi.waitFor(() => expect(showStatus).toHaveBeenCalledOnce());
+    expect(document.body.classList.contains("focus-mode")).toBe(false);
+  } finally {
+    if (apiDescriptor === undefined) Reflect.deleteProperty(window, "api");
+    else Object.defineProperty(window, "api", apiDescriptor);
+  }
+});

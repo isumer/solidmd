@@ -393,6 +393,31 @@ describe("view controller", () => {
     }
   });
 
+  it("AC-R2-04: a native OS full-screen exit leaves focus mode", async () => {
+    const listeners: Array<(fullScreen: boolean) => void> = [];
+    const { divider, workspace } = fixture();
+    const controller = new ViewController({
+      divider,
+      enterFullScreen: async () => undefined,
+      leaveFullScreen: async () => undefined,
+      onFullScreenChange: (callback) => {
+        listeners.push(callback);
+        return () => undefined;
+      },
+      workspace,
+    });
+
+    await controller.enterFocusMode();
+    listeners[0]?.(true);
+    expect(controller.focusMode).toBe(true);
+
+    listeners[0]?.(false);
+    expect(controller.focusMode).toBe(false);
+
+    listeners[0]?.(false);
+    expect(controller.focusMode).toBe(false);
+  });
+
   it("AC-R2-05: the trailing resize keeps the visible preview block fixed", () => {
     vi.useFakeTimers();
     try {

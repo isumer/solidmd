@@ -1059,4 +1059,32 @@ describe("main process", () => {
       expect(electron.app.quit).not.toHaveBeenCalled();
     });
   });
+
+  it("AC-R2-04: forwards native full-screen transitions only to the trusted renderer", async () => {
+    await loadMain();
+    await readyApplication();
+    const window = electron.BrowserWindowMock.instances[0];
+    if (!window) {
+      throw new Error("missing application window");
+    }
+
+    window.windowHandlers.get("enter-full-screen")?.();
+    window.windowHandlers.get("leave-full-screen")?.();
+    expect(window.webContents.send).toHaveBeenCalledWith(
+      "window:full-screen-changed",
+      { fullScreen: true },
+    );
+    expect(window.webContents.send).toHaveBeenCalledWith(
+      "window:full-screen-changed",
+      { fullScreen: false },
+    );
+
+    const calls = window.webContents.send.mock.calls.length;
+    window.mainFrame.url = "https://example.com";
+    window.windowHandlers.get("leave-full-screen")?.();
+    window.mainFrame.url = "app://bundle/index.html";
+    window.destroyed = true;
+    window.windowHandlers.get("enter-full-screen")?.();
+    expect(window.webContents.send).toHaveBeenCalledTimes(calls);
+  });
 });

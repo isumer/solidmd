@@ -12,6 +12,7 @@ export interface ViewControllerOptions {
   readonly editorScroll?: HTMLElement;
   readonly enterFullScreen?: () => Promise<void>;
   readonly leaveFullScreen?: () => Promise<void>;
+  readonly onFullScreenChange?: (listener: (fullScreen: boolean) => void) => () => void;
   readonly preview?: HTMLElement;
   readonly skipInitialMeasurement?: boolean;
   readonly workspace: HTMLElement;
@@ -96,8 +97,13 @@ export class ViewController {
     window.addEventListener("pointermove", this.drag);
     window.addEventListener("pointerup", this.endDrag);
     window.addEventListener("resize", this.resize);
-    // Esc can leave the OS full screen without a keydown reaching the page.
-    document.addEventListener("fullscreenchange", this.fullScreenChanged);
+    if (options.onFullScreenChange !== undefined) {
+      // OS full-screen exits (green button, menu, shortcut) must also drop focus mode.
+      options.onFullScreenChange(this.nativeFullScreenChanged);
+    } else {
+      // Esc can leave the OS full screen without a keydown reaching the page.
+      document.addEventListener("fullscreenchange", this.fullScreenChanged);
+    }
   }
 
   get focusMode(): boolean {
@@ -181,6 +187,13 @@ export class ViewController {
   private readonly fullScreenChanged = (): void => {
     // The OS can leave full screen by itself; focus mode must follow it.
     if (document.fullscreenElement === null && this.focusMode) {
+      document.body.classList.remove("focus-mode");
+      this.refreshPaneWidths();
+    }
+  };
+
+  private readonly nativeFullScreenChanged = (fullScreen: boolean): void => {
+    if (!fullScreen && this.focusMode) {
       document.body.classList.remove("focus-mode");
       this.refreshPaneWidths();
     }
