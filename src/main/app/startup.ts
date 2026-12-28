@@ -99,7 +99,7 @@ interface PreparedOpenRequest {
 interface OpenRequestDependencies<Prepared = PreparedOpenRequest> {
   deliver(filePath: string, prepared?: Prepared): Promise<void>;
   isFile(filePath: string): Promise<boolean>;
-  prepare?(filePath: string): Promise<Prepared>;
+  prepare?(filePath: string): Promise<Prepared | undefined>;
 }
 
 export class OpenRequests<Prepared = PreparedOpenRequest> {

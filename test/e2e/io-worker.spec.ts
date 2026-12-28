@@ -142,23 +142,21 @@ test("an argv file is editable within the cold-start budget", {
     const rendererTimeline = await page.evaluate(() => {
       const loafs: Array<Record<string, unknown>> = [];
       if (PerformanceObserver.supportedEntryTypes.includes("long-animation-frame")) {
-        const observer = new PerformanceObserver((list) => {
-          for (const entry of list.getEntries()) {
-            loafs.push({
-              start: Math.round(entry.startTime),
-              duration: Number(entry.duration.toFixed(1)),
-              blocking: Number(((entry as { blockingDuration?: number }).blockingDuration ?? 0).toFixed(1)),
-            });
-          }
-        });
-        observer.observe({ type: "long-animation-frame", buffered: true });
-        for (const entry of observer.takeRecords()) {
+        const recordLoaf = (entry: PerformanceEntry): void => {
+          const blocking = "blockingDuration" in entry && typeof entry.blockingDuration === "number"
+            ? entry.blockingDuration
+            : 0;
           loafs.push({
             start: Math.round(entry.startTime),
             duration: Number(entry.duration.toFixed(1)),
-            blocking: Number(((entry as { blockingDuration?: number }).blockingDuration ?? 0).toFixed(1)),
+            blocking: Number(blocking.toFixed(1)),
           });
-        }
+        };
+        const observer = new PerformanceObserver((list) => {
+          for (const entry of list.getEntries()) recordLoaf(entry);
+        });
+        observer.observe({ type: "long-animation-frame", buffered: true });
+        for (const entry of observer.takeRecords()) recordLoaf(entry);
         observer.disconnect();
       }
       return {

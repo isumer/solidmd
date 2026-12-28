@@ -649,11 +649,12 @@ async function initialize(): Promise<void> {
   }
   installedFeatures.start();
   markStartup("features-started");
+  let startupSettled: Promise<unknown> = Promise.resolve();
   const readyRequest = beginStartup({
     openInitialDocument: () => undefined,
     requestOpenRequests: readyForOpenRequests,
     loadSettings: async () => {
-      await readyRequest.catch(() => undefined);
+      await startupSettled.catch(() => undefined);
       if (startupOpenPromise !== null) {
         await startupOpenPromise;
       }
@@ -662,6 +663,7 @@ async function initialize(): Promise<void> {
     },
     showError: showUnexpectedError,
   });
+  startupSettled = readyRequest;
   try {
     const ready = valueOrStatus(await readyRequest);
     markStartup("open-requests-ready-resolved");
