@@ -91,11 +91,23 @@ export function createWindow(
     dependencies.logProcessEvent,
     dependencies.openExternalBackstop,
   );
-  window.webContents.on("did-finish-load", () => {
-    performance.mark("wc-did-finish-load");
+  let domReadyAttached = false;
+  const attachPort = (): void => {
     void dependencies.attachIoPort(window).catch((error) => {
       dependencies.logProcessEvent("io-port", error);
     });
+  };
+  window.webContents.on("dom-ready", () => {
+    domReadyAttached = true;
+    attachPort();
+  });
+  window.webContents.on("did-finish-load", () => {
+    performance.mark("wc-did-finish-load");
+    if (domReadyAttached) {
+      domReadyAttached = false;
+      return;
+    }
+    attachPort();
   });
   window.once("ready-to-show", () => {
     performance.mark("ready-to-show");

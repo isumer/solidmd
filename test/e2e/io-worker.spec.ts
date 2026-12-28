@@ -139,13 +139,37 @@ test("an argv file is editable within the cold-start budget", {
         at: Math.round(performance.timeOrigin + startTime),
       })),
     }));
-    const rendererTimeline = await page.evaluate(() => ({
-      origin: performance.timeOrigin,
-      marks: performance.getEntriesByType("mark").map(({ name, startTime }) => ({
-        name,
-        at: Math.round(performance.timeOrigin + startTime),
-      })),
-    }));
+    const rendererTimeline = await page.evaluate(() => {
+      const loafs: Array<Record<string, unknown>> = [];
+      if (PerformanceObserver.supportedEntryTypes.includes("long-animation-frame")) {
+        const observer = new PerformanceObserver((list) => {
+          for (const entry of list.getEntries()) {
+            loafs.push({
+              start: Math.round(entry.startTime),
+              duration: Number(entry.duration.toFixed(1)),
+              blocking: Number(((entry as { blockingDuration?: number }).blockingDuration ?? 0).toFixed(1)),
+            });
+          }
+        });
+        observer.observe({ type: "long-animation-frame", buffered: true });
+        for (const entry of observer.takeRecords()) {
+          loafs.push({
+            start: Math.round(entry.startTime),
+            duration: Number(entry.duration.toFixed(1)),
+            blocking: Number(((entry as { blockingDuration?: number }).blockingDuration ?? 0).toFixed(1)),
+          });
+        }
+        observer.disconnect();
+      }
+      return {
+        origin: performance.timeOrigin,
+        marks: performance.getEntriesByType("mark").map(({ name, startTime }) => ({
+          name,
+          at: Math.round(performance.timeOrigin + startTime),
+        })),
+        loafs,
+      };
+    });
     const alignedMarks = [
       ...mainTimeline.marks.map((mark) => ({ name: `main:${mark.name}`, at: mark.at - startedEpoch })),
       ...rendererTimeline.marks.map((mark) => ({ name: `renderer:${mark.name}`, at: mark.at - startedEpoch })),
@@ -162,7 +186,7 @@ test("an argv file is editable within the cold-start budget", {
       + `typedMs=${(typedAt - startedAt).toFixed(3)} `
       + `writtenTextObservedMs=${totalMs.toFixed(3)}`,
     );
-    console.log(`[AC-PERF-03] marks=${JSON.stringify(alignedMarks)}`);
+    console.log(`[AC-PERF-03] marks=${JSON.stringify(alignedMarks)} loafs=${JSON.stringify(rendererTimeline.loafs)}`);
 
     expect(totalMs).toBeLessThan(2_000);
   } finally {

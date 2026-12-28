@@ -75,4 +75,46 @@ describe("open requests", () => {
 
     expect(deliver).toHaveBeenCalledTimes(2);
   });
+
+  it("prepares pending requests before readiness and passes prepared results on drain", async () => {
+    const delivered: Array<{ filePath: string; prepared: string | undefined }> = [];
+    const prepare = vi.fn(async (filePath: string) => `prepared:${path.basename(filePath)}`);
+    const requests = new OpenRequests<string>({
+      deliver: async (filePath, prepared) => {
+        delivered.push({ filePath, prepared });
+      },
+      isFile: async () => true,
+      prepare,
+    });
+
+    await requests.enqueueArguments(["alpha.md"], path.join("sender", "cwd"));
+    await requests.preparePending();
+    await requests.preparePending();
+    expect(prepare).toHaveBeenCalledOnce();
+
+    await requests.setRendererReady();
+    await requests.preparePending();
+    expect(delivered).toEqual([{
+      filePath: path.resolve(path.join("sender", "cwd"), "alpha.md"),
+      prepared: "prepared:alpha.md",
+    }]);
+  });
+
+  it("delivers without prepared value when preparation fails", async () => {
+    const deliver = vi.fn(async () => undefined);
+    const prepare = vi.fn(async () => {
+      throw new Error("worker busy");
+    });
+    const requests = new OpenRequests<string>({
+      deliver,
+      isFile: async () => true,
+      prepare,
+    });
+
+    await requests.enqueueArguments(["beta.md"], path.join("sender", "cwd"));
+    await requests.preparePending();
+    await requests.setRendererReady();
+
+    expect(deliver).toHaveBeenCalledWith(path.resolve(path.join("sender", "cwd"), "beta.md"));
+  });
 });
