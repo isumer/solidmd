@@ -30,8 +30,12 @@ purifier.setConfig({
   FORBID_TAGS: ["style", "link", "meta", "base", "form"],
 });
 
+export function isSafeTextBlock(html: string): boolean {
+  return SAFE_TEXT_BLOCK.test(html);
+}
+
 export function sanitizeRenderedHtml(html: string): string {
-  if (SAFE_TEXT_BLOCK.test(html)) {
+  if (isSafeTextBlock(html)) {
     return html;
   }
   return purifier.sanitize(html);

@@ -42,38 +42,79 @@ async function positionDuringResizeSettle(
   readonly trace: unknown;
 }> {
   return preview.evaluate(async (element, expectedPosition) => {
-    const read = (): PreviewPosition => {
-      const top = element.getBoundingClientRect().top;
-      const block = [...element.querySelectorAll<HTMLElement>(".preview-block")]
-        .find((candidate) => candidate.getBoundingClientRect().bottom > top);
-      return { blockId: block?.dataset["blockId"] ?? "", line: block?.dataset["line"] ?? "" };
+    let mutationCount = 0;
+    let scrollCount = 0;
+    let lastMutation: number | null = null;
+    let lastScroll: number | null = null;
+    const observer = new MutationObserver((records) => {
+      mutationCount += records.length;
+      lastMutation = performance.now();
+    });
+    observer.observe(element, { childList: true, subtree: true, characterData: true });
+    const onScroll = (): void => {
+      scrollCount += 1;
+      lastScroll = performance.now();
     };
+    element.addEventListener("scroll", onScroll, { passive: true });
     const startedAt = performance.now();
+    const read = (capture: boolean) => {
+      const viewport = element.getBoundingClientRect();
+      let anchorRect: DOMRect | undefined;
+      const block = [...element.querySelectorAll<HTMLElement>(".preview-block")]
+        .find((candidate) => {
+          const rect = candidate.getBoundingClientRect();
+          if (rect.bottom <= viewport.top) return false;
+          anchorRect = rect;
+          return true;
+        });
+      const position = { blockId: block?.dataset["blockId"] ?? "", line: block?.dataset["line"] ?? "" };
+      const pendingMutations = capture ? observer.takeRecords().length : 0;
+      if (pendingMutations > 0) {
+        mutationCount += pendingMutations;
+        lastMutation = performance.now();
+      }
+      return {
+        position,
+        snapshot: capture ? {
+          observedAt: performance.now(),
+          position,
+          scrollTop: element.scrollTop,
+          scrollHeight: element.scrollHeight,
+          clientHeight: element.clientHeight,
+          hostWidth: viewport.width,
+          offset: anchorRect === undefined ? null : anchorRect.top - viewport.top,
+          anchorHeight: anchorRect?.height ?? null,
+          mutationCount,
+          lastMutation,
+          scrollCount,
+          lastScroll,
+        } : null,
+      };
+    };
     let changed = false;
     let firstMismatch: unknown = null;
-    let final = read();
+    let previous = read(true);
+    let previousFrame: number | null = null;
+    let final = previous.position;
     while (performance.now() - startedAt < 750) {
       const frame = await new Promise<number>((resolve) => requestAnimationFrame(resolve));
-      final = read();
+      const current = read(!changed);
+      final = current.position;
       const mismatch = final.blockId !== expectedPosition.blockId ||
         final.line !== expectedPosition.line;
       if (mismatch && !changed) {
-        const viewport = element.getBoundingClientRect();
-        const observed = [...element.querySelectorAll<HTMLElement>(".preview-block")]
-          .find((candidate) => candidate.dataset["blockId"] === final.blockId);
         firstMismatch = {
-          frame,
-          observedAt: performance.now(),
           expected: expectedPosition,
-          observed: final,
-          scrollTop: element.scrollTop,
-          previewWidth: viewport.width,
-          editorWidth: document.querySelector("#editor")?.getBoundingClientRect().width,
-          offset: observed === undefined ? null : observed.getBoundingClientRect().top - viewport.top,
+          previous: { frame: previousFrame, ...previous.snapshot },
+          first: { frame, ...current.snapshot },
         };
       }
       changed ||= mismatch;
+      previous = current;
+      previousFrame = frame;
     }
+    observer.disconnect();
+    element.removeEventListener("scroll", onScroll);
     const events = performance.getEntriesByType("mark")
       .filter(({ name }) => name.startsWith("resize-trace-"))
       .map(({ name, startTime }) => ({ name, startTime }));

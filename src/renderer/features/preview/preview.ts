@@ -18,7 +18,7 @@ import {
   recordShiftTable,
   resetLayout,
 } from "./previewDocuments";
-import { sanitizeRenderedHtml } from "./sanitize";
+import { isSafeTextBlock, sanitizeRenderedHtml } from "./sanitize";
 
 export { PreviewDocuments } from "./previewDocuments";
 export { blockLine } from "./previewDocuments";
@@ -59,7 +59,18 @@ const PREVIEW_PHASE_MARKS = [
 ] as const;
 let appendMeasureCount = 0;
 let measureNextPreviewBlock = false;
-let applyTrace: { sanitizeMs: number; domMs: number; blocks: number } | undefined;
+interface ApplyTraceBlock {
+  id: string;
+  line: number;
+  htmlCodeUnits: number;
+  fastPath: boolean;
+}
+
+let applyTrace: {
+  sanitizeMs: number;
+  domMs: number;
+  blocks: ApplyTraceBlock[];
+} | undefined;
 // Worker fills have at most eight blocks; only the larger initial batch is
 // frame-paced.
 const APPEND_FRAME_BLOCK_THRESHOLD = 8;
@@ -161,7 +172,12 @@ function updateBlock(
   updateBlockHtml(element, rewritten);
   if (trace !== undefined) {
     trace.domMs += performance.now() - domStart;
-    trace.blocks += 1;
+    trace.blocks.push({
+      id: block.id,
+      line: block.startLine,
+      htmlCodeUnits: block.html.length,
+      fastPath: isSafeTextBlock(block.html),
+    });
   }
   if (measurePhases) {
     performance.mark("preview-dom-end");
@@ -489,7 +505,7 @@ export function wireRenderWorker(
         showError: () => undefined,
       };
     const trace = performance.getEntriesByName("preview-trace-collect", "mark").length > 0
-      ? { sanitizeMs: 0, domMs: 0, blocks: 0 }
+      ? { sanitizeMs: 0, domMs: 0, blocks: [] as ApplyTraceBlock[] }
       : undefined;
     applyTrace = trace;
     const traceStart = trace === undefined ? 0 : performance.now();
