@@ -8,6 +8,7 @@ import {
 } from "../ipc/handle";
 import { WINDOW_CHANNELS } from "../../shared/ipc/window";
 import { APP_ENTRY_URL } from "./appProtocol";
+import { markMainStartup } from "./startupTimings";
 
 let mainWindow: BrowserWindow | null = null;
 
@@ -98,10 +99,12 @@ export function createWindow(
     });
   };
   window.webContents.on("dom-ready", () => {
+    markMainStartup("webDomReady");
     domReadyAttached = true;
     attachPort();
   });
   window.webContents.on("did-finish-load", () => {
+    markMainStartup("webDidFinishLoad");
     if (domReadyAttached) {
       domReadyAttached = false;
       return;
@@ -109,6 +112,7 @@ export function createWindow(
     attachPort();
   });
   window.once("ready-to-show", () => {
+    markMainStartup("windowReadyToShow");
     if (!window.isDestroyed()) {
       window.show();
     }
@@ -153,6 +157,8 @@ export function createWindow(
       mainWindow = null;
     }
   });
+  markMainStartup("loadUrlStart");
   void window.loadURL(APP_ENTRY_URL);
+  markMainStartup("loadUrlCalled");
   return window;
 }

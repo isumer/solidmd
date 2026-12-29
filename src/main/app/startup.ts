@@ -13,6 +13,7 @@ import { handle } from "../ipc/handle";
 import type { DocumentGrantService } from "../services/documentGrants";
 import { isFile } from "../services/fileDialogs";
 import { createMenu } from "./menu";
+import { markMainStartup } from "./startupTimings";
 import { getMainWindow } from "./window";
 
 export interface DataDirectoryInput {
@@ -316,11 +317,13 @@ export async function initializeApplication(
   applicationReady: () => void,
   checkForUpdates: () => void,
 ): Promise<void> {
+  markMainStartup("initStart");
   const dataDirectory = await detectDataDirectory({
     executablePath: process.execPath,
     defaultUserData: app.getPath("userData"),
     ...(process.env.APPIMAGE ? { appImagePath: process.env.APPIMAGE } : {}),
   });
+  markMainStartup("dataDirDone");
   startupNotice = dataDirectory.notice ?? null;
   app.setPath("userData", dataDirectory.path);
   // Chromium keeps its lock files in userData, so locking first would write to the
@@ -329,16 +332,22 @@ export async function initializeApplication(
     app.quit();
     return;
   }
+  markMainStartup("lockAcquired");
   const startupRequests = openRequests.enqueueArguments(
     userFileArguments(process.argv),
     process.cwd(),
   );
   await app.whenReady();
+  markMainStartup("whenReady");
   applicationReady();
+  markMainStartup("appReadyDone");
   // Open the window before spawning the worker so window startup does not contend for CPU.
   createApplicationWindow();
+  markMainStartup("windowCreated");
   startIoWorker();
+  markMainStartup("ioWorkerStarted");
   createMenu(checkForUpdates);
+  markMainStartup("menuCreated");
   await startupRequests;
   await openRequests.preparePending();
 }

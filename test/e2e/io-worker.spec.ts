@@ -114,6 +114,27 @@ function formatOffsetMs(at: number | undefined, origin: number): string {
   return at === undefined ? "n/a" : (at - origin).toFixed(3);
 }
 
+function formatMs(value: number | undefined): string {
+  return value === undefined ? "n/a" : value.toFixed(3);
+}
+
+interface MainStartupTimingsSnapshot {
+  timeOrigin: number;
+  milestones: Record<string, number>;
+}
+
+interface RendererNavSnapshot {
+  timeOrigin: number;
+  fetchStart: number | undefined;
+  responseStart: number | undefined;
+  responseEnd: number | undefined;
+  domInteractive: number | undefined;
+  domContentLoadedEventStart: number | undefined;
+  domContentLoadedEventEnd: number | undefined;
+  loadEventStart: number | undefined;
+  loadEventEnd: number | undefined;
+}
+
 test("an argv file is editable within the cold-start budget", {
   tag: "@AC-PERF-03",
   annotation: { type: "AC-PERF-03" },
@@ -129,6 +150,7 @@ test("an argv file is editable within the cold-start budget", {
   let loadAfter: number[] | undefined;
 
   const startedAt = performance.now();
+  const startedEpochMs = performance.timeOrigin + startedAt;
   let launched: Awaited<ReturnType<typeof launchEditor>> | undefined;
   try {
     launched = await launchEditor(fixturePath, { timings: launchTimings });
@@ -167,6 +189,87 @@ test("an argv file is editable within the cold-start budget", {
       + `writtenTextObservedMs=${formatOffsetMs(writtenTextObservedAt, startedAt)}`,
     );
     if (launched) {
+      try {
+        const mainTimings = await launched.application.evaluate(() =>
+          (globalThis as typeof globalThis & {
+            __solidmdMainTimings?: MainStartupTimingsSnapshot;
+          }).__solidmdMainTimings ?? null);
+        if (mainTimings) {
+          const m = mainTimings.milestones;
+          const mainOriginDelta = mainTimings.timeOrigin - startedEpochMs;
+          const keys = [
+            "mainEntry",
+            "initStart",
+            "dataDirDone",
+            "lockAcquired",
+            "whenReady",
+            "appReadyDone",
+            "loadUrlStart",
+            "loadUrlCalled",
+            "windowCreated",
+            "ioWorkerStarted",
+            "menuCreated",
+            "webDomReady",
+            "webDidFinishLoad",
+            "windowReadyToShow",
+          ] as const;
+          const parts = keys.map((key) => `${key}=${formatMs(m[key])}`);
+          const entryToWhenReady = m["mainEntry"] !== undefined && m["whenReady"] !== undefined
+            ? m["whenReady"] - m["mainEntry"]
+            : undefined;
+          const whenReadyToLoadUrl = m["whenReady"] !== undefined && m["loadUrlCalled"] !== undefined
+            ? m["loadUrlCalled"] - m["whenReady"]
+            : undefined;
+          const loadUrlToDomReady = m["loadUrlCalled"] !== undefined && m["webDomReady"] !== undefined
+            ? m["webDomReady"] - m["loadUrlCalled"]
+            : undefined;
+          console.log(
+            `[AC-PERF-03-MAIN] mainOriginDeltaMs=${mainOriginDelta.toFixed(3)} `
+            + `entryToWhenReadyMs=${formatMs(entryToWhenReady)} `
+            + `whenReadyToLoadUrlMs=${formatMs(whenReadyToLoadUrl)} `
+            + `loadUrlToDomReadyMs=${formatMs(loadUrlToDomReady)} `
+            + parts.join(" "),
+          );
+        }
+      } catch {
+        // Keep shutdown clean if the main process already exited.
+      }
+      try {
+        const rendererNav: RendererNavSnapshot = await launched.page.evaluate(() => {
+          const entry = performance.getEntriesByType("navigation")[0] as
+            PerformanceNavigationTiming | undefined;
+          return {
+            timeOrigin: performance.timeOrigin,
+            fetchStart: entry?.fetchStart,
+            responseStart: entry?.responseStart,
+            responseEnd: entry?.responseEnd,
+            domInteractive: entry?.domInteractive,
+            domContentLoadedEventStart: entry?.domContentLoadedEventStart,
+            domContentLoadedEventEnd: entry?.domContentLoadedEventEnd,
+            loadEventStart: entry?.loadEventStart,
+            loadEventEnd: entry?.loadEventEnd,
+          };
+        });
+        const rendererOriginDelta = rendererNav.timeOrigin - startedEpochMs;
+        const responseToDcl = rendererNav.responseEnd !== undefined &&
+          rendererNav.domContentLoadedEventEnd !== undefined
+          ? rendererNav.domContentLoadedEventEnd - rendererNav.responseEnd
+          : undefined;
+        console.log(
+          `[AC-PERF-03-RENDERER] rendererOriginDeltaMs=${rendererOriginDelta.toFixed(3)} `
+          + `fetchStart=${formatMs(rendererNav.fetchStart)} `
+          + `responseStart=${formatMs(rendererNav.responseStart)} `
+          + `responseEnd=${formatMs(rendererNav.responseEnd)} `
+          + `domInteractive=${formatMs(rendererNav.domInteractive)} `
+          + `dclStart=${formatMs(rendererNav.domContentLoadedEventStart)} `
+          + `dclEnd=${formatMs(rendererNav.domContentLoadedEventEnd)} `
+          + `responseToDclMs=${formatMs(responseToDcl)} `
+          + `loadStart=${formatMs(rendererNav.loadEventStart)} `
+          + `loadEnd=${formatMs(rendererNav.loadEventEnd)}`,
+        );
+      } catch {
+        // Keep shutdown clean if the page already closed.
+      }
       await closeEditor(launched.application, launched.page);
     }
   }
