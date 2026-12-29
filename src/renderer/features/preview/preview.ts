@@ -55,7 +55,6 @@ const IMG_TAG = /<img\b/i;
 const PAGE_BLOCK_LIMIT = 20;
 const SECTION_PAGE_LIMIT = 5;
 const CHAPTER_SECTION_LIMIT = 20;
-const DEFERRED_CHAPTER_SECTION_LIMIT = 200;
 // Attach chapters live across the initial scroll runway so medium documents
 // and the top of large documents settle before scrolling, then queue deeper
 // off-screen chapters until completion or user scroll.
@@ -133,12 +132,9 @@ function placeBlock(
   deferChapterAttach = false,
 ): boolean {
   let flushed = false;
-  const chapterSectionLimit = deferChapterAttach
-    ? DEFERRED_CHAPTER_SECTION_LIMIT
-    : CHAPTER_SECTION_LIMIT;
   if (layout.page === null || layout.blocksInPage >= PAGE_BLOCK_LIMIT) {
     if (layout.section === null || layout.pagesInSection >= SECTION_PAGE_LIMIT) {
-      if (layout.chapter === null || layout.sectionsInChapter >= chapterSectionLimit) {
+      if (layout.chapter === null || layout.sectionsInChapter >= CHAPTER_SECTION_LIMIT) {
         if (deferChapterAttach) {
           queueDetachedChapter(wiring.preview, layout);
         } else {
@@ -149,9 +145,6 @@ function placeBlock(
           "preview-chapter",
           !deferChapterAttach,
         );
-        if (deferChapterAttach) {
-          layout.chapter.dataset["chapterTier"] = "deferred";
-        }
         layout.sectionsInChapter = 0;
       }
       layout.section = appendContainer(
@@ -171,7 +164,7 @@ function placeBlock(
   (layout.page as HTMLDivElement).append(element);
   layout.blocksInPage += 1;
   if (deferChapterAttach &&
-    layout.sectionsInChapter >= chapterSectionLimit &&
+    layout.sectionsInChapter >= CHAPTER_SECTION_LIMIT &&
     layout.pagesInSection >= SECTION_PAGE_LIMIT &&
     layout.blocksInPage >= PAGE_BLOCK_LIMIT) {
     queueDetachedChapter(wiring.preview, layout);

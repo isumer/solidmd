@@ -428,12 +428,7 @@ describe("preview render flow", () => {
     for (let index = 0; index < 3_001; index += 1) {
       documentPreview.elements.set(`existing-${String(index)}`, existing);
     }
-    const detachedChapter = document.createElement("div");
-    detachedChapter.className = "preview-chapter";
-    detachedChapter.dataset["chapterTier"] = "deferred";
-    documentPreview.layout.chapter = detachedChapter;
-    documentPreview.layout.sectionsInChapter = 199;
-    const batch = Array.from({ length: 100 }, (_, index) => ({
+    const batch = Array.from({ length: 2_000 }, (_, index) => ({
       id: `chap-${String(index)}`,
       startLine: 3_001 + index,
       endLine: 3_002 + index,
@@ -465,7 +460,7 @@ describe("preview render flow", () => {
 
     preview.scrollTop = 100;
     preview.dispatchEvent(new Event("scroll"));
-    expect(blocks(preview)).toHaveLength(100);
+    expect(blocks(preview)).toHaveLength(2_000);
     expect(documentPreview.layout.pendingChapters).toHaveLength(0);
 
     send(worker, {
@@ -480,10 +475,8 @@ describe("preview render flow", () => {
       complete: true,
     });
 
-    const chapters = preview.querySelectorAll<HTMLElement>(".preview-chapter");
-    expect(chapters).toHaveLength(2);
-    expect(chapters[1]?.dataset["chapterTier"]).toBe("deferred");
-    expect(blocks(preview)).toHaveLength(101);
+    expect(preview.querySelectorAll(".preview-chapter")).toHaveLength(2);
+    expect(blocks(preview)).toHaveLength(2_001);
     expect(documentPreview.layout.pendingChapters).toHaveLength(0);
     expect(preview.dataset["renderComplete"]).toBe("false");
     frames.splice(0).forEach((frame) => frame(16));
