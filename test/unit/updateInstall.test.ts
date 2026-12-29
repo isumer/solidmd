@@ -166,6 +166,19 @@ describe("self-update installation", () => {
     })).resolves.toBeNull();
   });
 
+  it("AC-R9-09: unpackaged Linux does not select an AppImage update", async () => {
+    const directory = await temporaryDirectory();
+
+    await expect(resolveUpdateTarget({
+      appImagePath: path.join(directory, "SolidMD.AppImage"),
+      arch: "x64",
+      executablePath: path.join(directory, "solidmd"),
+      packaged: false,
+      platform: "linux",
+      version: "1.2.3",
+    })).resolves.toBeNull();
+  });
+
   it("AC-R9-09: verifies a complete download before staging it", async () => {
     const directory = await temporaryDirectory();
     const artifact = new TextEncoder().encode("verified update");

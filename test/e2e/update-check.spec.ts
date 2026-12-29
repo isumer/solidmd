@@ -69,7 +69,7 @@ async function waitForUpdateCheck(application: ElectronApplication): Promise<voi
   }));
 }
 
-async function stubInstallableUpdate(
+async function stubPackagedAppImageUpdate(
   application: ElectronApplication,
   input: {
     readonly appImagePath: string;
@@ -78,7 +78,10 @@ async function stubInstallableUpdate(
     readonly filename: string;
   },
 ): Promise<void> {
-  await application.evaluate(({ dialog, net }, update) => {
+  await application.evaluate(({ app, dialog, net }, update) => {
+    // The repository launch is unpackaged. Model the Electron packaging
+    // boundary after startup, before the update target is resolved.
+    Object.defineProperty(app, "isPackaged", { configurable: true, value: true });
     process.env.APPIMAGE = update.appImagePath;
     const probe = globalThis as typeof globalThis & { updateProbe?: UpdateProbe };
     probe.updateProbe = {};
@@ -199,90 +202,94 @@ test("automatic update checks can be turned off in update settings", {
   }
 });
 
-test("an AppImage update waits for the quit prompt before replacement", {
-  tag: "@AC-R9-09",
-  annotation: { type: "AC-R9-09" },
-}, async () => {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "solidmd-update-e2e-"));
-  const appImagePath = path.join(directory, "SolidMD.AppImage");
-  const artifact = "new verified AppImage";
-  const checksum = createHash("sha256").update(artifact).digest("hex");
-  const launched = await launchEditor();
-  let closed = false;
-  try {
-    await fs.writeFile(appImagePath, "old AppImage", "utf8");
-    const arch = await launched.application.evaluate(() => process.arch);
-    await stubInstallableUpdate(launched.application, {
-      appImagePath,
-      artifact,
-      checksum,
-      filename: appImageFilename(arch),
-    });
-    const editor = launched.page.getByTestId("editor").locator(".cm-content");
-    await expect(editor).toBeFocused();
-    await launched.page.keyboard.press(DOCUMENT_END);
-    await launched.page.keyboard.type("unsaved before update");
+// These scenarios replace a Linux AppImage. Cross-platform acceptance
+// remains covered by the updater unit tests, including Windows NSIS.
+if (process.platform === "linux") {
+  test("an AppImage update waits for the quit prompt before replacement", {
+    tag: "@AC-R9-09",
+    annotation: { type: "AC-R9-09" },
+  }, async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "solidmd-update-e2e-"));
+    const appImagePath = path.join(directory, "SolidMD.AppImage");
+    const artifact = "new verified AppImage";
+    const checksum = createHash("sha256").update(artifact).digest("hex");
+    const launched = await launchEditor();
+    let closed = false;
+    try {
+      await fs.writeFile(appImagePath, "old AppImage", "utf8");
+      const arch = await launched.application.evaluate(() => process.arch);
+      await stubPackagedAppImageUpdate(launched.application, {
+        appImagePath,
+        artifact,
+        checksum,
+        filename: appImageFilename(arch),
+      });
+      const editor = launched.page.getByTestId("editor").locator(".cm-content");
+      await expect(editor).toBeFocused();
+      await launched.page.keyboard.press(DOCUMENT_END);
+      await launched.page.keyboard.type("unsaved before update");
 
-    await clickMenuItem(launched.application, "help-check-updates");
-    await expect.poll(() => readProbe(launched.application)).toMatchObject({
-      dialog: {
-        message: "SolidMD v9.8.7 is ready to install.",
-        title: "Update ready",
-      },
-    });
+      await clickMenuItem(launched.application, "help-check-updates");
+      await expect.poll(() => readProbe(launched.application)).toMatchObject({
+        dialog: {
+          message: "SolidMD v9.8.7 is ready to install.",
+          title: "Update ready",
+        },
+      });
 
-    const closing = launched.application.close();
-    const prompt = launched.page.getByTestId("close-prompt");
-    await expect(prompt).toBeVisible();
-    await expect.poll(() => fs.readFile(appImagePath, "utf8")).toBe("old AppImage");
-    await prompt.getByRole("button", { name: "Discard" }).click();
-    await closing;
-    closed = true;
+      const closing = launched.application.close();
+      const prompt = launched.page.getByTestId("close-prompt");
+      await expect(prompt).toBeVisible();
+      await expect.poll(() => fs.readFile(appImagePath, "utf8")).toBe("old AppImage");
+      await prompt.getByRole("button", { name: "Discard" }).click();
+      await closing;
+      closed = true;
 
-    await expect.poll(() => fs.readFile(appImagePath, "utf8"))
-      .toBe(artifact);
-  } finally {
-    if (!closed) {
-      await closeEditor(launched.application, launched.page);
+      await expect.poll(() => fs.readFile(appImagePath, "utf8"))
+        .toBe(artifact);
+    } finally {
+      if (!closed) {
+        await closeEditor(launched.application, launched.page);
+      }
+      await fs.rm(launched.userDataDir, { force: true, recursive: true });
+      await fs.rm(directory, { force: true, recursive: true });
     }
-    await fs.rm(launched.userDataDir, { force: true, recursive: true });
-    await fs.rm(directory, { force: true, recursive: true });
-  }
-});
+  });
 
-test("a tampered AppImage update stays unchanged and reports failure", {
-  tag: "@AC-R9-11",
-  annotation: { type: "AC-R9-11" },
-}, async () => {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "solidmd-update-e2e-"));
-  const appImagePath = path.join(directory, "SolidMD.AppImage");
-  const launched = await launchEditor();
-  try {
-    await fs.writeFile(appImagePath, "old AppImage", "utf8");
-    const arch = await launched.application.evaluate(() => process.arch);
-    await stubInstallableUpdate(launched.application, {
-      appImagePath,
-      artifact: "tampered AppImage",
-      checksum: "0".repeat(64),
-      filename: appImageFilename(arch),
-    });
+  test("a tampered AppImage update stays unchanged and reports failure", {
+    tag: "@AC-R9-11",
+    annotation: { type: "AC-R9-11" },
+  }, async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "solidmd-update-e2e-"));
+    const appImagePath = path.join(directory, "SolidMD.AppImage");
+    const launched = await launchEditor();
+    try {
+      await fs.writeFile(appImagePath, "old AppImage", "utf8");
+      const arch = await launched.application.evaluate(() => process.arch);
+      await stubPackagedAppImageUpdate(launched.application, {
+        appImagePath,
+        artifact: "tampered AppImage",
+        checksum: "0".repeat(64),
+        filename: appImageFilename(arch),
+      });
 
-    await clickMenuItem(launched.application, "help-check-updates");
+      await clickMenuItem(launched.application, "help-check-updates");
 
-    await expect.poll(() => readProbe(launched.application)).toMatchObject({
-      dialog: {
-        detail: "Nothing was installed. Try again later.",
-        message: "The update failed.",
-      },
-    });
-    await expect.poll(() => fs.readFile(appImagePath, "utf8")).toBe("old AppImage");
-    await expect.poll(() => fs.readdir(directory)).toEqual(["SolidMD.AppImage"]);
-  } finally {
-    await launched.application.evaluate(() => {
-      delete process.env.APPIMAGE;
-    }).catch(() => undefined);
-    await closeEditor(launched.application, launched.page);
-    await fs.rm(directory, { force: true, recursive: true });
-  }
-});
+      await expect.poll(() => readProbe(launched.application)).toMatchObject({
+        dialog: {
+          detail: "Nothing was installed. Try again later.",
+          message: "The update failed.",
+        },
+      });
+      await expect.poll(() => fs.readFile(appImagePath, "utf8")).toBe("old AppImage");
+      await expect.poll(() => fs.readdir(directory)).toEqual(["SolidMD.AppImage"]);
+    } finally {
+      await launched.application.evaluate(() => {
+        delete process.env.APPIMAGE;
+      }).catch(() => undefined);
+      await closeEditor(launched.application, launched.page);
+      await fs.rm(directory, { force: true, recursive: true });
+    }
+  });
 
+}
