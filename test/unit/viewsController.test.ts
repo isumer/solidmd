@@ -574,6 +574,8 @@ describe("view controller", () => {
       blockAbove.className = "preview-block";
       const blockAnchor = document.createElement("div");
       blockAnchor.className = "preview-block";
+      blockAnchor.dataset["blockId"] = "block-1079";
+      blockAnchor.dataset["line"] = "7591";
       pageVisible.append(blockAbove, blockAnchor);
       sectionVisible.append(pageVisible);
       doc.append(sectionAbove, sectionVisible);
@@ -634,6 +636,44 @@ describe("view controller", () => {
       preview.dispatchEvent(new Event("scrollend"));
       vi.advanceTimersByTime(500);
       expect(scrollTop).toBe(133_347);
+      const debug = (globalThis as {
+        __viewResizeDebug?: {
+          anchorSource: string;
+          anchorBlockId: string | null;
+          anchorLine: string | null;
+          appliedCount: number;
+          firstDelta: number | null;
+          guards: { reentrant: number; epsilon: number; disconnected: number; noAnchor: number };
+        };
+      }).__viewResizeDebug;
+      expect(debug).toMatchObject({
+        anchorSource: "settled",
+        anchorBlockId: "block-1079",
+        anchorLine: "7591",
+        appliedCount: 1,
+        firstDelta: -1_885,
+        guards: expect.objectContaining({ reentrant: 1, epsilon: expect.any(Number) }),
+      });
+
+      // Disconnected anchor during active resize hits the disconnected guard without throwing.
+      window.dispatchEvent(new Event("resize"));
+      blockAnchor.remove();
+      preview.dispatchEvent(new Event("scroll"));
+      vi.advanceTimersByTime(500);
+      expect((globalThis as {
+        __viewResizeDebug?: { guards: { disconnected: number } };
+      }).__viewResizeDebug?.guards.disconnected).toBeGreaterThanOrEqual(1);
+
+      // Resizing an empty preview records anchorSource "none" cleanly.
+      preview.replaceChildren();
+      window.dispatchEvent(new Event("resize"));
+      vi.advanceTimersByTime(500);
+      expect((globalThis as {
+        __viewResizeDebug?: { anchorSource: string; anchorBlockId: string | null };
+      }).__viewResizeDebug).toMatchObject({
+        anchorSource: "none",
+        anchorBlockId: null,
+      });
     } finally {
       vi.useRealTimers();
     }

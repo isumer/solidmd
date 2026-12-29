@@ -113,7 +113,8 @@ async function startResizeTrace(
         const events = performance.getEntriesByType("mark")
           .filter(({ name }) => name.startsWith("resize-trace-"))
           .map(({ name, startTime }) => ({ name, startTime }));
-        return { expected, baseline, firstResize, transition, events };
+        const controller = (globalThis as { __viewResizeDebug?: unknown }).__viewResizeDebug ?? null;
+        return { expected, baseline, firstResize, transition, events, controller };
       },
     };
     return expected;
@@ -385,6 +386,7 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
     expect(p95).toBeLessThanOrEqual(32);
     expect(measurements.longTasks).toBe(0);
     const settled = await positionDuringResizeSettle(preview, topBlock);
+    console.log(`AC-R2-05 settled: ${JSON.stringify(settled)}`);
     expect(settled.changed).toBe(false);
     expect(settled.final).toEqual(topBlock);
   } finally {

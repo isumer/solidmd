@@ -27,6 +27,54 @@ interface PreviewAnchor {
   readonly preview: HTMLElement;
 }
 
+interface ResizeAnchorDebug {
+  firstResizeAt: number | null;
+  anchorSource: "settled" | "capture" | "none";
+  anchorBlockId: string | null;
+  anchorLine: string | null;
+  anchorOffset: number | null;
+  scrollRestoreCalls: number;
+  rafRestoreCalls: number;
+  finishRestoreCalls: number;
+  appliedCount: number;
+  cancelCount: number;
+  firstDelta: number | null;
+  lastDelta: number | null;
+  guards: {
+    reentrant: number;
+    noAnchor: number;
+    disconnected: number;
+    epsilon: number;
+  };
+}
+
+function emptyResizeDebug(): ResizeAnchorDebug {
+  return {
+    firstResizeAt: null,
+    anchorSource: "none",
+    anchorBlockId: null,
+    anchorLine: null,
+    anchorOffset: null,
+    scrollRestoreCalls: 0,
+    rafRestoreCalls: 0,
+    finishRestoreCalls: 0,
+    appliedCount: 0,
+    cancelCount: 0,
+    firstDelta: null,
+    lastDelta: null,
+    guards: {
+      reentrant: 0,
+      noAnchor: 0,
+      disconnected: 0,
+      epsilon: 0,
+    },
+  };
+}
+
+const resizeDebugGlobal = globalThis as typeof globalThis & {
+  __viewResizeDebug?: ResizeAnchorDebug;
+};
+
 function savedShare(): number {
   const value = Number(localStorage.getItem(STORAGE_KEY));
   return Number.isFinite(value) && value >= MIN_SHARE && value <= MAX_SHARE
@@ -110,6 +158,7 @@ export class ViewController {
   private resizeRestoreFrame: number | null = null;
   private settledPreviewAnchor: PreviewAnchor | null = null;
   private restoringResizeAnchor = false;
+  private resizeDebug: ResizeAnchorDebug = emptyResizeDebug();
   private readonly enterFullScreen: () => Promise<void>;
   private readonly leaveFullScreen: () => Promise<void>;
 
@@ -246,7 +295,18 @@ export class ViewController {
     performance.clearMarks("resize-trace-last-resize");
     performance.mark("resize-trace-last-resize");
     if (this.resizeTimer === null && this.mode !== "editor") {
-      this.resizeAnchor = this.activeSettledPreviewAnchor() ?? this.capturePreviewAnchor();
+      const settled = this.activeSettledPreviewAnchor();
+      this.resizeAnchor = settled ?? this.capturePreviewAnchor();
+      const debug = emptyResizeDebug();
+      debug.firstResizeAt = performance.now();
+      debug.anchorSource = settled !== null
+        ? "settled"
+        : this.resizeAnchor !== null ? "capture" : "none";
+      debug.anchorBlockId = this.resizeAnchor?.block.getAttribute("data-block-id") ?? null;
+      debug.anchorLine = this.resizeAnchor?.block.getAttribute("data-line") ?? null;
+      debug.anchorOffset = this.resizeAnchor?.offset ?? null;
+      this.resizeDebug = debug;
+      resizeDebugGlobal.__viewResizeDebug = debug;
     }
     if (this.resizeTimer !== null) window.clearTimeout(this.resizeTimer);
     this.resizeTimer = window.setTimeout(this.finishResize, RESIZE_SETTLE_MS);
@@ -275,6 +335,7 @@ export class ViewController {
     performance.clearMarks("resize-trace-finish-end");
     performance.mark("resize-trace-finish-start");
     this.resizeTimer = null;
+    this.resizeDebug.finishRestoreCalls += 1;
     const anchor = this.resizeAnchor;
     this.clearResizeAnchor();
     if (this.mode === "split") {
@@ -288,13 +349,18 @@ export class ViewController {
 
   private readonly cancelScrollRestore = (): void => {
     this.restoreGeneration += 1;
+    this.resizeDebug.cancelCount += 1;
     this.settledPreviewAnchor = null;
     this.clearResizeAnchor();
   };
 
   private readonly previewScrolled = (): void => {
-    if (this.restoringResizeAnchor) return;
+    if (this.restoringResizeAnchor) {
+      this.resizeDebug.guards.reentrant += 1;
+      return;
+    }
     if (this.resizeAnchor !== null) {
+      this.resizeDebug.scrollRestoreCalls += 1;
       this.restorePreviewAnchor(this.resizeAnchor);
       return;
     }
@@ -355,6 +421,7 @@ export class ViewController {
     if (this.resizeRestoreFrame !== null) return;
     this.resizeRestoreFrame = requestAnimationFrame(() => {
       this.resizeRestoreFrame = null;
+      this.resizeDebug.rafRestoreCalls += 1;
       this.restorePreviewAnchor(this.resizeAnchor);
     });
   }
@@ -368,11 +435,24 @@ export class ViewController {
   }
 
   private restorePreviewAnchor(anchor: PreviewAnchor | null): void {
-    if (anchor === null || !anchor.block.isConnected) return;
+    if (anchor === null) {
+      this.resizeDebug.guards.noAnchor += 1;
+      return;
+    }
+    if (!anchor.block.isConnected) {
+      this.resizeDebug.guards.disconnected += 1;
+      return;
+    }
     const blockTop = anchor.block.getBoundingClientRect().top;
     const previewTop = anchor.preview.getBoundingClientRect().top;
     const delta = blockTop - previewTop - anchor.offset;
-    if (Math.abs(delta) < ANCHOR_EPSILON_PX) return;
+    this.resizeDebug.lastDelta = delta;
+    this.resizeDebug.firstDelta ??= delta;
+    if (Math.abs(delta) < ANCHOR_EPSILON_PX) {
+      this.resizeDebug.guards.epsilon += 1;
+      return;
+    }
+    this.resizeDebug.appliedCount += 1;
     this.restoringResizeAnchor = true;
     try {
       anchor.preview.scrollTop += delta;
