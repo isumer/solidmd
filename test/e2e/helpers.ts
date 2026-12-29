@@ -54,8 +54,6 @@ export interface LaunchEditorOptions {
   onPage?: (editor: LaunchedEditor) => void;
   // Test-only override; the real bound is ARGV_TITLE_TIMEOUT_MS.
   titleTimeoutMs?: number;
-  // Optional callback for launch phase timings from launchEditor entry.
-  onPhase?: (phase: string, elapsedMs: number) => void;
 }
 
 // Bound by the 15_000 ms test timeout (the 2_000 ms expect timeout is separate):
@@ -134,9 +132,7 @@ export async function launchEditor(
     : undefined;
   // A unique profile per launch keeps session.json and Chromium state out of
   // other tests; a second launch for session restore passes the same path.
-  const launchEntryAt = performance.now();
   const profileDirectory = userDataDir ?? await createUserDataDirectory();
-  options.onPhase?.("userDataDirReady", performance.now() - launchEntryAt);
   let application: ElectronApplication;
   try {
     application = await electron.launch({
@@ -148,14 +144,12 @@ export async function launchEditor(
       cwd: repositoryRoot,
       env: launchEnvironment(),
     });
-    options.onPhase?.("electronLaunched", performance.now() - launchEntryAt);
   } catch (error) {
     await removeProfileDirectory(profileDirectory);
     throw error;
   }
   try {
     const page = await application.firstWindow();
-    options.onPhase?.("firstWindow", performance.now() - launchEntryAt);
     const configuredCpuThrottle = process.env["MDEDITOR_CPU_THROTTLE"];
     if (configuredCpuThrottle !== undefined) {
       await applyCpuThrottle(page, configuredCpuThrottle);
@@ -168,7 +162,6 @@ export async function launchEditor(
         filePath,
         options.titleTimeoutMs ?? ARGV_TITLE_TIMEOUT_MS,
       );
-      options.onPhase?.("argvTitle", performance.now() - launchEntryAt);
     }
     return { application, page, userDataDir: profileDirectory };
   } catch (error) {

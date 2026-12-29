@@ -232,7 +232,6 @@ export function createOpenRequests(fileService: DocumentGrantService): OpenReque
 
 export function registerOpenRequestIpcHandler(openRequests: OpenRequests): void {
   handle(fileContracts.openRequestsReady, async (_request, context) => {
-    performance.mark("open-requests-ready");
     await openRequests.setRendererReady();
     return {
       notice: startupNotice,
@@ -335,14 +334,11 @@ export async function initializeApplication(
     process.cwd(),
   );
   await app.whenReady();
-  // Fork io-worker immediately so process startup overlaps protocol/IPC setup and window creation.
-  startIoWorker();
-  performance.mark("io-worker-started");
   applicationReady();
-  performance.mark("app-ready-done");
+  // Open the window before spawning the worker so window startup does not contend for CPU.
   createApplicationWindow();
+  startIoWorker();
   createMenu(checkForUpdates);
-  performance.mark("menu-created");
   await startupRequests;
   await openRequests.preparePending();
 }
