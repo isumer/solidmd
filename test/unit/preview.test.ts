@@ -408,7 +408,7 @@ describe("preview render flow", () => {
     vi.unstubAllGlobals();
   });
 
-  it("AC-PERF-09 AC-SEC-16: uses the fragment sanitizer path and flushes batched deferred sections", () => {
+  it("AC-PERF-09 AC-SEC-16: uses the fragment sanitizer path and flushes deferred chapters", () => {
     vi.useFakeTimers();
     const frames: FrameRequestCallback[] = [];
     vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
@@ -428,15 +428,17 @@ describe("preview render flow", () => {
     for (let index = 0; index < 3_001; index += 1) {
       documentPreview.elements.set(`existing-${String(index)}`, existing);
     }
-    const batch = Array.from({ length: 100 }, (_, index) => ({
-      id: `sec-${String(index)}`,
+    const batch = Array.from({ length: 2_000 }, (_, index) => ({
+      id: `chap-${String(index)}`,
       startLine: 3_001 + index,
       endLine: 3_002 + index,
       html: index === 0
         ? '<h1 data-line="3001">Heading</h1>\n'
         : index === 1
           ? '<p data-line="3002"><img src="pic.png" onerror="bad()"></p>\n'
-          : `<p data-line="${String(3_001 + index)}"><code>code</code></p>\n`,
+          : index < 16
+            ? `<p data-line="${String(3_001 + index)}"><code>code</code></p>\n`
+            : `<p data-line="${String(3_001 + index)}">plain</p>\n`,
     }));
 
     send(worker, {
@@ -451,10 +453,15 @@ describe("preview render flow", () => {
       complete: false,
     });
 
-    // A single completed section stays queued until the batch limit or completion.
+    // A completed deep chapter stays detached until scroll, patch, or completion.
     expect(blocks(preview)).toHaveLength(0);
-    expect(documentPreview.layout.pendingSections).toHaveLength(1);
+    expect(documentPreview.layout.pendingChapters).toHaveLength(1);
     expect(rewriteFragment).toHaveBeenCalledOnce();
+
+    preview.scrollTop = 100;
+    preview.dispatchEvent(new Event("scroll"));
+    expect(blocks(preview)).toHaveLength(2_000);
+    expect(documentPreview.layout.pendingChapters).toHaveLength(0);
 
     send(worker, {
       id: 1,
@@ -463,13 +470,14 @@ describe("preview render flow", () => {
       version: 1,
       ok: true,
       mode: "append",
-      blocks: [],
-      fillToken: 7,
+      blocks: [{ id: "chap-tail", startLine: 5_001, endLine: 5_002, html: "<p>tail</p>\n" }],
+      fillToken: 8,
       complete: true,
     });
 
-    expect(blocks(preview)).toHaveLength(100);
-    expect(documentPreview.layout.pendingSections).toHaveLength(0);
+    expect(preview.querySelectorAll(".preview-chapter")).toHaveLength(2);
+    expect(blocks(preview)).toHaveLength(2_001);
+    expect(documentPreview.layout.pendingChapters).toHaveLength(0);
     expect(preview.dataset["renderComplete"]).toBe("false");
     frames.splice(0).forEach((frame) => frame(16));
     expect(preview.dataset["renderComplete"]).toBe("false");
@@ -478,6 +486,20 @@ describe("preview render flow", () => {
     expect(preview.dataset["renderComplete"]).toBe("true");
     expect(preview.querySelector("img")?.getAttribute("src")).toBe("doc-asset://1/grant/pic.png");
     expect(preview.querySelector("img")?.getAttribute("onerror")).toBeNull();
+
+    // Removing the last block in the trailing chapter cleans up its empty wrappers.
+    send(worker, {
+      id: 2,
+      docId: "doc",
+      epoch: 1,
+      version: 1,
+      ok: true,
+      mode: "patch",
+      blocks: [],
+      removed: ["chap-tail"],
+      complete: true,
+    });
+    expect(preview.querySelectorAll(".preview-chapter")).toHaveLength(1);
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });

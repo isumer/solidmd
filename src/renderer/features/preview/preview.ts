@@ -49,17 +49,16 @@ interface RenderWorkerWiring {
 
 const BLOCK_CLASS = "preview-block";
 const IMG_TAG = /<img\b/i;
-// Blocks are packed into pages and pages into sections so content-visibility
-// skips whole regions without one containment decision per block: the cost of
-// re-checking containing elements grows with their count, so a flat list of
-// one wrapper per block makes scrolling slower as the document gets larger.
+// Blocks are packed into pages, pages into sections, and sections into
+// chapters so content-visibility skips whole regions without hundreds of
+// top-level containment elements slowing down large-document scrolling.
 const PAGE_BLOCK_LIMIT = 20;
 const SECTION_PAGE_LIMIT = 5;
-// Attach completed sections individually across the initial scroll runway so
-// medium documents and the top of large documents settle before scrolling, then
-// batch deeper off-screen sections to avoid hundreds of layout passes.
-const INCREMENTAL_SECTION_BLOCK_LIMIT = 3_000;
-const PENDING_SECTION_FLUSH_LIMIT = 20;
+const CHAPTER_SECTION_LIMIT = 20;
+// Attach chapters live across the initial scroll runway so medium documents
+// and the top of large documents settle before scrolling, then queue deeper
+// off-screen chapters until completion or user scroll.
+const INCREMENTAL_CHAPTER_BLOCK_LIMIT = 3_000;
 // Sanitise up to 16 eligible blocks per DOMPurify document so large fills avoid
 // allocating tens of thousands of throwaway HTML documents while keeping each
 // main-thread slice bounded.
@@ -87,77 +86,88 @@ const DEFERRED_FILL_BLOCK_LIMIT = 512;
 // Patches insert into and remove from existing pages, so later pages can be
 // uneven: content-visibility needs a bounded page size, not an even one.
 
-function queueDetachedSection(
+function queueDetachedChapter(
   preview: HTMLElement,
   layout: BlockLayout,
 ): void {
-  if (layout.section !== null && layout.section.parentElement !== preview &&
-    !layout.pendingSections.includes(layout.section)) {
-    layout.pendingSections.push(layout.section);
+  if (layout.chapter !== null && layout.chapter.parentElement !== preview &&
+    !layout.pendingChapters.includes(layout.chapter)) {
+    layout.pendingChapters.push(layout.chapter);
   }
 }
 
-function flushPendingSections(
+function flushPendingChapters(
   preview: HTMLElement,
   layout: BlockLayout,
-  includeCurrentSection: boolean,
+  includeCurrentChapter: boolean,
 ): boolean {
-  if (includeCurrentSection) {
-    queueDetachedSection(preview, layout);
+  if (includeCurrentChapter) {
+    queueDetachedChapter(preview, layout);
   }
-  if (layout.pendingSections.length === 0) {
+  if (layout.pendingChapters.length === 0) {
     return false;
   }
-  preview.append(...layout.pendingSections);
-  layout.pendingSections.length = 0;
+  preview.append(...layout.pendingChapters);
+  layout.pendingChapters.length = 0;
   return true;
+}
+
+function appendContainer(
+  parent: HTMLElement,
+  className: string,
+  attach = true,
+): HTMLDivElement {
+  const container = document.createElement("div");
+  container.className = className;
+  if (attach) {
+    parent.append(container);
+  }
+  return container;
 }
 
 function placeBlock(
   element: HTMLDivElement,
   wiring: RenderWorkerWiring,
   layout: BlockLayout,
-  deferSectionAttach = false,
-  sectionFlushLimit = 1,
+  deferChapterAttach = false,
 ): boolean {
   let flushed = false;
   if (layout.page === null || layout.blocksInPage >= PAGE_BLOCK_LIMIT) {
     if (layout.section === null || layout.pagesInSection >= SECTION_PAGE_LIMIT) {
-      if (deferSectionAttach) {
-        queueDetachedSection(wiring.preview, layout);
-        if (layout.pendingSections.length >= sectionFlushLimit) {
-          flushed = flushPendingSections(wiring.preview, layout, false);
+      if (layout.chapter === null || layout.sectionsInChapter >= CHAPTER_SECTION_LIMIT) {
+        if (deferChapterAttach) {
+          queueDetachedChapter(wiring.preview, layout);
+        } else {
+          flushed = flushPendingChapters(wiring.preview, layout, true);
         }
-      } else {
-        flushed = flushPendingSections(wiring.preview, layout, true);
+        layout.chapter = appendContainer(
+          wiring.preview,
+          "preview-chapter",
+          !deferChapterAttach,
+        );
+        layout.sectionsInChapter = 0;
       }
-      const section = document.createElement("div");
-      section.className = "preview-section";
-      if (!deferSectionAttach) {
-        wiring.preview.append(section);
-      }
-      layout.section = section;
+      layout.section = appendContainer(
+        layout.chapter as HTMLDivElement,
+        "preview-section",
+      );
       layout.pagesInSection = 0;
+      layout.sectionsInChapter += 1;
     }
-    const page = document.createElement("div");
-    page.className = "preview-page";
-    (layout.section as HTMLDivElement).append(page);
-    layout.page = page;
+    layout.page = appendContainer(
+      layout.section as HTMLDivElement,
+      "preview-page",
+    );
     layout.pagesInSection += 1;
     layout.blocksInPage = 0;
   }
   (layout.page as HTMLDivElement).append(element);
   layout.blocksInPage += 1;
-  if (layout.pagesInSection >= SECTION_PAGE_LIMIT &&
+  if (deferChapterAttach &&
+    layout.sectionsInChapter >= CHAPTER_SECTION_LIMIT &&
+    layout.pagesInSection >= SECTION_PAGE_LIMIT &&
     layout.blocksInPage >= PAGE_BLOCK_LIMIT) {
-    if (deferSectionAttach) {
-      queueDetachedSection(wiring.preview, layout);
-      if (layout.pendingSections.length >= sectionFlushLimit) {
-        flushed = flushPendingSections(wiring.preview, layout, false) || flushed;
-      }
-    } else {
-      flushed = flushPendingSections(wiring.preview, layout, true) || flushed;
-    }
+    queueDetachedChapter(wiring.preview, layout);
   }
   return flushed;
 }
@@ -266,7 +276,7 @@ function updateBlock(
 
 interface AppendOutcome {
   appendedBlockCount: number;
-  flushedSections: boolean;
+  flushedChapters: boolean;
 }
 
 interface ApplyBlocksOutcome extends AppendOutcome {
@@ -281,12 +291,12 @@ function appendBlocks(
   elements: BlockElements,
   layout: BlockLayout,
   budget?: { milliseconds: number; now: () => number },
-  deferSectionAttach = false,
+  deferChapterAttach = false,
 ): AppendOutcome {
   const start = performance.now();
   const taskStartedAt = budget?.now() ?? 0;
   let appendedBlockCount = 0;
-  let flushedSections = false;
+  let flushedChapters = false;
   if (wiring.rewriteFragment !== undefined && !measureNextPreviewBlock &&
     blocks.length >= 2) {
     for (let offset = 0; offset < blocks.length; offset += SANITIZE_BATCH_SIZE) {
@@ -322,11 +332,8 @@ function appendBlocks(
           element = createBlock(block, version, shifts, wiring);
         }
         elements.set(block.id, element);
-        const sectionFlushLimit = elements.size > INCREMENTAL_SECTION_BLOCK_LIMIT
-          ? PENDING_SECTION_FLUSH_LIMIT
-          : 1;
-        if (placeBlock(element, wiring, layout, deferSectionAttach, sectionFlushLimit)) {
-          flushedSections = true;
+        if (placeBlock(element, wiring, layout, deferChapterAttach)) {
+          flushedChapters = true;
         }
         appendedBlockCount += 1;
       }
@@ -339,11 +346,8 @@ function appendBlocks(
     for (const block of blocks) {
       const element = createBlock(block, version, shifts, wiring);
       elements.set(block.id, element);
-      const sectionFlushLimit = elements.size > INCREMENTAL_SECTION_BLOCK_LIMIT
-        ? PENDING_SECTION_FLUSH_LIMIT
-        : 1;
-      if (placeBlock(element, wiring, layout, deferSectionAttach, sectionFlushLimit)) {
-        flushedSections = true;
+      if (placeBlock(element, wiring, layout, deferChapterAttach)) {
+        flushedChapters = true;
       }
       appendedBlockCount += 1;
       if (budget !== undefined &&
@@ -357,7 +361,7 @@ function appendBlocks(
     performance.measure("preview-append", { start, end: performance.now() });
   }
   appendMeasureCount = (appendMeasureCount + 1) % APPEND_MEASURE_INTERVAL;
-  return { appendedBlockCount, flushedSections };
+  return { appendedBlockCount, flushedChapters };
 }
 
 function replaceBlocks(
@@ -391,12 +395,22 @@ function removeElement(element: HTMLDivElement, layout: BlockLayout): void {
     layout.page = null;
     layout.blocksInPage = 0;
   }
-  if (section && section.classList.contains("preview-section") &&
-    section.childElementCount === 0) {
-    section.remove();
-    if (layout.section === section) {
-      layout.section = null;
-      layout.pagesInSection = 0;
+  if (!section || section.classList.contains("preview-section") === false ||
+    section.childElementCount > 0) {
+    return;
+  }
+  const chapter = section.parentElement;
+  section.remove();
+  if (layout.section === section) {
+    layout.section = null;
+    layout.pagesInSection = 0;
+  }
+  if (chapter && chapter.classList.contains("preview-chapter") &&
+    chapter.childElementCount === 0) {
+    chapter.remove();
+    if (layout.chapter === chapter) {
+      layout.chapter = null;
+      layout.sectionsInChapter = 0;
     }
   }
 }
@@ -472,7 +486,7 @@ function applyBlocks(
   appendBudget: { milliseconds: number; now: () => number },
   deferFinalRenderComplete: boolean,
 ): ApplyBlocksOutcome {
-  let outcome: AppendOutcome = { appendedBlockCount: 0, flushedSections: false };
+  let outcome: AppendOutcome = { appendedBlockCount: 0, flushedChapters: false };
   if (result.mode === "replace") {
     // Replaced blocks are rendered from the current document, so no old shift
     // can apply to them.
@@ -498,10 +512,10 @@ function applyBlocks(
       elements,
       layout,
       appendBudget,
-      elements.size > DEFERRED_FILL_BLOCK_LIMIT,
+      elements.size > INCREMENTAL_CHAPTER_BLOCK_LIMIT,
     );
   } else {
-    flushPendingSections(wiring.preview, layout, true);
+    flushPendingChapters(wiring.preview, layout, true);
     for (const shift of result.lineShifts ?? []) {
       shifts.push({ ...shift, version: result.version });
     }
@@ -517,15 +531,15 @@ function applyBlocks(
   }
   const appliedCompleteResult = result.mode === "patch" ||
     outcome.appendedBlockCount === result.blocks.length;
-  let flushedFinalSections = false;
+  let flushedFinalChapters = false;
   if (result.complete && appliedCompleteResult) {
-    flushedFinalSections = flushPendingSections(wiring.preview, layout, true);
-    if (flushedFinalSections) {
-      outcome.flushedSections = true;
+    flushedFinalChapters = flushPendingChapters(wiring.preview, layout, true);
+    if (flushedFinalChapters) {
+      outcome.flushedChapters = true;
     }
   }
   const deferredRenderComplete = result.complete && appliedCompleteResult &&
-    deferFinalRenderComplete && flushedFinalSections;
+    deferFinalRenderComplete && flushedFinalChapters;
   const nextRenderComplete = String(
     result.complete && appliedCompleteResult && !deferredRenderComplete,
   );
@@ -538,7 +552,7 @@ function applyBlocks(
 interface AppliedRenderResult {
   accepted: boolean;
   appliedBlockCount: number;
-  flushedSections: boolean;
+  flushedChapters: boolean;
   deferredRenderComplete: boolean;
 }
 
@@ -553,7 +567,7 @@ function applyRenderResult(
 ): AppliedRenderResult {
   let outcome: ApplyBlocksOutcome = {
     appendedBlockCount: 0,
-    flushedSections: false,
+    flushedChapters: false,
     deferredRenderComplete: false,
   };
   const accepted = wiring.scheduler.applyResult(
@@ -581,7 +595,7 @@ function applyRenderResult(
   return {
     accepted,
     appliedBlockCount: outcome.appendedBlockCount,
-    flushedSections: outcome.flushedSections,
+    flushedChapters: outcome.flushedChapters,
     deferredRenderComplete: outcome.deferredRenderComplete,
   };
 }
@@ -652,8 +666,8 @@ export function wireRenderWorker(
       return;
     }
     const currentPreview = previews.getOrCreate(shown.docId, shown.epoch);
-    if (currentPreview.layout.pendingSections.length > 0) {
-      flushPendingSections(currentPreview.container, currentPreview.layout, false);
+    if (currentPreview.layout.pendingChapters.length > 0) {
+      flushPendingChapters(currentPreview.container, currentPreview.layout, false);
     }
   }, { passive: true });
 
@@ -787,7 +801,7 @@ export function wireRenderWorker(
           renderWorker,
           response,
           documentPreview.elements.size <= DEFERRED_FILL_BLOCK_LIMIT,
-          !response.complete && applied.flushedSections,
+          !response.complete && applied.flushedChapters,
         );
       }
     }
@@ -832,7 +846,7 @@ export function wireRenderWorker(
       timer: 0,
     };
     pendingAppend = nextPending;
-    deferAppend(nextPending, applied.flushedSections);
+    deferAppend(nextPending, applied.flushedChapters);
   };
 
   function handleResponse(response: RenderResponse): void {
@@ -878,7 +892,7 @@ export function wireRenderWorker(
       const documentPreview = previews.getOrCreate(response.docId, response.epoch);
       deferAppend(
         pending,
-        applied.flushedSections ||
+        applied.flushedChapters ||
           (documentPreview.elements.size <= DEFERRED_FILL_BLOCK_LIMIT &&
             response.blocks.length > APPEND_FRAME_BLOCK_THRESHOLD),
       );
