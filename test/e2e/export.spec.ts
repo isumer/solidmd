@@ -166,6 +166,7 @@ test("a 500 KB PDF export keeps keystroke-to-paint latency below one frame", {
       { timeout: 10_000 },
     ).toBe("true");
     renderCompleteMs = performance.now() - testStart;
+    console.log(`AC-R6-05 checkpoint: renderComplete=${renderCompleteMs.toFixed(1)}ms`);
     await stubSaveDialog(application, exportPath);
     await clickMenuItem(application, "file-export-pdf");
     await page.getByTestId("export-dialog").getByRole("button", { name: "Export" }).click();
@@ -177,6 +178,7 @@ test("a 500 KB PDF export keeps keystroke-to-paint latency below one frame", {
       }
       return dialogCallCount(application, "save");
     }).toBe(1);
+    console.log(`AC-R6-05 checkpoint: saveDialog=${(performance.now() - testStart).toFixed(1)}ms`);
 
     const beforeState = await readExportInFlight(application, page, exportPath);
     expect(beforeState.statusText).toBe("");
@@ -188,43 +190,93 @@ test("a 500 KB PDF export keeps keystroke-to-paint latency below one frame", {
     await editor.click();
     await page.keyboard.press(DOCUMENT_START);
 
+    await page.evaluate(() => {
+      const content = document.querySelector<HTMLElement>("[data-testid=editor] .cm-content");
+      if (!content) {
+        throw new Error("The editor content is missing");
+      }
+      let targetPrefix = "";
+      let startedAt = 0;
+      let pendingResult: { domMs: number; paintMs: number } | null = null;
+      let pendingResolve: ((value: { domMs: number; paintMs: number }) => void) | null = null;
+      const finish = (result: { domMs: number; paintMs: number }): void => {
+        if (pendingResolve !== null) {
+          const resolve = pendingResolve;
+          pendingResolve = null;
+          resolve(result);
+        } else {
+          pendingResult = result;
+        }
+      };
+      const check = (): void => {
+        if (targetPrefix === "") return;
+        const firstLine = content.querySelector(".cm-line")?.textContent ?? "";
+        if (!firstLine.startsWith(targetPrefix)) return;
+        targetPrefix = "";
+        const domMs = startedAt > 0 ? performance.now() - startedAt : -1;
+        requestAnimationFrame(() => {
+          const paintMs = startedAt > 0 ? performance.now() - startedAt : -1;
+          finish({ domMs, paintMs });
+        });
+      };
+      document.addEventListener("keydown", (event) => {
+        if (targetPrefix !== "" && event.key.length === 1 && startedAt === 0) {
+          startedAt = performance.now();
+        }
+      }, true);
+      new MutationObserver(check).observe(content, {
+        characterData: true,
+        childList: true,
+        subtree: true,
+      });
+      (window as unknown as {
+        __keystrokePaintProbe?: {
+          arm: (prefix: string) => void;
+          wait: () => Promise<{ domMs: number; paintMs: number }>;
+        };
+      }).__keystrokePaintProbe = {
+        arm(prefix: string) {
+          targetPrefix = prefix;
+          startedAt = 0;
+          pendingResult = null;
+          pendingResolve = null;
+        },
+        wait() {
+          if (pendingResult !== null) {
+            const result = pendingResult;
+            pendingResult = null;
+            return Promise.resolve(result);
+          }
+          check();
+          if (pendingResult !== null) {
+            const result = pendingResult;
+            pendingResult = null;
+            return Promise.resolve(result);
+          }
+          return new Promise<{ domMs: number; paintMs: number }>((resolve) => {
+            pendingResolve = resolve;
+          });
+        },
+      };
+    });
+
     let typedPrefix = "";
     const measureKeystroke = async (ch: string): Promise<{ domMs: number; paintMs: number }> => {
       typedPrefix += ch;
       const expected = typedPrefix;
-      const samplePromise = page.evaluate((prefix) =>
-        new Promise<{ domMs: number; paintMs: number }>((resolve, reject) => {
-          const content = document.querySelector<HTMLElement>("[data-testid=editor] .cm-content");
-          if (!content) {
-            reject(new Error("The editor content is missing"));
-            return;
-          }
-          let startedAt = 0;
-          let settled = false;
-          const onKeyDown = (event: KeyboardEvent): void => {
-            if (event.key.length === 1 && startedAt === 0) {
-              startedAt = performance.now();
-            }
-          };
-          const check = (): void => {
-            if (settled) return;
-            const firstLine = content.querySelector(".cm-line")?.textContent ?? "";
-            if (!firstLine.startsWith(prefix)) return;
-            settled = true;
-            observer.disconnect();
-            document.removeEventListener("keydown", onKeyDown, true);
-            const domMs = startedAt > 0 ? performance.now() - startedAt : -1;
-            requestAnimationFrame(() => {
-              const paintMs = startedAt > 0 ? performance.now() - startedAt : -1;
-              resolve({ domMs, paintMs });
-            });
-          };
-          const observer = new MutationObserver(check);
-          observer.observe(content, { characterData: true, childList: true, subtree: true });
-          document.addEventListener("keydown", onKeyDown, true);
-        }), expected);
+      await page.evaluate((prefix) => {
+        (window as unknown as {
+          __keystrokePaintProbe?: { arm: (nextPrefix: string) => void };
+        }).__keystrokePaintProbe?.arm(prefix);
+      }, expected);
       await page.keyboard.type(ch);
-      return samplePromise;
+      return page.evaluate(() => {
+        const probe = (window as unknown as {
+          __keystrokePaintProbe?: { wait: () => Promise<{ domMs: number; paintMs: number }> };
+        }).__keystrokePaintProbe;
+        if (!probe) throw new Error("The keystroke paint probe is missing");
+        return probe.wait();
+      });
     };
 
     for (let index = 0; index < WARMUP_SAMPLES; index += 1) {
@@ -240,6 +292,7 @@ test("a 500 KB PDF export keeps keystroke-to-paint latency below one frame", {
       domSamples.push(sample.domMs);
       paintSamples.push(sample.paintMs);
     }
+    console.log(`AC-R6-05 checkpoint: samplesDone=${(performance.now() - testStart).toFixed(1)}ms`);
 
     const afterState = await readExportInFlight(application, page, exportPath);
     expect(afterState.statusText).toBe("");
@@ -262,7 +315,10 @@ test("a 500 KB PDF export keeps keystroke-to-paint latency below one frame", {
         .subarray(0, 5).toString();
     }, { timeout: 10_000 }).toBe("%PDF-");
   } finally {
-    const traces = await collectExportTraces(application, page).catch(() => null);
+    const traces = await Promise.race([
+      collectExportTraces(application, page).catch(() => null),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 1_000)),
+    ]);
     console.log(
       `AC-R6-05 phases: total=${(performance.now() - testStart).toFixed(1)}ms ` +
       `renderComplete=${renderCompleteMs.toFixed(1)}ms traces=${JSON.stringify(traces)}`,
