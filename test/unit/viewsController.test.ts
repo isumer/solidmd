@@ -611,6 +611,8 @@ describe("view controller", () => {
       });
 
       new ViewController({ divider, preview, workspace });
+      vi.advanceTimersByTime(50);
+      scrollCalls = 0;
       preview.dispatchEvent(new Event("scrollend"));
 
       window.dispatchEvent(new Event("resize"));
