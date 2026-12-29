@@ -22,9 +22,14 @@ interface PreviewPosition {
   readonly line: string;
 }
 
+interface PreviewPositionSample extends PreviewPosition {
+  readonly atMs: number;
+  readonly scrollTop: number;
+}
+
 async function previewPosition(
   preview: import("@playwright/test").Locator,
-): Promise<PreviewPosition> {
+): Promise<PreviewPositionSample> {
   return preview.evaluate((element) => {
     const top = element.getBoundingClientRect().top;
     const findVisibleBlock = (container: Element): HTMLElement | null => {
@@ -43,14 +48,26 @@ async function previewPosition(
       return null;
     };
     const block = findVisibleBlock(element);
-    return { blockId: block?.dataset["blockId"] ?? "", line: block?.dataset["line"] ?? "" };
+    return {
+      blockId: block?.dataset["blockId"] ?? "",
+      line: block?.dataset["line"] ?? "",
+      atMs: performance.now(),
+      scrollTop: element.scrollTop,
+    };
   });
 }
 
 async function positionDuringResizeSettle(
   preview: import("@playwright/test").Locator,
   expected: PreviewPosition,
-): Promise<{ readonly changed: boolean; readonly final: PreviewPosition }> {
+): Promise<{
+  readonly changed: boolean;
+  readonly final: PreviewPosition;
+  readonly initial: PreviewPositionSample;
+  readonly firstDifferent: PreviewPositionSample | null;
+  readonly lastDifferent: PreviewPositionSample | null;
+  readonly stableWidthsChangesMs: readonly number[];
+}> {
   return preview.evaluate(async (element, expectedPosition) => {
     const read = (): PreviewPosition => {
       const top = element.getBoundingClientRect().top;
@@ -72,16 +89,40 @@ async function positionDuringResizeSettle(
       const block = findVisibleBlock(element);
       return { blockId: block?.dataset["blockId"] ?? "", line: block?.dataset["line"] ?? "" };
     };
+    const sample = (position: PreviewPosition): PreviewPositionSample => ({
+      ...position,
+      atMs: performance.now(),
+      scrollTop: element.scrollTop,
+    });
+    const stableWidthsChangesMs: number[] = [];
+    const workspace = element.closest("#workspace");
+    const observer = new MutationObserver(() => {
+      stableWidthsChangesMs.push(performance.now());
+    });
+    if (workspace !== null) {
+      observer.observe(workspace, { attributeFilter: ["data-stable-pane-widths"] });
+    }
     const startedAt = performance.now();
     let changed = false;
     let final = read();
-    while (performance.now() - startedAt < 750) {
-      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-      final = read();
-      changed ||= final.blockId !== expectedPosition.blockId ||
-        final.line !== expectedPosition.line;
+    const initial = sample(final);
+    let firstDifferent: PreviewPositionSample | null = null;
+    let lastDifferent: PreviewPositionSample | null = null;
+    try {
+      while (performance.now() - startedAt < 750) {
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        final = read();
+        if (final.blockId !== expectedPosition.blockId ||
+          final.line !== expectedPosition.line) {
+          changed = true;
+          lastDifferent = sample(final);
+          firstDifferent ??= lastDifferent;
+        }
+      }
+      return { changed, final, initial, firstDifferent, lastDifferent, stableWidthsChangesMs };
+    } finally {
+      observer.disconnect();
     }
-    return { changed, final };
   }, expected);
 }
 
@@ -324,9 +365,12 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
     console.log(`resize frame distribution: p95 ${p95.toFixed(2)} ms`);
     expect(p95).toBeLessThanOrEqual(32);
     expect(measurements.longTasks).toBe(0);
-    const settled = await positionDuringResizeSettle(preview, topBlock);
+    const { blockId, line } = topBlock;
+    const baselinePosition = { blockId, line };
+    const settled = await positionDuringResizeSettle(preview, baselinePosition);
+    console.log(`AC-R2-05 anchor settle: ${JSON.stringify({ baseline: topBlock, ...settled })}`);
     expect(settled.changed).toBe(false);
-    expect(settled.final).toEqual(topBlock);
+    expect(settled.final).toEqual(baselinePosition);
   } finally {
     await closeEditor(application, page);
   }
