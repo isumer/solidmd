@@ -6,7 +6,6 @@ const MIN_SHARE = 0.2;
 const MAX_SHARE = 0.8;
 const SIDEBAR_WIDTH = 220;
 const RESIZE_SETTLE_MS = 500;
-const ANCHOR_EPSILON_PX = 0.5;
 
 export interface ViewControllerOptions {
   readonly divider: HTMLElement;
@@ -26,54 +25,6 @@ interface PreviewAnchor {
   readonly offset: number;
   readonly preview: HTMLElement;
 }
-
-interface ResizeAnchorDebug {
-  firstResizeAt: number | null;
-  anchorSource: "settled" | "capture" | "none";
-  anchorBlockId: string | null;
-  anchorLine: string | null;
-  anchorOffset: number | null;
-  scrollRestoreCalls: number;
-  rafRestoreCalls: number;
-  finishRestoreCalls: number;
-  appliedCount: number;
-  cancelCount: number;
-  firstDelta: number | null;
-  lastDelta: number | null;
-  guards: {
-    reentrant: number;
-    noAnchor: number;
-    disconnected: number;
-    epsilon: number;
-  };
-}
-
-function emptyResizeDebug(): ResizeAnchorDebug {
-  return {
-    firstResizeAt: null,
-    anchorSource: "none",
-    anchorBlockId: null,
-    anchorLine: null,
-    anchorOffset: null,
-    scrollRestoreCalls: 0,
-    rafRestoreCalls: 0,
-    finishRestoreCalls: 0,
-    appliedCount: 0,
-    cancelCount: 0,
-    firstDelta: null,
-    lastDelta: null,
-    guards: {
-      reentrant: 0,
-      noAnchor: 0,
-      disconnected: 0,
-      epsilon: 0,
-    },
-  };
-}
-
-const resizeDebugGlobal = globalThis as typeof globalThis & {
-  __viewResizeDebug?: ResizeAnchorDebug;
-};
 
 function savedShare(): number {
   const value = Number(localStorage.getItem(STORAGE_KEY));
@@ -154,11 +105,6 @@ export class ViewController {
   private restoreEditorFocus = false;
   private restoreGeneration = 0;
   private resizeTimer: number | null = null;
-  private resizeAnchor: PreviewAnchor | null = null;
-  private resizeRestoreFrame: number | null = null;
-  private settledPreviewAnchor: PreviewAnchor | null = null;
-  private restoringResizeAnchor = false;
-  private resizeDebug: ResizeAnchorDebug = emptyResizeDebug();
   private readonly enterFullScreen: () => Promise<void>;
   private readonly leaveFullScreen: () => Promise<void>;
 
@@ -186,11 +132,6 @@ export class ViewController {
       pane.addEventListener("keydown", this.cancelScrollRestore, true);
       pane.addEventListener("wheel", this.cancelScrollRestore, { passive: true });
       pane.addEventListener("pointerdown", this.cancelScrollRestore, { passive: true });
-      pane.addEventListener("touchstart", this.cancelScrollRestore, { passive: true });
-    }
-    if (options.preview !== undefined) {
-      options.preview.addEventListener("scroll", this.previewScrolled, { passive: true });
-      options.preview.addEventListener("scrollend", this.previewScrollEnded, { passive: true });
     }
     if (options.onFullScreenChange !== undefined) {
       // OS full-screen exits (green button, menu, shortcut) must also drop focus mode.
@@ -206,8 +147,6 @@ export class ViewController {
   }
 
   setMode(mode: ViewMode): void {
-    this.clearResizeAnchor();
-    this.settledPreviewAnchor = null;
     const previousMode = this.mode;
     if (previousMode !== "preview" && mode === "preview") {
       this.restoreEditorFocus = this.options.isEditorFocused?.() === true;
@@ -264,8 +203,6 @@ export class ViewController {
 
   private readonly startDrag = (event: PointerEvent): void => {
     event.preventDefault();
-    this.clearResizeAnchor();
-    this.settledPreviewAnchor = null;
     this.dragging = true;
     // Frozen widths would override the share; the drag must resize the panes.
     delete this.options.workspace.dataset["stablePaneWidths"];
@@ -283,8 +220,6 @@ export class ViewController {
   };
 
   private readonly resetDivider = (): void => {
-    this.clearResizeAnchor();
-    this.settledPreviewAnchor = null;
     this.share = DEFAULT_SHARE;
     this.applyShare();
     localStorage.setItem(STORAGE_KEY, String(this.share));
@@ -292,27 +227,8 @@ export class ViewController {
   };
 
   private readonly resize = (): void => {
-    performance.clearMarks("resize-trace-last-resize");
-    performance.mark("resize-trace-last-resize");
-    if (this.resizeTimer === null && this.mode !== "editor") {
-      const settled = this.activeSettledPreviewAnchor();
-      this.resizeAnchor = settled ?? this.capturePreviewAnchor();
-      const debug = emptyResizeDebug();
-      debug.firstResizeAt = performance.now();
-      debug.anchorSource = settled !== null
-        ? "settled"
-        : this.resizeAnchor !== null ? "capture" : "none";
-      debug.anchorBlockId = this.resizeAnchor?.block.getAttribute("data-block-id") ?? null;
-      debug.anchorLine = this.resizeAnchor?.block.getAttribute("data-line") ?? null;
-      debug.anchorOffset = this.resizeAnchor?.offset ?? null;
-      this.resizeDebug = debug;
-      resizeDebugGlobal.__viewResizeDebug = debug;
-    }
     if (this.resizeTimer !== null) window.clearTimeout(this.resizeTimer);
     this.resizeTimer = window.setTimeout(this.finishResize, RESIZE_SETTLE_MS);
-    if (this.resizeAnchor !== null) {
-      this.scheduleResizeAnchorRestore();
-    }
   };
 
   private readonly fullScreenChanged = (): void => {
@@ -331,45 +247,12 @@ export class ViewController {
   };
 
   private readonly finishResize = (): void => {
-    performance.clearMarks("resize-trace-finish-start");
-    performance.clearMarks("resize-trace-finish-end");
-    performance.mark("resize-trace-finish-start");
     this.resizeTimer = null;
-    this.resizeDebug.finishRestoreCalls += 1;
-    const anchor = this.resizeAnchor;
-    this.clearResizeAnchor();
-    if (this.mode === "split") {
-      this.refreshPaneWidths(anchor);
-    } else if (this.mode === "preview") {
-      this.restorePreviewAnchor(anchor);
-    }
-    this.settledPreviewAnchor = this.mode === "editor" ? null : this.capturePreviewAnchor();
-    performance.mark("resize-trace-finish-end");
+    if (this.mode === "split") this.refreshPaneWidths();
   };
 
   private readonly cancelScrollRestore = (): void => {
     this.restoreGeneration += 1;
-    this.resizeDebug.cancelCount += 1;
-    this.settledPreviewAnchor = null;
-    this.clearResizeAnchor();
-  };
-
-  private readonly previewScrolled = (): void => {
-    if (this.restoringResizeAnchor) {
-      this.resizeDebug.guards.reentrant += 1;
-      return;
-    }
-    if (this.resizeAnchor !== null) {
-      this.resizeDebug.scrollRestoreCalls += 1;
-      this.restorePreviewAnchor(this.resizeAnchor);
-      return;
-    }
-    this.settledPreviewAnchor = null;
-  };
-
-  private readonly previewScrollEnded = (): void => {
-    if (this.resizeTimer !== null || this.mode === "editor") return;
-    this.settledPreviewAnchor = this.capturePreviewAnchor();
   };
 
   private updateShare(clientX: number): void {
@@ -408,64 +291,18 @@ export class ViewController {
     };
   }
 
-  private activeSettledPreviewAnchor(): PreviewAnchor | null {
-    const settled = this.settledPreviewAnchor;
-    if (settled === null || !settled.block.isConnected) {
-      this.settledPreviewAnchor = null;
-      return null;
-    }
-    return settled;
-  }
-
-  private scheduleResizeAnchorRestore(): void {
-    if (this.resizeRestoreFrame !== null) return;
-    this.resizeRestoreFrame = requestAnimationFrame(() => {
-      this.resizeRestoreFrame = null;
-      this.resizeDebug.rafRestoreCalls += 1;
-      this.restorePreviewAnchor(this.resizeAnchor);
-    });
-  }
-
-  private clearResizeAnchor(): void {
-    this.resizeAnchor = null;
-    if (this.resizeRestoreFrame !== null) {
-      cancelAnimationFrame(this.resizeRestoreFrame);
-      this.resizeRestoreFrame = null;
-    }
-  }
-
   private restorePreviewAnchor(anchor: PreviewAnchor | null): void {
-    if (anchor === null) {
-      this.resizeDebug.guards.noAnchor += 1;
-      return;
-    }
-    if (!anchor.block.isConnected) {
-      this.resizeDebug.guards.disconnected += 1;
-      return;
-    }
+    if (anchor === null || !anchor.block.isConnected) return;
     const blockTop = anchor.block.getBoundingClientRect().top;
     const previewTop = anchor.preview.getBoundingClientRect().top;
-    const delta = blockTop - previewTop - anchor.offset;
-    this.resizeDebug.lastDelta = delta;
-    this.resizeDebug.firstDelta ??= delta;
-    if (Math.abs(delta) < ANCHOR_EPSILON_PX) {
-      this.resizeDebug.guards.epsilon += 1;
-      return;
-    }
-    this.resizeDebug.appliedCount += 1;
-    this.restoringResizeAnchor = true;
-    try {
-      anchor.preview.scrollTop += delta;
-    } finally {
-      this.restoringResizeAnchor = false;
-    }
+    anchor.preview.scrollTop += blockTop - previewTop - anchor.offset;
   }
 
-  private refreshPaneWidths(preservedAnchor: PreviewAnchor | null = null): void {
+  private refreshPaneWidths(): void {
     const editor = this.options.divider.previousElementSibling;
     const preview = this.options.preview;
     if (!(editor instanceof HTMLElement) || preview === undefined) return;
-    const anchor = preservedAnchor ?? this.capturePreviewAnchor();
+    const anchor = this.capturePreviewAnchor();
     delete this.options.workspace.dataset["stablePaneWidths"];
     const editorWidth = editor.getBoundingClientRect().width;
     const previewWidth = preview.getBoundingClientRect().width;

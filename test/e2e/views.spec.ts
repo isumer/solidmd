@@ -22,102 +22,30 @@ interface PreviewPosition {
   readonly line: string;
 }
 
-interface ResizeTraceWindow extends Window {
-  resizeTrace?: {
-    sample: (frame: number | null) => void;
-    finish: () => unknown;
-  };
-}
-
-async function startResizeTrace(
+async function previewPosition(
   preview: import("@playwright/test").Locator,
 ): Promise<PreviewPosition> {
   return preview.evaluate((element) => {
-    const blocks = [...element.querySelectorAll<HTMLElement>(".preview-block")];
     const top = element.getBoundingClientRect().top;
-    const anchorIndex = blocks.findIndex((block) => block.getBoundingClientRect().bottom > top);
-    const positionOf = (block: HTMLElement | undefined): PreviewPosition => ({
-      blockId: block?.dataset["blockId"] ?? "",
-      line: block?.dataset["line"] ?? "",
-    });
-    const expected = positionOf(blocks[anchorIndex]);
-    let mutations = 0;
-    let scrolls = 0;
-    let lastMutation: number | null = null;
-    let lastScroll: number | null = null;
-    let firstResize: number | null = null;
-    const recordMutations = (records: MutationRecord[]): void => {
-      if (records.length === 0) return;
-      mutations += records.length;
-      lastMutation = performance.now();
-    };
-    const observer = new MutationObserver(recordMutations);
-    observer.observe(element, { childList: true, subtree: true, characterData: true });
-    const onScroll = (): void => {
-      scrolls += 1;
-      lastScroll = performance.now();
-    };
-    const onResize = (): void => { firstResize = performance.now(); };
-    element.addEventListener("scroll", onScroll, { passive: true });
-    window.addEventListener("resize", onResize, { once: true });
-    const snapshot = (index: number, frame: number | null, viewport: DOMRect) => {
-      const block = blocks[index];
-      const rect = block?.getBoundingClientRect();
-      recordMutations(observer.takeRecords());
-      return {
-        frame,
-        observedAt: performance.now(),
-        position: positionOf(block),
-        scrollTop: element.scrollTop,
-        scrollHeight: element.scrollHeight,
-        clientHeight: element.clientHeight,
-        hostWidth: viewport.width,
-        offset: rect === undefined ? null : rect.top - viewport.top,
-        anchorHeight: rect?.height ?? null,
-        mutations,
-        lastMutation,
-        scrolls,
-        lastScroll,
-      };
-    };
-    const baseline = snapshot(anchorIndex, null, element.getBoundingClientRect());
-    let previous = baseline;
-    let transition: unknown = null;
-    (window as ResizeTraceWindow).resizeTrace = {
-      sample(frame) {
-        if (transition !== null || anchorIndex < 0) return;
-        const viewport = element.getBoundingClientRect();
-        let index = anchorIndex;
-        // Check the original anchor and a bounded neighborhood using the
-        // existing block list. Avoid rescanning the document on resize frames.
-        const limit = 12;
-        while (index > 0 && anchorIndex - index < limit &&
-          blocks[index - 1]!.getBoundingClientRect().bottom > viewport.top) {
-          index -= 1;
+    const findVisibleBlock = (): HTMLElement | null => {
+      const sections = element.querySelectorAll<HTMLElement>(".preview-section");
+      if (sections.length > 0) {
+        for (const section of sections) {
+          if (section.getBoundingClientRect().bottom <= top) continue;
+          for (const page of section.querySelectorAll<HTMLElement>(".preview-page")) {
+            if (page.getBoundingClientRect().bottom <= top) continue;
+            for (const block of page.querySelectorAll<HTMLElement>(".preview-block")) {
+              if (block.getBoundingClientRect().bottom > top) return block;
+            }
+          }
         }
-        while (index < blocks.length && index - anchorIndex < limit &&
-          blocks[index]!.getBoundingClientRect().bottom <= viewport.top) {
-          index += 1;
-        }
-        const current = snapshot(index, frame, viewport);
-        if (index !== anchorIndex || current.position.blockId !== expected.blockId ||
-          current.position.line !== expected.line) {
-          transition = { previous, current, neighborhoodLimitReached: Math.abs(index - anchorIndex) >= limit };
-        }
-        previous = current;
-      },
-      finish() {
-        observer.disconnect();
-        element.removeEventListener("scroll", onScroll);
-        window.removeEventListener("resize", onResize);
-        const events = performance.getEntriesByType("mark")
-          .filter(({ name }) => name.startsWith("resize-trace-"))
-          .map(({ name, startTime }) => ({ name, startTime }));
-        const controller = (globalThis as { __viewResizeDebug?: unknown }).__viewResizeDebug ?? null;
-        return { expected, baseline, firstResize, transition, events, controller };
-      },
+        return null;
+      }
+      return [...element.querySelectorAll<HTMLElement>(".preview-block")]
+        .find((candidate) => candidate.getBoundingClientRect().bottom > top) ?? null;
     };
-    return expected;
+    const block = findVisibleBlock();
+    return { blockId: block?.dataset["blockId"] ?? "", line: block?.dataset["line"] ?? "" };
   });
 }
 
@@ -126,22 +54,36 @@ async function positionDuringResizeSettle(
   expected: PreviewPosition,
 ): Promise<{ readonly changed: boolean; readonly final: PreviewPosition }> {
   return preview.evaluate(async (element, expectedPosition) => {
-    const trace = (window as ResizeTraceWindow).resizeTrace;
     const read = (): PreviewPosition => {
       const top = element.getBoundingClientRect().top;
-      const block = [...element.querySelectorAll<HTMLElement>(".preview-block")]
-        .find((candidate) => candidate.getBoundingClientRect().bottom > top);
+      const findVisibleBlock = (): HTMLElement | null => {
+        const sections = element.querySelectorAll<HTMLElement>(".preview-section");
+        if (sections.length > 0) {
+          for (const section of sections) {
+            if (section.getBoundingClientRect().bottom <= top) continue;
+            for (const page of section.querySelectorAll<HTMLElement>(".preview-page")) {
+              if (page.getBoundingClientRect().bottom <= top) continue;
+              for (const block of page.querySelectorAll<HTMLElement>(".preview-block")) {
+                if (block.getBoundingClientRect().bottom > top) return block;
+              }
+            }
+          }
+          return null;
+        }
+        return [...element.querySelectorAll<HTMLElement>(".preview-block")]
+          .find((candidate) => candidate.getBoundingClientRect().bottom > top) ?? null;
+      };
+      const block = findVisibleBlock();
       return { blockId: block?.dataset["blockId"] ?? "", line: block?.dataset["line"] ?? "" };
     };
     const startedAt = performance.now();
     let changed = false;
     let final = read();
-    trace?.sample(null);
     while (performance.now() - startedAt < 750) {
-      const frame = await new Promise<number>((resolve) => requestAnimationFrame(resolve));
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
       final = read();
-      trace?.sample(frame);
-      changed ||= final.blockId !== expectedPosition.blockId || final.line !== expectedPosition.line;
+      changed ||= final.blockId !== expectedPosition.blockId ||
+        final.line !== expectedPosition.line;
     }
     return { changed, final };
   }, expected);
@@ -338,7 +280,7 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
       timeout: 30_000,
     }).toBe("true");
     await preview.evaluate((element) => { element.scrollTop = element.scrollHeight / 2; });
-    const topBlock = await startResizeTrace(preview);
+    const topBlock = await previewPosition(preview);
     const [measurements] = await Promise.all([
       page.evaluate(async () => {
         const frames: number[] = [];
@@ -353,7 +295,6 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
           await new Promise<void>((resolve) => requestAnimationFrame((now) => {
             frames.push(now - previous);
             previous = now;
-            (window as ResizeTraceWindow).resizeTrace?.sample(now);
             resolve();
           }));
         }
@@ -386,13 +327,9 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
     expect(p95).toBeLessThanOrEqual(32);
     expect(measurements.longTasks).toBe(0);
     const settled = await positionDuringResizeSettle(preview, topBlock);
-    console.log(`AC-R2-05 settled: ${JSON.stringify(settled)}`);
     expect(settled.changed).toBe(false);
     expect(settled.final).toEqual(topBlock);
   } finally {
-    const trace: unknown = await page.evaluate(() =>
-      (window as ResizeTraceWindow).resizeTrace?.finish()).catch(() => undefined);
-    console.log(`AC-R2-05 resize trace: ${JSON.stringify(trace)}`);
     await closeEditor(application, page);
   }
 });

@@ -555,7 +555,7 @@ describe("view controller", () => {
     }
   });
 
-  it("AC-R2-05: restores scroll-anchoring drift during active resize and guards re-entrant scroll", () => {
+  it("AC-R2-05: locates the visible block hierarchically without reading off-screen section children", () => {
     vi.useFakeTimers();
     try {
       const { divider, workspace } = fixture();
@@ -566,6 +566,13 @@ describe("view controller", () => {
       doc.className = "preview-document";
       const sectionAbove = document.createElement("div");
       sectionAbove.className = "preview-section";
+      const skippedPage = document.createElement("div");
+      skippedPage.className = "preview-page";
+      const skippedBlock = document.createElement("div");
+      skippedBlock.className = "preview-block";
+      skippedPage.append(skippedBlock);
+      sectionAbove.append(skippedPage);
+
       const sectionVisible = document.createElement("div");
       sectionVisible.className = "preview-section";
       const pageVisible = document.createElement("div");
@@ -574,16 +581,13 @@ describe("view controller", () => {
       blockAbove.className = "preview-block";
       const blockAnchor = document.createElement("div");
       blockAnchor.className = "preview-block";
-      blockAnchor.dataset["blockId"] = "block-1079";
-      blockAnchor.dataset["line"] = "7591";
       pageVisible.append(blockAbove, blockAnchor);
       sectionVisible.append(pageVisible);
       doc.append(sectionAbove, sectionVisible);
       preview.append(doc);
 
-      let scrollTop = 133_347;
       let anchorTop = -52;
-      let scrollCalls = 0;
+      let finishing = false;
       const box = (top: number, height: number): DOMRect => ({
         ...rect(610, 394),
         bottom: top + height,
@@ -592,223 +596,39 @@ describe("view controller", () => {
         y: top,
       });
       vi.spyOn(workspace, "getBoundingClientRect").mockReturnValue(rect(0, 1_000));
-      vi.spyOn(editor, "getBoundingClientRect").mockReturnValue(rect(220, 394));
+      vi.spyOn(editor, "getBoundingClientRect").mockImplementation(() => {
+        if (finishing) anchorTop = -22;
+        return rect(220, 394);
+      });
       vi.spyOn(preview, "getBoundingClientRect").mockReturnValue(box(0, 677));
       vi.spyOn(doc, "getBoundingClientRect").mockReturnValue(box(-133_000, 270_000));
       vi.spyOn(sectionAbove, "getBoundingClientRect").mockReturnValue(box(-133_000, 100_000));
+      const skippedBlockRect = vi.spyOn(skippedBlock, "getBoundingClientRect");
       vi.spyOn(sectionVisible, "getBoundingClientRect").mockReturnValue(box(-500, 12_000));
       vi.spyOn(pageVisible, "getBoundingClientRect").mockReturnValue(box(-200, 2_400));
       vi.spyOn(blockAbove, "getBoundingClientRect").mockReturnValue(box(-120, 60));
       vi.spyOn(blockAnchor, "getBoundingClientRect").mockImplementation(() => box(anchorTop, 80));
       Object.defineProperty(preview, "scrollTop", {
         configurable: true,
-        get: () => scrollTop,
-        set: (value: number) => {
-          const delta = value - scrollTop;
-          scrollTop = value;
-          anchorTop -= delta;
-          scrollCalls += 1;
-          preview.dispatchEvent(new Event("scroll"));
-        },
+        value: 133_347,
+        writable: true,
       });
 
       new ViewController({ divider, preview, workspace });
       vi.advanceTimersByTime(50);
-      scrollCalls = 0;
-      preview.dispatchEvent(new Event("scrollend"));
+      finishing = true;
 
       window.dispatchEvent(new Event("resize"));
-      // Simulate scroll-anchoring jump during active resize before finishResize.
-      scrollTop = 135_232;
-      anchorTop = -1_937;
-      preview.dispatchEvent(new Event("scroll"));
-
-      expect(scrollTop).toBe(133_347);
-      expect(scrollCalls).toBe(1);
-
-      // Subpixel drift below epsilon does not trigger another write.
-      anchorTop = -51.8;
-      preview.dispatchEvent(new Event("scroll"));
-      expect(scrollTop).toBe(133_347);
-      expect(scrollCalls).toBe(1);
-
-      // scrollend during active resize is ignored; trailing settle completes cleanly.
-      preview.dispatchEvent(new Event("scrollend"));
       vi.advanceTimersByTime(500);
-      expect(scrollTop).toBe(133_347);
-      const debug = (globalThis as {
-        __viewResizeDebug?: {
-          anchorSource: string;
-          anchorBlockId: string | null;
-          anchorLine: string | null;
-          appliedCount: number;
-          firstDelta: number | null;
-          guards: { reentrant: number; epsilon: number; disconnected: number; noAnchor: number };
-        };
-      }).__viewResizeDebug;
-      expect(debug).toMatchObject({
-        anchorSource: "settled",
-        anchorBlockId: "block-1079",
-        anchorLine: "7591",
-        appliedCount: 1,
-        firstDelta: -1_885,
-        guards: expect.objectContaining({ reentrant: 1, epsilon: expect.any(Number) }),
-      });
 
-      // Disconnected anchor during active resize hits the disconnected guard without throwing.
-      window.dispatchEvent(new Event("resize"));
-      blockAnchor.remove();
-      preview.dispatchEvent(new Event("scroll"));
-      vi.advanceTimersByTime(500);
-      expect((globalThis as {
-        __viewResizeDebug?: { guards: { disconnected: number } };
-      }).__viewResizeDebug?.guards.disconnected).toBeGreaterThanOrEqual(1);
+      expect(skippedBlockRect).not.toHaveBeenCalled();
+      expect(preview.scrollTop).toBe(133_377);
 
-      // Resizing an empty preview records anchorSource "none" cleanly.
+      // Resizing an empty preview leaves scrollTop unchanged.
       preview.replaceChildren();
       window.dispatchEvent(new Event("resize"));
       vi.advanceTimersByTime(500);
-      expect((globalThis as {
-        __viewResizeDebug?: { anchorSource: string; anchorBlockId: string | null };
-      }).__viewResizeDebug).toMatchObject({
-        anchorSource: "none",
-        anchorBlockId: null,
-      });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("AC-R2-05: uses pre-resize settled anchor when first resize shifts layout and ignores detached anchors", () => {
-    vi.useFakeTimers();
-    try {
-      const { divider, workspace } = fixture();
-      const editor = document.querySelector<HTMLElement>("#editor");
-      const preview = document.querySelector<HTMLElement>("#preview");
-      if (editor === null || preview === null) throw new Error("Missing pane fixture");
-      const block1 = document.createElement("div");
-      block1.className = "preview-block";
-      const block2 = document.createElement("div");
-      block2.className = "preview-block";
-      preview.append(block1, block2);
-
-      let block1Top = -50;
-      let block2Top = 10;
-      let scrollTop = 132_884;
-      const box = (top: number, height: number): DOMRect => ({
-        ...rect(610, 490),
-        bottom: top + height,
-        height,
-        top,
-        y: top,
-      });
-      vi.spyOn(workspace, "getBoundingClientRect").mockReturnValue(rect(0, 1_200));
-      vi.spyOn(editor, "getBoundingClientRect").mockReturnValue(rect(220, 490));
-      vi.spyOn(preview, "getBoundingClientRect").mockReturnValue(box(0, 715));
-      vi.spyOn(block1, "getBoundingClientRect").mockImplementation(() => box(block1Top, 40));
-      vi.spyOn(block2, "getBoundingClientRect").mockImplementation(() => box(block2Top, 40));
-      Object.defineProperty(preview, "scrollTop", {
-        configurable: true,
-        get: () => scrollTop,
-        set: (value: number) => {
-          const delta = value - scrollTop;
-          scrollTop = value;
-          block1Top -= delta;
-          block2Top -= delta;
-        },
-      });
-
-      const controller = new ViewController({ divider, preview, workspace });
-      preview.dispatchEvent(new Event("scrollend"));
-
-      // First resize shrinks layout before the resize callback runs, exposing block1.
-      block1Top = 5;
-      block2Top = 65;
-      scrollTop = 133_008;
-      window.dispatchEvent(new Event("resize"));
-      vi.advanceTimersByTime(16);
-      expect(block2Top).toBe(10);
-      expect(scrollTop).toBe(133_063);
-      vi.advanceTimersByTime(500);
-
-      // Preview-only mode restores the resize anchor at finishResize, and a detached settled anchor falls back.
-      controller.setMode("preview");
-      vi.advanceTimersByTime(50);
-      preview.dispatchEvent(new Event("scrollend"));
-      block2.remove();
-      block1Top = 20;
-      window.dispatchEvent(new Event("resize"));
-      vi.advanceTimersByTime(16);
-      block1Top = 50;
-      vi.advanceTimersByTime(500);
-      expect(block1Top).toBe(20);
-
-      // Editor-only mode skips preview resize anchoring and scrollend capture.
-      controller.setMode("editor");
-      const scrollBeforeEditorResize = scrollTop;
-      preview.dispatchEvent(new Event("scrollend"));
-      window.dispatchEvent(new Event("resize"));
-      vi.advanceTimersByTime(500);
-      expect(scrollTop).toBe(scrollBeforeEditorResize);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("AC-R2-05: never overrides user scroll outside or during a resize window", () => {
-    vi.useFakeTimers();
-    try {
-      const { divider, workspace } = fixture();
-      const editor = document.querySelector<HTMLElement>("#editor");
-      const preview = document.querySelector<HTMLElement>("#preview");
-      if (editor === null || preview === null) throw new Error("Missing pane fixture");
-      const block = document.createElement("div");
-      block.className = "preview-block";
-      preview.append(block);
-
-      let blockTop = 100;
-      let scrollTop = 500;
-      const box = (top: number, height: number): DOMRect => ({
-        ...rect(610, 390),
-        bottom: top + height,
-        height,
-        top,
-        y: top,
-      });
-      vi.spyOn(workspace, "getBoundingClientRect").mockReturnValue(rect(0, 1_000));
-      vi.spyOn(editor, "getBoundingClientRect").mockReturnValue(rect(220, 390));
-      vi.spyOn(preview, "getBoundingClientRect").mockReturnValue(box(0, 600));
-      vi.spyOn(block, "getBoundingClientRect").mockImplementation(() => box(blockTop, 40));
-      Object.defineProperty(preview, "scrollTop", {
-        configurable: true,
-        get: () => scrollTop,
-        set: (value: number) => { scrollTop = value; },
-      });
-
-      new ViewController({ divider, preview, workspace });
-
-      // Normal scroll outside resize is never modified.
-      preview.dispatchEvent(new Event("scrollend"));
-      scrollTop = 900;
-      blockTop = -300;
-      preview.dispatchEvent(new Event("scroll"));
-      expect(scrollTop).toBe(900);
-
-      // Each user scroll intent during active resize cancels resize anchor preservation.
-      for (const intent of ["wheel", "pointerdown", "touchstart", "keydown"] as const) {
-        blockTop = 100;
-        scrollTop = 500;
-        window.dispatchEvent(new Event("resize"));
-        preview.dispatchEvent(intent === "keydown"
-          ? new KeyboardEvent("keydown", { bubbles: true, key: "PageDown" })
-          : new Event(intent));
-        scrollTop = 1_200;
-        blockTop = 20;
-        preview.dispatchEvent(new Event("scroll"));
-        expect(scrollTop).toBe(1_200);
-        vi.advanceTimersByTime(500);
-        expect(scrollTop).toBe(1_200);
-      }
+      expect(preview.scrollTop).toBe(133_377);
     } finally {
       vi.useRealTimers();
     }
