@@ -368,6 +368,23 @@ describe("self-update installation", () => {
     expect(update.requestRestart).toHaveBeenCalledOnce();
   });
 
+  it("AC-R9-09: defers installing a staged update until quit when requested", async () => {
+    const update: UpdateLifecycle = {
+      requestRestart: vi.fn(),
+      resolveAction: async () => "install",
+      stage: vi.fn(async () => undefined),
+    };
+    const dependencies = checkDependencies(update);
+    dependencies.showMessage = vi.fn()
+      .mockResolvedValueOnce({ checkboxChecked: true, response: 0 })
+      .mockResolvedValueOnce({ checkboxChecked: true, response: 1 });
+
+    await createUpdateCheck(dependencies)();
+
+    expect(update.stage).toHaveBeenCalledOnce();
+    expect(update.requestRestart).not.toHaveBeenCalled();
+  });
+
   it("AC-R9-09: does not download an update without consent", async () => {
     const update: UpdateLifecycle = {
       requestRestart: vi.fn(),
