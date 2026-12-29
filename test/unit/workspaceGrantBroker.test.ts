@@ -1,3 +1,5 @@
+import path from "node:path";
+
 import { describe, expect, it, vi } from "vitest";
 
 import { GrantTable } from "../../src/main/grants/grantTable";
@@ -115,22 +117,24 @@ describe("main workspace grant broker", () => {
 
   it("AC-R11-04: issues one canonical document grant for a workspace file", async () => {
     const grants = new GrantTable();
+    const rootPath = process.platform === "win32" ? "C:\\notes" : "/notes";
+    const filePath = path.join(rootPath, "note.md");
     const documents = { openPath: vi.fn(async () => ({
-      canonicalPath: "/notes/note.md", grant: "document", name: "note.md",
+      canonicalPath: filePath, grant: "document", name: "note.md",
     })) };
     const control = {
       registerGrant: vi.fn(async () => ({
         ok: true as const,
-        value: { canonicalPath: "/notes", name: "notes" },
+        value: { canonicalPath: rootPath, name: "notes" },
       })),
       resolveWorkspaceFile: vi.fn(async () => ({
         ok: true as const,
-        value: { path: "/notes/note.md" },
+        value: { path: filePath },
       })),
       revokeGrant: vi.fn(async () => undefined),
     };
     const service = new WorkspaceService(
-      { chooseFolderPath: vi.fn(async () => "/notes") },
+      { chooseFolderPath: vi.fn(async () => rootPath) },
       documents as never,
       grants,
       control,
@@ -139,7 +143,7 @@ describe("main workspace grant broker", () => {
 
     await service.openFile(3, "note.md");
 
-    expect(documents.openPath).toHaveBeenCalledWith(3, "/notes/note.md");
+    expect(documents.openPath).toHaveBeenCalledWith(3, filePath);
     expect(control.resolveWorkspaceFile).not.toHaveBeenCalled();
     expect(chosen?.grant).toBeDefined();
   });
