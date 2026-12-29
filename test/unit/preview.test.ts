@@ -408,11 +408,21 @@ describe("preview render flow", () => {
     vi.unstubAllGlobals();
   });
 
-  it("AC-PERF-09 AC-SEC-16: uses the fragment sanitizer path and flushes full deferred sections", () => {
+  it("AC-PERF-09 AC-SEC-16: uses the fragment sanitizer path and flushes batched deferred sections", () => {
+    vi.useFakeTimers();
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      frames.push(callback);
+      return frames.length;
+    });
+    vi.stubGlobal("cancelAnimationFrame", () => undefined);
     const rewriteFragment = vi.fn((fragment: DocumentFragment) => {
       fragment.querySelector("img")?.setAttribute("src", "doc-asset://1/grant/pic.png");
     });
-    const { worker, preview, documents } = wiring({ rewriteFragment });
+    const { worker, preview, documents } = wiring({
+      now: () => 0,
+      rewriteFragment,
+    });
     const documentPreview = documents.getOrCreate("doc", 1);
     const existing = document.createElement("div");
     for (let index = 0; index < 513; index += 1) {
@@ -441,10 +451,33 @@ describe("preview render flow", () => {
       complete: false,
     });
 
-    expect(blocks(preview)).toHaveLength(100);
+    // A single completed section stays queued until the batch limit or completion.
+    expect(blocks(preview)).toHaveLength(0);
+    expect(documentPreview.layout.pendingSections).toHaveLength(1);
     expect(rewriteFragment).toHaveBeenCalledOnce();
+
+    send(worker, {
+      id: 1,
+      docId: "doc",
+      epoch: 1,
+      version: 1,
+      ok: true,
+      mode: "append",
+      blocks: [],
+      fillToken: 7,
+      complete: true,
+    });
+
+    expect(blocks(preview)).toHaveLength(100);
+    expect(documentPreview.layout.pendingSections).toHaveLength(0);
+    expect(preview.dataset["renderComplete"]).toBe("false");
+    frames.splice(0).forEach((frame) => frame(16));
+    vi.runOnlyPendingTimers();
+    expect(preview.dataset["renderComplete"]).toBe("true");
     expect(preview.querySelector("img")?.getAttribute("src")).toBe("doc-asset://1/grant/pic.png");
     expect(preview.querySelector("img")?.getAttribute("onerror")).toBeNull();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 
   it("AC-PERF-09: keeps an eight-block fill batch off the frame-paced path", () => {

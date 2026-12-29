@@ -34,7 +34,7 @@ type RenderText = (source: string, env?: RenderEnvironment) => string;
 // The fill pass exists to keep input responsive: it must yield to the event
 // loop between batches instead of flooding the main thread with appends. The
 // preview acknowledges each applied batch, so at most one batch is in flight.
-const FILL_DELAY_MS = 0;
+const FILL_DELAY_MS = 1;
 const EDIT_FILL_DELAY_MS = 250;
 
 function applyChanges(document: Text, changes: RenderChangeSetJson): Text {

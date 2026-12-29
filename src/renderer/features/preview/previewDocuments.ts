@@ -7,6 +7,7 @@ export interface BlockLayout {
   page: HTMLDivElement | null;
   blocksInPage: number;
   pagesInSection: number;
+  pendingSections: HTMLDivElement[];
 }
 
 export interface LineShiftRecord {
@@ -71,6 +72,7 @@ export function resetLayout(layout: BlockLayout): void {
   layout.page = null;
   layout.blocksInPage = 0;
   layout.pagesInSection = 0;
+  layout.pendingSections.length = 0;
 }
 
 function createDocumentPreview(epoch: number): DocumentPreview {
@@ -85,6 +87,7 @@ function createDocumentPreview(epoch: number): DocumentPreview {
       page: null,
       blocksInPage: 0,
       pagesInSection: 0,
+      pendingSections: [],
     },
     epoch,
     version: -1,
