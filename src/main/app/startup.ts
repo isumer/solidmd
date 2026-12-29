@@ -13,7 +13,7 @@ import { handle } from "../ipc/handle";
 import type { DocumentGrantService } from "../services/documentGrants";
 import { isFile } from "../services/fileDialogs";
 import { createMenu } from "./menu";
-import { markMainStartup } from "./startupTimings";
+import { markMacStartupOnce, markMainStartup } from "./startupTimings";
 import { getMainWindow } from "./window";
 
 export interface DataDirectoryInput {
@@ -192,10 +192,10 @@ async function prepareOpenRequest(
   if (!mainWindow || mainWindow.isDestroyed()) {
     return undefined;
   }
-  return {
-    windowId: mainWindow.id,
-    reference: await fileService.openPath(mainWindow.id, filePath),
-  };
+  markMacStartupOnce("openPrepareGrantStart");
+  const reference = await fileService.openPath(mainWindow.id, filePath);
+  markMacStartupOnce("openPrepareGrantEnd");
+  return { windowId: mainWindow.id, reference };
 }
 
 async function deliverOpenRequest(
@@ -208,13 +208,16 @@ async function deliverOpenRequest(
     return;
   }
   try {
+    markMacStartupOnce("openDeliveryStart");
     const opened = prepared?.windowId === mainWindow.id
       ? prepared.reference
       : await fileService.openPath(mainWindow.id, filePath);
+    markMacStartupOnce("openDeliveryGrantReady");
     mainWindow.webContents.send(FILE_CHANNELS.openRequest, {
       ok: true,
       value: opened,
     } satisfies Result<DocumentReference>);
+    markMacStartupOnce("openRequestSent");
   } catch (error) {
     mainWindow.webContents.send(
       FILE_CHANNELS.openRequest,
@@ -233,7 +236,9 @@ export function createOpenRequests(fileService: DocumentGrantService): OpenReque
 
 export function registerOpenRequestIpcHandler(openRequests: OpenRequests): void {
   handle(fileContracts.openRequestsReady, async (_request, context) => {
+    markMacStartupOnce("rendererReadyIpcStart");
     await openRequests.setRendererReady();
+    markMacStartupOnce("rendererReadyIpcEnd");
     return {
       notice: startupNotice,
       productName: app.getName(),

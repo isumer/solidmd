@@ -28,7 +28,7 @@ import {
   registerApplicationEvents,
   registerOpenRequestIpcHandler,
 } from "./app/startup";
-import { markMainStartup } from "./app/startupTimings";
+import { markMacStartupOnce, markMainStartup } from "./app/startupTimings";
 import { CloseRequestBroker } from "./app/closeRequests";
 import { applyMenuContribution } from "./app/menu";
 import { createContributionPump } from "./app/menuContribution";
@@ -224,9 +224,12 @@ void initializeApplication(
       ioWorker,
     );
     settingsStore = createSettingsStore();
+    markMacStartupOnce("readyStoresCreated");
     registerSessionIpcHandler(sessionStore, fileService, closeRequests);
     registerSettingsIpcHandler(settingsStore);
+    markMacStartupOnce("readyIpcRegistered");
     registerAppProtocol(rendererDirectory);
+    markMacStartupOnce("readyAppProtocolRegistered");
     registerDocAssetProtocol(ioWorker);
   },
   () => {

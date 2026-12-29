@@ -133,6 +133,7 @@ interface RendererNavSnapshot {
   domContentLoadedEventEnd: number | undefined;
   loadEventStart: number | undefined;
   loadEventEnd: number | undefined;
+  startupMarks: ReadonlyArray<readonly [string, number]>;
 }
 
 test("an argv file is editable within the cold-start budget", {
@@ -241,6 +242,20 @@ test("an argv file is editable within the cold-start budget", {
             "lockAcquired",
             "whenReady",
             "appReadyDone",
+            "readyStoresCreated",
+            "readyIpcRegistered",
+            "readyAppProtocolRegistered",
+            "windowSetupStart",
+            "windowConstructorStart",
+            "windowConstructorEnd",
+            "windowSecurityWired",
+            "openPrepareGrantStart",
+            "openPrepareGrantEnd",
+            "openDeliveryStart",
+            "openDeliveryGrantReady",
+            "openRequestSent",
+            "rendererReadyIpcStart",
+            "rendererReadyIpcEnd",
             "loadUrlStart",
             "loadUrlCalled",
             "windowCreated",
@@ -285,6 +300,9 @@ test("an argv file is editable within the cold-start budget", {
             domContentLoadedEventEnd: entry?.domContentLoadedEventEnd,
             loadEventStart: entry?.loadEventStart,
             loadEventEnd: entry?.loadEventEnd,
+            startupMarks: performance.getEntriesByType("mark")
+              .filter((mark) => mark.name.startsWith("startup-"))
+              .map((mark) => [mark.name, mark.startTime] as const),
           };
         });
         const rendererOriginDelta = rendererNav.timeOrigin - startedEpochMs;
@@ -302,7 +320,8 @@ test("an argv file is editable within the cold-start budget", {
           + `dclEnd=${formatMs(rendererNav.domContentLoadedEventEnd)} `
           + `responseToDclMs=${formatMs(responseToDcl)} `
           + `loadStart=${formatMs(rendererNav.loadEventStart)} `
-          + `loadEnd=${formatMs(rendererNav.loadEventEnd)}`,
+          + `loadEnd=${formatMs(rendererNav.loadEventEnd)} `
+          + `startupMarks=${JSON.stringify(rendererNav.startupMarks)}`,
         );
       } catch {
         // Keep shutdown clean if the page already closed.

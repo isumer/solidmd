@@ -88,14 +88,16 @@ export class DocumentLifecycle {
     }
   }
 
-  async openReference(reference: DocumentReference): Promise<void> {
+  async openReference(reference: DocumentReference, measureStartup = false): Promise<void> {
     const existing = this.options.registry.findByPath(reference.canonicalPath);
     if (existing) {
       this.options.activate(existing);
       await this.releaseGrant(reference.grant);
       return;
     }
+    if (measureStartup) performance.mark("startup-read-ipc-start");
     const read = this.value(await readDocument(reference.grant), reference.name);
+    if (measureStartup) performance.mark("startup-read-ipc-end");
     if (!read) {
       await this.releaseGrant(reference.grant);
       return;
@@ -119,7 +121,9 @@ export class DocumentLifecycle {
       text: read.text,
     });
     this.options.removePristineUntitled();
+    if (measureStartup) performance.mark("startup-activate-start");
     this.options.activate(document);
+    if (measureStartup) performance.mark("startup-activate-end");
   }
 
   handleOpenRequest(request: Result<DocumentReference>): void {
