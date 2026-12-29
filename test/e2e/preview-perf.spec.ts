@@ -485,6 +485,7 @@ test("AC-PERF-10: opening a 20 MB document keeps every main-thread task under 10
   try {
     await startLongTaskProbe(page);
     await expect(page.getByTestId("editor").locator(".cm-content")).toBeVisible();
+    await page.evaluate(() => performance.mark("preview-trace-open-start"));
     await openLargeThroughMenu(application, page, large20);
     await expect(page.getByTestId("editor").locator(".cm-content")).toContainText(
       firstLine,
@@ -515,6 +516,19 @@ test("AC-PERF-10: opening a 20 MB document keeps every main-thread task under 10
       `blocks=${String(probe.blocks)}`,
     );
     console.log(`AC-PERF-10 open attribution: ${diagnostics}`);
+    const openStart = probe.marks.find((mark) =>
+      mark.name === "preview-trace-open-start")?.start ?? Infinity;
+    const firstSanitize = probe.marks.find((mark) =>
+      mark.start >= openStart && mark.name === "preview-sanitize-start")?.start;
+    const openingMarks = probe.marks.filter((mark) => mark.start >= openStart);
+    const applyStart = openingMarks.filter((mark) =>
+      mark.name === "preview-apply-start" &&
+      firstSanitize !== undefined && mark.start <= firstSanitize).at(-1)?.start ?? openStart;
+    const applyEnd = openingMarks.find((mark) =>
+      mark.name === "preview-apply-end" && mark.start >= applyStart)?.start ?? applyStart;
+    const firstApply = openingMarks.filter((mark) =>
+      mark.start >= applyStart && mark.start <= applyEnd);
+    console.log(`Preview trace open: ${phaseSummary(firstApply)} ${JSON.stringify(firstApply)}`);
     expect(probe.blocks).toBeGreaterThan(1);
     expect(
       afterOpen.filter((entry) => entry.duration >= 100),
@@ -921,6 +935,11 @@ test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
     ), { timeout: 360_000 }).toBe("true");
     // Bounded fill batches need about 4.4 minutes for 114,567 blocks on this machine.
     console.log(`AC-PERF-09 20MB render complete after ${String(Date.now() - started)}ms`);
+    const fillTrace = await page.evaluate(() => performance.getEntriesByType("mark")
+      .filter((entry): entry is PerformanceMark =>
+        entry.name.startsWith("preview-trace-"))
+      .map(({ name, startTime, detail }) => ({ name, startTime, chapters: Number(detail) || undefined })));
+    console.log(`Preview trace fill: ${JSON.stringify(fillTrace)}`);
     await expectSmoothScroll(page, "AC-PERF-09 20MB scroll");
   } finally {
     await closeEditor(application, page);

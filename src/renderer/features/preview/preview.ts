@@ -107,7 +107,13 @@ function flushPendingChapters(
   if (layout.pendingChapters.length === 0) {
     return false;
   }
+  performance.clearMarks("preview-trace-chapter-append-start");
+  performance.clearMarks("preview-trace-chapter-append-end");
+  performance.mark("preview-trace-chapter-append-start", {
+    detail: layout.pendingChapters.length,
+  });
   preview.append(...layout.pendingChapters);
+  performance.mark("preview-trace-chapter-append-end");
   layout.pendingChapters.length = 0;
   return true;
 }
@@ -770,10 +776,12 @@ export function wireRenderWorker(
           if (pendingComplete !== completion) {
             return;
           }
+          performance.mark("preview-trace-fill-raf-1");
           completion.frame = requestAnimationFrame(() => {
             if (pendingComplete !== completion) {
               return;
             }
+            performance.mark("preview-trace-fill-raf-2");
             completion.frame = 0;
             completion.timer = window.setTimeout(() => {
               if (pendingComplete !== completion) {
@@ -784,6 +792,7 @@ export function wireRenderWorker(
                 completedPreview.version !== completedVersion) {
                 return;
               }
+              performance.mark("preview-trace-fill-complete");
               completedPreview.container.dataset["renderComplete"] = "true";
               if (shown !== null &&
                 shown.docId === completedDocId &&
