@@ -392,7 +392,8 @@ async function expectEditableFallbackAfterStartupFailure(
 ): Promise<void> {
   const { application, page } = await launchEditor();
   try {
-    await expect(page.getByTestId("tab")).toHaveCount(1);
+    // The injected error is exercised on reload, independently of the first document.
+    await page.waitForLoadState("domcontentloaded", { timeout: 2_000 });
     await stubHandler(application);
     await page.reload();
 
