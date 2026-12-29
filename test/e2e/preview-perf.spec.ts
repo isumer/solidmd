@@ -485,6 +485,9 @@ test("AC-PERF-10: opening a 20 MB document keeps every main-thread task under 10
   try {
     await startLongTaskProbe(page);
     await expect(page.getByTestId("editor").locator(".cm-content")).toBeVisible();
+    if (process.platform === "darwin") {
+      await page.evaluate(() => performance.mark("preview-trace-collect"));
+    }
     await openLargeThroughMenu(application, page, large20);
     await expect(page.getByTestId("editor").locator(".cm-content")).toContainText(
       firstLine,
@@ -515,6 +518,15 @@ test("AC-PERF-10: opening a 20 MB document keeps every main-thread task under 10
       `blocks=${String(probe.blocks)}`,
     );
     console.log(`AC-PERF-10 open attribution: ${diagnostics}`);
+    if (process.platform === "darwin") {
+      const slices = await page.evaluate(() =>
+        performance.getEntriesByName("preview-trace-slow-apply", "measure")
+          .map((entry) => {
+            const totals: unknown = (entry as PerformanceMeasure).detail;
+            return { start: entry.startTime, duration: entry.duration, totals };
+          }));
+      console.log(`AC-PERF-10 slow apply slices: ${JSON.stringify(slices)}`);
+    }
     expect(probe.blocks).toBeGreaterThan(1);
     expect(
       afterOpen.filter((entry) => entry.duration >= 100),

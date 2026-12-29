@@ -36,7 +36,11 @@ async function previewPosition(
 async function positionDuringResizeSettle(
   preview: import("@playwright/test").Locator,
   expected: PreviewPosition,
-): Promise<{ readonly changed: boolean; readonly final: PreviewPosition }> {
+): Promise<{
+  readonly changed: boolean;
+  readonly final: PreviewPosition;
+  readonly trace: unknown;
+}> {
   return preview.evaluate(async (element, expectedPosition) => {
     const read = (): PreviewPosition => {
       const top = element.getBoundingClientRect().top;
@@ -46,14 +50,34 @@ async function positionDuringResizeSettle(
     };
     const startedAt = performance.now();
     let changed = false;
+    let firstMismatch: unknown = null;
     let final = read();
     while (performance.now() - startedAt < 750) {
-      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      const frame = await new Promise<number>((resolve) => requestAnimationFrame(resolve));
       final = read();
-      changed ||= final.blockId !== expectedPosition.blockId ||
+      const mismatch = final.blockId !== expectedPosition.blockId ||
         final.line !== expectedPosition.line;
+      if (mismatch && !changed) {
+        const viewport = element.getBoundingClientRect();
+        const observed = [...element.querySelectorAll<HTMLElement>(".preview-block")]
+          .find((candidate) => candidate.dataset["blockId"] === final.blockId);
+        firstMismatch = {
+          frame,
+          observedAt: performance.now(),
+          expected: expectedPosition,
+          observed: final,
+          scrollTop: element.scrollTop,
+          previewWidth: viewport.width,
+          editorWidth: document.querySelector("#editor")?.getBoundingClientRect().width,
+          offset: observed === undefined ? null : observed.getBoundingClientRect().top - viewport.top,
+        };
+      }
+      changed ||= mismatch;
     }
-    return { changed, final };
+    const events = performance.getEntriesByType("mark")
+      .filter(({ name }) => name.startsWith("resize-trace-"))
+      .map(({ name, startTime }) => ({ name, startTime }));
+    return { changed, final, trace: { startedAt, firstMismatch, events } };
   }, expected);
 }
 
@@ -295,6 +319,7 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
     expect(p95).toBeLessThanOrEqual(32);
     expect(measurements.longTasks).toBe(0);
     const settled = await positionDuringResizeSettle(preview, topBlock);
+    console.log(`AC-R2-05 settle trace: ${JSON.stringify(settled.trace)}`);
     expect(settled.changed).toBe(false);
     expect(settled.final).toEqual(topBlock);
   } finally {

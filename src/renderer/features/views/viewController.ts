@@ -200,6 +200,8 @@ export class ViewController {
   };
 
   private readonly resize = (): void => {
+    performance.clearMarks("resize-trace-last-resize");
+    performance.mark("resize-trace-last-resize");
     if (this.resizeTimer !== null) window.clearTimeout(this.resizeTimer);
     this.resizeTimer = window.setTimeout(this.finishResize, RESIZE_SETTLE_MS);
   };
@@ -220,8 +222,12 @@ export class ViewController {
   };
 
   private readonly finishResize = (): void => {
+    performance.clearMarks("resize-trace-finish-start");
+    performance.clearMarks("resize-trace-finish-end");
+    performance.mark("resize-trace-finish-start");
     this.resizeTimer = null;
     if (this.mode === "split") this.refreshPaneWidths();
+    performance.mark("resize-trace-finish-end");
   };
 
   private readonly cancelScrollRestore = (): void => {
