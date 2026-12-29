@@ -43,7 +43,7 @@ export interface UpdateManagerDependencies {
   apply(update: StagedUpdate, restart: boolean): Promise<void>;
   quit(): void;
   exit(): void;
-  reportFailure(): Promise<void>;
+  reportFailure(error: unknown): Promise<void>;
 }
 
 export interface UpdateQuitEvent {
@@ -252,6 +252,12 @@ export async function launchUpdate(
   child.unref();
 }
 
+export class AppImageDurabilityError extends Error {
+  constructor(cause: unknown) {
+    super("The AppImage was replaced, but durability could not be confirmed.", { cause });
+  }
+}
+
 export async function applyStagedUpdate(
   update: StagedUpdate,
   restart: boolean,
@@ -269,7 +275,11 @@ export async function applyStagedUpdate(
     throw new Error("The AppImage update destination is missing.");
   }
   await fs.rename(update.filePath, update.destination);
-  await syncDirectory(path.dirname(update.destination));
+  try {
+    await syncDirectory(path.dirname(update.destination));
+  } catch (error) {
+    throw new AppImageDurabilityError(error);
+  }
   if (restart) {
     await launch(update.destination, []);
   }
@@ -315,7 +325,7 @@ export class UpdateManager {
     const update = this.staged;
     this.staged = null;
     void this.dependencies.apply(update, this.restart)
-      .catch(async () => this.dependencies.reportFailure())
+      .catch((error: unknown) => this.dependencies.reportFailure(error))
       .finally(() => this.dependencies.exit());
   }
 }

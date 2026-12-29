@@ -7,6 +7,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  AppImageDurabilityError,
   applyStagedUpdate,
   launchUpdate,
   resolveUpdateTarget,
@@ -82,12 +83,12 @@ function managerDependencies(
   fetchUpdate: FetchUpdate,
 ) {
   const dependencies = {
-    apply: vi.fn(async (_update: StagedUpdate, _restart: boolean) => undefined),
+    apply: vi.fn(async (_update: StagedUpdate, _restart: boolean): Promise<void> => undefined),
     currentVersion: () => "1.2.2",
     exit: vi.fn(() => undefined),
     fetchUpdate,
     quit: vi.fn(() => undefined),
-    reportFailure: vi.fn(async () => undefined),
+    reportFailure: vi.fn(async (_error: unknown) => undefined),
     resolveTarget: vi.fn(async (_version: string) => target),
   } satisfies UpdateManagerDependencies;
   return dependencies;
@@ -447,6 +448,49 @@ describe("self-update installation", () => {
     expect(dependencies.apply).not.toHaveBeenCalled();
   });
 
+  it.each(["sync", "close"] as const)(
+    "reports AppImage replacement without restart when directory %s fails",
+    async (failedOperation) => {
+      const directory = await temporaryDirectory();
+      const destination = path.join(directory, "SolidMD.AppImage");
+      const filename = "SolidMD-1.2.3-x86_64.AppImage";
+      const artifact = new TextEncoder().encode("new version");
+      await writeFile(destination, "old version");
+      const dependencies = managerDependencies({
+        destination, filename, kind: "appimage", stageDirectory: directory,
+      }, updateFetch(filename, artifact));
+      const launch = vi.fn();
+      dependencies.apply.mockImplementation((update, restart) =>
+        applyStagedUpdate(update, restart, launch));
+      const manager = new UpdateManager(dependencies);
+      await manager.stage(release);
+
+      const failure = new Error("directory operation failed");
+      const sync = vi.fn(async () => undefined);
+      const close = vi.fn(async () => undefined);
+      (failedOperation === "sync" ? sync : close).mockRejectedValueOnce(failure);
+      const open = vi.spyOn(fs, "open").mockResolvedValue({ sync, close } as unknown as FileHandle);
+      try {
+        manager.requestRestart();
+        manager.handleQuit({ preventDefault: vi.fn() });
+        await vi.waitFor(() => expect(dependencies.exit).toHaveBeenCalledOnce());
+
+        await expect(readFile(destination, "utf8")).resolves.toBe("new version");
+        expect(sync).toHaveBeenCalledOnce();
+        expect(close).toHaveBeenCalledOnce();
+        expect(launch).not.toHaveBeenCalled();
+        expect(dependencies.reportFailure).toHaveBeenCalledExactlyOnceWith(
+          expect.any(AppImageDurabilityError),
+        );
+        expect(dependencies.reportFailure.mock.calls[0]?.[0]).toHaveProperty("cause", failure);
+        expect(dependencies.reportFailure.mock.invocationCallOrder[0])
+          .toBeLessThan(dependencies.exit.mock.invocationCallOrder[0] ?? 0);
+      } finally {
+        open.mockRestore();
+      }
+    },
+  );
+
   it("AC-R9-11: reports an apply failure before exiting", async () => {
     const directory = await temporaryDirectory();
     const filename = "SolidMD-Setup-1.2.3-x64.exe";
@@ -457,14 +501,15 @@ describe("self-update installation", () => {
       kind: "installer",
       stageDirectory: directory,
     }, updateFetch(filename, artifact));
-    dependencies.apply.mockRejectedValueOnce(new Error("launch failed"));
+    const failure = new Error("launch failed");
+    dependencies.apply.mockRejectedValueOnce(failure);
     const manager = new UpdateManager(dependencies);
 
     await manager.stage(release);
     manager.handleQuit({ preventDefault: vi.fn() });
     await vi.waitFor(() => expect(dependencies.exit).toHaveBeenCalledOnce());
 
-    expect(dependencies.reportFailure).toHaveBeenCalledOnce();
+    expect(dependencies.reportFailure).toHaveBeenCalledExactlyOnceWith(failure);
     expect(dependencies.reportFailure.mock.invocationCallOrder[0])
       .toBeLessThan(dependencies.exit.mock.invocationCallOrder[0] ?? 0);
   });

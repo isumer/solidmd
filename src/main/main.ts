@@ -51,6 +51,7 @@ import {
   scheduleStartupUpdateCheck,
 } from "./update/updateCheck";
 import {
+  AppImageDurabilityError,
   applyStagedUpdate,
   launchUpdate,
   resolveUpdateTarget,
@@ -115,12 +116,15 @@ const updateManager = new UpdateManager({
   apply: (update, restart) => applyStagedUpdate(update, restart, launchUpdate),
   quit: () => app.quit(),
   exit: () => app.exit(),
-  reportFailure: async () => {
+  reportFailure: async (error) => {
+    const replaced = error instanceof AppImageDurabilityError;
     await dialog.showMessageBox({
       type: "error",
       title: "Update failed",
-      message: "The update could not be installed.",
-      detail: "The running version is unchanged. Try again later.",
+      message: replaced ? "The AppImage file was replaced." : "The update could not be installed.",
+      detail: replaced
+        ? "The replacement could not be confirmed durable. SolidMD did not restart automatically."
+        : "The running version is unchanged. Try again later.",
       buttons: ["OK"],
     });
   },
