@@ -8,6 +8,19 @@ import type { ResolvedExportTheme } from "./html";
 
 type ExportFormat = "html" | "pdf";
 
+interface RendererExportTrace {
+  inFlight: boolean;
+  startedAt: number;
+  workerBuildMs: number | null;
+  ipcMs: number | null;
+  completedAt: number | null;
+  error: string | null;
+}
+
+const rendererTraceGlobal = globalThis as typeof globalThis & {
+  __exportRendererTrace?: RendererExportTrace;
+};
+
 function activeDocument(context: FeatureContext) {
   return context.documents().find((document) => context.isActive(document)) ?? null;
 }
@@ -95,47 +108,68 @@ export class ExportController {
   }
 
   private async run(): Promise<void> {
-    const active = activeDocument(this.context);
-    if (!active) throw new Error("No document is open");
-    if (this.context.preview.dataset["renderComplete"] !== "true") {
-      throw new Error("The preview is still rendering");
-    }
-    const resolvedTheme: ResolvedExportTheme = window.matchMedia("(prefers-color-scheme: dark)").matches
-      ? "dark" : "light";
-    const operation = {
-      format: this.format,
-      alwaysLight: this.alwaysLight.checked,
-      pageSize: this.pageSize.value === "Letter" ? "Letter" as const : "A4" as const,
-      margin: this.margin.valueAsNumber,
-      printBackground: this.background.checked,
+    const trace: RendererExportTrace = {
+      inFlight: true,
+      startedAt: performance.now(),
+      workerBuildMs: null,
+      ipcMs: null,
+      completedAt: null,
+      error: null,
     };
-    const html = await this.exportClient().build({
-      title: active.name ?? "Untitled",
-      blocks: this.cache.snapshot(),
-      theme: resolvedTheme,
-      alwaysLight: operation.format === "html" && operation.alwaysLight,
-    });
-    const baseName = (active.name ?? "Untitled").replace(/\.[^.]+$/, "");
-    const request = operation.format === "html"
-      ? { format: "html" as const, html, suggestedName: `${baseName}.html` }
-      : {
-          format: "pdf" as const,
-          html,
-          suggestedName: `${baseName}.pdf`,
-          options: {
-            pageSize: operation.pageSize,
-            margins: {
-              top: operation.margin,
-              bottom: operation.margin,
-              left: operation.margin,
-              right: operation.margin,
+    rendererTraceGlobal.__exportRendererTrace = trace;
+    try {
+      const active = activeDocument(this.context);
+      if (!active) throw new Error("No document is open");
+      if (this.context.preview.dataset["renderComplete"] !== "true") {
+        throw new Error("The preview is still rendering");
+      }
+      const resolvedTheme: ResolvedExportTheme = window.matchMedia("(prefers-color-scheme: dark)").matches
+        ? "dark" : "light";
+      const operation = {
+        format: this.format,
+        alwaysLight: this.alwaysLight.checked,
+        pageSize: this.pageSize.value === "Letter" ? "Letter" as const : "A4" as const,
+        margin: this.margin.valueAsNumber,
+        printBackground: this.background.checked,
+      };
+      const buildStart = performance.now();
+      const html = await this.exportClient().build({
+        title: active.name ?? "Untitled",
+        blocks: this.cache.snapshot(),
+        theme: resolvedTheme,
+        alwaysLight: operation.format === "html" && operation.alwaysLight,
+      });
+      trace.workerBuildMs = performance.now() - buildStart;
+      const baseName = (active.name ?? "Untitled").replace(/\.[^.]+$/, "");
+      const request = operation.format === "html"
+        ? { format: "html" as const, html, suggestedName: `${baseName}.html` }
+        : {
+            format: "pdf" as const,
+            html,
+            suggestedName: `${baseName}.pdf`,
+            options: {
+              pageSize: operation.pageSize,
+              margins: {
+                top: operation.margin,
+                bottom: operation.margin,
+                left: operation.margin,
+                right: operation.margin,
+              },
+              printBackground: operation.printBackground,
             },
-            printBackground: operation.printBackground,
-          },
-        };
-    const result = await exportDocument(request);
-    if (!result.ok) {
-      throw new Error(formatMessage(result.error.messageKey, result.error.params));
+          };
+      const ipcStart = performance.now();
+      const result = await exportDocument(request);
+      trace.ipcMs = performance.now() - ipcStart;
+      if (!result.ok) {
+        throw new Error(formatMessage(result.error.messageKey, result.error.params));
+      }
+    } catch (error: unknown) {
+      trace.error = error instanceof Error ? error.message : String(error);
+      throw error;
+    } finally {
+      trace.inFlight = false;
+      trace.completedAt = performance.now();
     }
   }
 }

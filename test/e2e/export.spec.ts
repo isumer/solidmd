@@ -2,29 +2,78 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { expect, test } from "@playwright/test";
+import { expect, test, type ElectronApplication, type Page } from "@playwright/test";
 
 import {
   clickMenuItem,
   closeEditor,
+  dialogCallCount,
+  DOCUMENT_START,
   launchEditor,
   repositoryRoot,
   stubSaveDialog,
 } from "./helpers";
 
 const KEYSTROKE_SAMPLES = 30;
+const WARMUP_SAMPLES = 5;
 
 function percentile95(values: readonly number[]): number {
   const sorted = [...values].sort((left, right) => left - right);
   return sorted[Math.ceil(sorted.length * 0.95) - 1] ?? 0;
 }
 
-function reportLatency(values: readonly number[]): void {
+function reportLatency(paintValues: readonly number[], domValues: readonly number[]): void {
   console.log(
-    `AC-R6-05 preview cache: n=${String(values.length)} ` +
-    `p95=${percentile95(values).toFixed(1)} ms ` +
-    `distribution=[${values.map((value) => value.toFixed(1)).join(", ")}]`,
+    `AC-R6-05 keystroke-to-paint: n=${String(paintValues.length)} ` +
+    `p95=${percentile95(paintValues).toFixed(1)} ms ` +
+    `distribution=[${paintValues.map((value) => value.toFixed(1)).join(", ")}]`,
   );
+  console.log(
+    `AC-R6-05 keystroke-to-dom: n=${String(domValues.length)} ` +
+    `p95=${percentile95(domValues).toFixed(1)} ms ` +
+    `distribution=[${domValues.map((value) => value.toFixed(1)).join(", ")}]`,
+  );
+}
+
+async function readStatusText(page: Page): Promise<string> {
+  return (await page.getByTestId("status").textContent())?.trim() ?? "";
+}
+
+async function collectExportTraces(
+  application: ElectronApplication,
+  page: Page,
+): Promise<unknown> {
+  const [renderer, main, statusText] = await Promise.all([
+    page.evaluate(() => (globalThis as { __exportRendererTrace?: unknown }).__exportRendererTrace ?? null)
+      .catch(() => null),
+    application.evaluate(() => ({
+      main: (globalThis as { __exportMainTrace?: unknown }).__exportMainTrace ?? null,
+      pdf: (globalThis as { __exportPdfTrace?: unknown }).__exportPdfTrace ?? null,
+    })).catch(() => null),
+    readStatusText(page).catch(() => ""),
+  ]);
+  return { renderer, main, statusText };
+}
+
+async function readExportInFlight(
+  application: ElectronApplication,
+  page: Page,
+  exportPath: string,
+): Promise<{ mainInFlight: boolean; mainCompleted: boolean; pdfExists: boolean; statusText: string }> {
+  const [mainState, statusText, pdfExists] = await Promise.all([
+    application.evaluate(() => {
+      const trace = (globalThis as {
+        __exportMainTrace?: { inFlight: boolean; completedAt: number | null };
+      }).__exportMainTrace;
+      return {
+        mainInFlight: trace?.inFlight === true,
+        mainCompleted: trace?.completedAt !== null && trace?.completedAt !== undefined,
+      };
+    }),
+    readStatusText(page),
+    fs.stat(exportPath).then(() => true, () => false),
+  ]);
+  return { ...mainState, pdfExists, statusText };
 }
 
 test("HTML export writes the rendered preview with inline light CSS", {
@@ -100,74 +149,124 @@ test("PDF export applies options and writes the file", {
   }
 });
 
-test("a 500 KB single-block PDF export keeps preview caching below one frame", {
+test("a 500 KB PDF export keeps keystroke-to-paint latency below one frame", {
   tag: ["@AC-R6-05", "@AC-PERF"],
   annotation: { type: "AC-R6-05" },
 }, async () => {
   const temporaryDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "solidmd-export-responsive-"));
-  const sourcePath = path.join(temporaryDirectory, "single-block-500kb.md");
+  const sourcePath = path.join(repositoryRoot, "test/fixtures/big/large-500kb.md");
   const exportPath = path.join(temporaryDirectory, "export.pdf");
-  await fs.writeFile(sourcePath, `${"x".repeat(500 * 1024 - 1)}\n`);
-  expect((await fs.stat(sourcePath)).size).toBe(500 * 1024);
+  expect((await fs.stat(sourcePath)).size).toBeGreaterThanOrEqual(500 * 1024);
+  const testStart = performance.now();
   const { application, page } = await launchEditor(sourcePath);
+  let renderCompleteMs = -1;
   try {
     await expect.poll(
       () => page.getByTestId("preview").getAttribute("data-render-complete"),
       { timeout: 10_000 },
     ).toBe("true");
+    renderCompleteMs = performance.now() - testStart;
     await stubSaveDialog(application, exportPath);
     await clickMenuItem(application, "file-export-pdf");
     await page.getByTestId("export-dialog").getByRole("button", { name: "Export" }).click();
+
+    await expect.poll(async () => {
+      const statusText = await readStatusText(page);
+      if (statusText !== "") {
+        throw new Error(`Export failed before measurement: ${statusText}`);
+      }
+      return dialogCallCount(application, "save");
+    }).toBe(1);
+
+    const beforeState = await readExportInFlight(application, page, exportPath);
+    expect(beforeState.statusText).toBe("");
+    expect(beforeState.mainInFlight).toBe(true);
+    expect(beforeState.mainCompleted).toBe(false);
+    expect(beforeState.pdfExists).toBe(false);
+
     const editor = page.getByTestId("editor").locator(".cm-content");
     await editor.click();
-    await page.evaluate(() => {
-      const preview = document.querySelector<HTMLElement>("[data-testid=preview]");
-      if (!preview) throw new Error("The preview is missing");
-      const probe = { completions: 0 };
-      (window as unknown as { __exportCacheProbe?: typeof probe }).__exportCacheProbe = probe;
-      preview.addEventListener("solidmd:export-cache-updated", () => {
-        probe.completions += 1;
-      });
-    });
-    await expect(page.getByTestId("preview").locator(".preview-block")).toHaveCount(1);
-    for (let index = 0; index < 5; index += 1) {
-      const expected = index + 1;
-      await page.keyboard.type(String(index));
-      await expect.poll(() => page.evaluate(() =>
-        (window as unknown as { __exportCacheProbe?: { completions: number } })
-          .__exportCacheProbe?.completions ?? 0)).toBe(expected);
+    await page.keyboard.press(DOCUMENT_START);
+
+    let typedPrefix = "";
+    const measureKeystroke = async (ch: string): Promise<{ domMs: number; paintMs: number }> => {
+      typedPrefix += ch;
+      const expected = typedPrefix;
+      const samplePromise = page.evaluate((prefix) =>
+        new Promise<{ domMs: number; paintMs: number }>((resolve, reject) => {
+          const content = document.querySelector<HTMLElement>("[data-testid=editor] .cm-content");
+          if (!content) {
+            reject(new Error("The editor content is missing"));
+            return;
+          }
+          let startedAt = 0;
+          let settled = false;
+          const onKeyDown = (event: KeyboardEvent): void => {
+            if (event.key.length === 1 && startedAt === 0) {
+              startedAt = performance.now();
+            }
+          };
+          const check = (): void => {
+            if (settled) return;
+            const firstLine = content.querySelector(".cm-line")?.textContent ?? "";
+            if (!firstLine.startsWith(prefix)) return;
+            settled = true;
+            observer.disconnect();
+            document.removeEventListener("keydown", onKeyDown, true);
+            const domMs = startedAt > 0 ? performance.now() - startedAt : -1;
+            requestAnimationFrame(() => {
+              const paintMs = startedAt > 0 ? performance.now() - startedAt : -1;
+              resolve({ domMs, paintMs });
+            });
+          };
+          const observer = new MutationObserver(check);
+          observer.observe(content, { characterData: true, childList: true, subtree: true });
+          document.addEventListener("keydown", onKeyDown, true);
+        }), expected);
+      await page.keyboard.type(ch);
+      return samplePromise;
+    };
+
+    for (let index = 0; index < WARMUP_SAMPLES; index += 1) {
+      await measureKeystroke(String(index));
     }
-    await page.evaluate(() => {
-      const probe = (window as unknown as {
-        __exportCacheProbe?: { completions: number };
-      }).__exportCacheProbe;
-      if (probe) probe.completions = 0;
-      performance.clearMeasures("preview-export-cache");
-    });
-    const samples: number[] = [];
+
+    const paintSamples: number[] = [];
+    const domSamples: number[] = [];
     for (let index = 0; index < KEYSTROKE_SAMPLES; index += 1) {
-      await page.evaluate(() => performance.clearMeasures("preview-export-cache"));
-      await page.keyboard.type(String(index % 10));
-      await expect.poll(() => page.evaluate(() =>
-        (window as unknown as { __exportCacheProbe?: { completions: number } })
-          .__exportCacheProbe?.completions ?? 0)).toBe(index + 1);
-      const duration = await page.evaluate(() =>
-        performance.getEntriesByName("preview-export-cache", "measure").at(-1)?.duration ?? -1);
-      expect(duration).toBeGreaterThanOrEqual(0);
-      samples.push(duration);
+      const sample = await measureKeystroke(String(index % 10));
+      expect(sample.domMs).toBeGreaterThanOrEqual(0);
+      expect(sample.paintMs).toBeGreaterThan(0);
+      domSamples.push(sample.domMs);
+      paintSamples.push(sample.paintMs);
     }
-    reportLatency(samples);
-    expect(samples).toHaveLength(KEYSTROKE_SAMPLES);
-    expect(percentile95(samples)).toBeLessThan(16);
+
+    const afterState = await readExportInFlight(application, page, exportPath);
+    expect(afterState.statusText).toBe("");
+    expect(afterState.mainInFlight).toBe(true);
+    expect(afterState.mainCompleted).toBe(false);
+    expect(afterState.pdfExists).toBe(false);
+
+    reportLatency(paintSamples, domSamples);
+    expect(paintSamples).toHaveLength(KEYSTROKE_SAMPLES);
+    expect(percentile95(paintSamples)).toBeLessThan(16);
+
     // The export must finish before close: quitting during printToPDF holds
     // shutdown and the process outlives the close wait.
-    await expect.poll(
-      async () =>
-        (await fs.readFile(exportPath).catch(() => Buffer.alloc(0)))
-          .subarray(0, 5).toString(),
-      { timeout: 10_000 },
-    ).toBe("%PDF-");
+    await expect.poll(async () => {
+      const statusText = await readStatusText(page);
+      if (statusText !== "") {
+        throw new Error(`Export failed with status: ${statusText}`);
+      }
+      return (await fs.readFile(exportPath).catch(() => Buffer.alloc(0)))
+        .subarray(0, 5).toString();
+    }, { timeout: 10_000 }).toBe("%PDF-");
   } finally {
+    const traces = await collectExportTraces(application, page).catch(() => null);
+    console.log(
+      `AC-R6-05 phases: total=${(performance.now() - testStart).toFixed(1)}ms ` +
+      `renderComplete=${renderCompleteMs.toFixed(1)}ms traces=${JSON.stringify(traces)}`,
+    );
     await closeEditor(application, page);
     await fs.rm(temporaryDirectory, { recursive: true, force: true });
   }
