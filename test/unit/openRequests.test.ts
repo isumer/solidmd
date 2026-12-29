@@ -117,4 +117,15 @@ describe("open requests", () => {
 
     expect(deliver).toHaveBeenCalledWith(path.resolve(path.join("sender", "cwd"), "beta.md"));
   });
+
+  it("ignores preparePending when no prepare handler is configured", async () => {
+    const deliver = vi.fn(async () => undefined);
+    const requests = new OpenRequests({ deliver, isFile: async () => true });
+
+    await requests.enqueueArguments(["gamma.md"], path.join("sender", "cwd"));
+    await requests.preparePending();
+    await requests.setRendererReady();
+
+    expect(deliver).toHaveBeenCalledWith(path.resolve(path.join("sender", "cwd"), "gamma.md"));
+  });
 });

@@ -907,6 +907,46 @@ describe("main process", () => {
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('"event":"io-worker-exit"'));
   });
 
+  it("attaches the io-worker port on dom-ready without duplicating on did-finish-load", async () => {
+    await loadMain();
+    await readyApplication();
+    const window = electron.BrowserWindowMock.instances[0];
+    const worker = electron.UtilityProcessMock.instances[0];
+    await vi.waitFor(() => expect(worker?.pid).toBeDefined());
+
+    window?.webHandlers.get("dom-ready")?.();
+    await vi.waitFor(() => expect(window?.webContents.postMessage)
+      .toHaveBeenCalledWith("io:port", null, [expect.anything()]));
+    expect(window?.webContents.postMessage).toHaveBeenCalledTimes(1);
+
+    window?.webHandlers.get("did-finish-load")?.();
+    await Promise.resolve();
+    expect(window?.webContents.postMessage).toHaveBeenCalledTimes(1);
+
+    window?.webHandlers.get("did-finish-load")?.();
+    await vi.waitFor(() => expect(window?.webContents.postMessage).toHaveBeenCalledTimes(2));
+  });
+
+  it("skips startup open preparation when the initial window is already destroyed", async () => {
+    fileSystem.stat.mockResolvedValue({ isFile: () => true });
+    process.argv = ["electron", "document.md"];
+    await loadMain();
+    const destroyBeforeReady = vi.spyOn(
+      electron.BrowserWindowMock.prototype,
+      "isDestroyed",
+    ).mockReturnValue(true);
+
+    try {
+      await readyApplication();
+      const worker = electron.UtilityProcessMock.instances[0];
+      expect(worker?.posts ?? []).not.toContainEqual(expect.objectContaining({
+        message: expect.objectContaining({ type: "registerGrant" }),
+      }));
+    } finally {
+      destroyBeforeReady.mockRestore();
+    }
+  });
+
   it("closes without waiting for a renderer that has not become ready", async () => {
     await loadMain();
     await readyApplication();

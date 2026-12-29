@@ -638,6 +638,10 @@ async function loadBackgroundSettings(): Promise<void> {
   watchSystemTheme(applyTheme);
 }
 
+function nextMacrotask(): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, 0));
+}
+
 async function initialize(): Promise<void> {
   for (const action of ["cancel", "discard", "save"] as const) {
     const button = closePrompt.querySelector<HTMLButtonElement>(
@@ -655,6 +659,7 @@ async function initialize(): Promise<void> {
     requestOpenRequests: readyForOpenRequests,
     loadSettings: async () => {
       await startupSettled.catch(() => undefined);
+      await nextMacrotask();
       if (startupOpenPromise !== null) {
         await startupOpenPromise;
       }
@@ -671,11 +676,12 @@ async function initialize(): Promise<void> {
       windowId = ready.windowId;
       documentState.productName = ready.productName;
       updateTitle();
+      // Yield one macrotask so any open-request event queued alongside the ready reply lands first.
+      await nextMacrotask();
       if (startupOpenPromise !== null) {
         await startupOpenPromise;
         startupOpenCompleted = true;
-        // Let first paint and immediate input settle before background recovery IPCs.
-        await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+        await nextMacrotask();
       } else {
         startupOpenCompleted = true;
       }
