@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   applyStagedUpdate,
+  launchUpdate,
   resolveUpdateTarget,
   stageUpdate,
   type FetchUpdate,
@@ -247,6 +248,19 @@ describe("self-update installation", () => {
 
       expect(launch).toHaveBeenCalledWith(destination, []);
     });
+
+    it("propagates an AppImage restart rejection", async () => {
+      const directory = await mkdtemp(path.join(os.tmpdir(), "solidmd-launch-"));
+      temporaryDirectories.push(directory);
+      const destination = path.join(directory, "editor.AppImage");
+      const filePath = path.join(directory, "staged.AppImage");
+      await writeFile(destination, "old version");
+      await writeFile(filePath, "new version");
+      const failure = new Error("launch failed");
+
+      await expect(applyStagedUpdate({ destination, filePath, kind: "appimage" }, true,
+        async () => { throw failure; })).rejects.toBe(failure);
+    });
   }
 
   it("AC-R9-09: replaces and restarts an AppImage with directory sync at the filesystem boundary", async () => {
@@ -271,6 +285,21 @@ describe("self-update installation", () => {
     } finally {
       open.mockRestore();
     }
+  });
+
+  it("rejects an asynchronous installer launch error", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "solidmd-launch-"));
+    temporaryDirectories.push(directory);
+
+    await expect(applyStagedUpdate({
+      destination: null,
+      filePath: path.join(directory, "missing-installer"),
+      kind: "installer",
+    }, true)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("resolves launch only after a detached process starts", async () => {
+    await expect(launchUpdate(process.execPath, ["-e", ""])).resolves.toBeUndefined();
   });
 
   it("AC-R9-09: runs the installer silently and restarts only when requested", async () => {

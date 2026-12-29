@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { constants, promises as fs } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
@@ -10,7 +11,7 @@ import {
 } from "../../shared/update/updatePolicy";
 
 export type FetchUpdate = (url: string) => Promise<Response>;
-export type LaunchUpdate = (filePath: string, arguments_: readonly string[]) => void;
+export type LaunchUpdate = (filePath: string, arguments_: readonly string[]) => void | Promise<void>;
 
 export interface UpdateTarget {
   readonly kind: "appimage" | "installer";
@@ -239,14 +240,15 @@ async function syncDirectory(directory: string): Promise<void> {
   }
 }
 
-export function launchUpdate(
+export async function launchUpdate(
   filePath: string,
   arguments_: readonly string[],
-): void {
+): Promise<void> {
   const child = spawn(filePath, [...arguments_], {
     detached: true,
     stdio: "ignore",
   });
+  await once(child, "spawn");
   child.unref();
 }
 
@@ -256,7 +258,7 @@ export async function applyStagedUpdate(
   launch: LaunchUpdate = launchUpdate,
 ): Promise<void> {
   if (update.kind === "installer") {
-    launch(update.filePath, [
+    await launch(update.filePath, [
       "/S",
       "--updated",
       ...(restart ? ["--force-run"] : []),
@@ -269,7 +271,7 @@ export async function applyStagedUpdate(
   await fs.rename(update.filePath, update.destination);
   await syncDirectory(path.dirname(update.destination));
   if (restart) {
-    launch(update.destination, []);
+    await launch(update.destination, []);
   }
 }
 
