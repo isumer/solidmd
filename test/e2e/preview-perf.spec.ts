@@ -767,10 +767,23 @@ test("AC-PERF-08: one keystroke patches only the changed block under 8 ms p95", 
   }
 });
 
+interface ScrollTiming {
+  completeObserved: number | null;
+  setup: number;
+  firstTick: number | null;
+  flingScheduled: number | null;
+  firstFling: number | null;
+  lastFling: number | null;
+  flingDone: number | null;
+  readback: number | null;
+}
+
 interface ScrollProbe {
   active: boolean;
   done: boolean;
   frames: number[];
+  slowIntervals: { start: number; end: number }[];
+  timing: ScrollTiming;
   longtasks: number[];
   loafs: LongAnimationFrame[];
   scrollSteps: number[];
@@ -778,10 +791,22 @@ interface ScrollProbe {
 
 async function startScrollProbe(page: Page): Promise<void> {
   await page.evaluate(() => {
-    const probe = {
+    const probe: ScrollProbe = {
       active: true,
       done: false,
-      frames: [] as number[],
+      frames: [],
+      slowIntervals: [],
+      timing: {
+        setup: performance.now(),
+        completeObserved: performance.getEntriesByName("scroll-complete-observed", "mark")
+          .at(-1)?.startTime ?? null,
+        firstTick: null,
+        flingScheduled: null,
+        firstFling: null,
+        lastFling: null,
+        flingDone: null,
+        readback: null,
+      },
       longtasks: [] as number[],
       loafs: [] as LongAnimationFrame[],
       scrollSteps: [] as number[],
@@ -814,7 +839,11 @@ async function startScrollProbe(page: Page): Promise<void> {
     let previous = 0;
     const tick = (time: number): void => {
       if (previous > 0) {
-        probe.frames.push(time - previous);
+        const duration = time - previous;
+        probe.frames.push(duration);
+        if (duration > 32) probe.slowIntervals.push({ start: previous, end: time });
+      } else {
+        probe.timing.firstTick = performance.now();
       }
       previous = time;
       if (probe.active) {
@@ -836,12 +865,16 @@ async function flingPreview(page: Page): Promise<ScrollProbe> {
       throw new Error("Preview or scroll probe missing");
     }
     const started = performance.now();
+    probe.timing.flingScheduled = started;
     const step = (time: number): void => {
       if (time - started >= 1_000) {
+        probe.timing.flingDone = performance.now();
         probe.done = true;
         return;
       }
       const stepStarted = performance.now();
+      probe.timing.firstFling ??= stepStarted;
+      probe.timing.lastFling = stepStarted;
       preview.scrollTop += 400;
       probe.scrollSteps.push(performance.now() - stepStarted);
       requestAnimationFrame(step);
@@ -859,9 +892,9 @@ async function flingPreview(page: Page): Promise<ScrollProbe> {
     if (!probe) {
       throw new Error("Scroll probe missing");
     }
+    probe.timing.readback = performance.now();
     probe.active = false;
-    return { active: probe.active, done: probe.done, frames: probe.frames,
-      longtasks: probe.longtasks, loafs: probe.loafs, scrollSteps: probe.scrollSteps };
+    return probe;
   });
 }
 
@@ -881,6 +914,11 @@ async function expectSmoothScroll(page: Page, label: string): Promise<void> {
     `${label} LoAF attribution: ` +
     `${frameDiagnostics({ start: 0, duration: Number.MAX_SAFE_INTEGER }, probe.loafs) || "none"}`,
   );
+  console.log(`${label} renderer timing: ${JSON.stringify({
+    boundaries: probe.timing,
+    slowRafIntervals: probe.slowIntervals,
+    loafIntervals: probe.loafs.map(({ start, duration }) => ({ start, end: start + duration })),
+  })}`);
   expect(slowFrames).toEqual([]);
   expect(probe.longtasks).toEqual([]);
 }
@@ -898,7 +936,11 @@ test("AC-PERF-09: fling-scrolling the 500 KB preview has no frame over 32 ms", {
     await openPreview(page, await fs.readFile(large500, "utf8").then((text) =>
       text.split("\n")[0] ?? ""));
     await expect.poll(() => page.getByTestId("preview").evaluate(
-      (element) => (element as HTMLElement).dataset["renderComplete"],
+      (element) => {
+        const complete = (element as HTMLElement).dataset["renderComplete"];
+        if (complete === "true") performance.mark("scroll-complete-observed");
+        return complete;
+      },
     ), { timeout: 30_000 }).toBe("true");
     await expectSmoothScroll(page, "AC-PERF-09 500KB scroll");
   } finally {
@@ -917,7 +959,11 @@ test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
     const started = Date.now();
     await openPreview(page, firstLine);
     await expect.poll(() => page.getByTestId("preview").evaluate(
-      (element) => (element as HTMLElement).dataset["renderComplete"],
+      (element) => {
+        const complete = (element as HTMLElement).dataset["renderComplete"];
+        if (complete === "true") performance.mark("scroll-complete-observed");
+        return complete;
+      },
     ), { timeout: 360_000 }).toBe("true");
     // Bounded fill batches need about 4.4 minutes for 114,567 blocks on this machine.
     console.log(`AC-PERF-09 20MB render complete after ${String(Date.now() - started)}ms`);
