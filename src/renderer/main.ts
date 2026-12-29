@@ -5,6 +5,7 @@ import {
   applyFontSizeChange,
   createAppearanceController,
 } from "./appearance";
+import { parseHexColor, relativeLuminance } from "../shared/settings/appearance";
 import { formatMessage } from "./core/messages";
 import { DraftScheduler } from "./core/draftScheduler";
 import {
@@ -22,6 +23,7 @@ import {
 import {
   createEditor,
   createEditorState,
+  setEditorDarkTheme,
   type EditorCallbacks,
 } from "./editor/editor";
 import type { InstalledFeatures } from "./editor/featureWiring";
@@ -39,6 +41,7 @@ import {
   readyForOpenRequests,
   saveSettings,
   sendChanges,
+  toggleFullScreen,
 } from "./platform/api";
 import { rendererElements } from "./platform/dom";
 import { startRenderer, wireWindow } from "./startup";
@@ -112,6 +115,24 @@ const renderController = new RenderController({
   workerUrl: new URL(renderWorkerUrl, window.location.href),
 });
 
+let renderFrame = 0;
+let renderPending = false;
+
+function scheduleRender(): void {
+  if (renderFrame !== 0) {
+    renderPending = true;
+    return;
+  }
+  renderController.schedule();
+  renderFrame = requestAnimationFrame(() => {
+    renderFrame = 0;
+    if (renderPending) {
+      renderPending = false;
+      scheduleRender();
+    }
+  });
+}
+
 const callbacks: EditorCallbacks = {
   onDocumentChanged: () => {
     const document = activeDocument;
@@ -119,9 +140,11 @@ const callbacks: EditorCallbacks = {
       // Every update, including a selection change, is the tab's view state.
       document.state = editor.state;
       document.scrollTop = editor.scrollDOM.scrollTop;
+    }
+    scheduleRender();
+    if (document) {
       dirtyFrame.changed(document);
     }
-    renderController.schedule();
   },
   onChanges: (changes, state) => {
     const document = activeDocument;
@@ -132,9 +155,7 @@ const callbacks: EditorCallbacks = {
     const message = document.replication.changed(changes);
     sendChanges(message);
     renderController.change(message);
-    dirtyFrame.changed(document);
   },
-  updateTitle,
   onStateChanged: (state) => {
     documentCommands?.refresh();
     installedFeatures.documentStateChanged(activeDocument?.id ?? null, state);
@@ -145,6 +166,9 @@ editor = createEditor(editorHost, documentState, callbacks);
 const settingsController = createAppearanceController({
   load: loadSettings,
   save: saveSettings,
+}, (editorText) => {
+  const colour = parseHexColor(editorText);
+  setEditorDarkTheme(editor, colour !== null && relativeLuminance(colour) > 0.5);
 });
 installedFeatures = installFeatures({
   documents: () => registry.all(),
@@ -162,22 +186,25 @@ const drafts = new DraftScheduler({
   onDraft: (docId) => lifecycle.sendDraft(docId),
 });
 
-// Dirty state is evaluated at most once per frame, and only that tab row updates.
+// Dirty state runs after paint when the renderer has idle time.
 const dirtyFrame = new FrameCoalescer<DocumentRecord>({
   requestFrame: (callback) => {
-    requestAnimationFrame(callback);
+    requestAnimationFrame(() => window.requestIdleCallback(() => callback(), {
+      timeout: 32,
+    }));
   },
   apply: (document) => {
-    if (!registry.get(document.id)) {
-      return;
+    performance.mark("dirty-state-start");
+    if (registry.get(document.id)) {
+      document.dirty = isDocumentDirty(document);
+      if (document.dirty) {
+        drafts.documentChanged(document.id, document.state.doc.length);
+      } else {
+        drafts.documentSaved(document.id);
+      }
+      syncDirty(document);
     }
-    document.dirty = isDocumentDirty(document);
-    if (document.dirty) {
-      drafts.documentChanged(document.id, document.state.doc.length);
-    } else {
-      drafts.documentSaved(document.id);
-    }
-    syncDirty(document);
+    performance.mark("dirty-state-end");
   },
 });
 
@@ -359,12 +386,17 @@ documentCommands = new DocumentCommands({
   decreaseFontSize: () => changeFontSize(-1),
   editor,
   increaseFontSize: () => changeFontSize(1),
+  featureCommand: (commandId) => installedFeatures.runCommand(commandId),
   onError: showUnexpectedError,
   onResult: (result) => {
     valueOrStatus(result);
   },
   open: () => lifecycle.open(),
+  merge: () => installedFeatures.runCommand("file.mergeOpen"),
   save: (saveAs) => lifecycle.saveActive(saveAs),
+  toggleFullScreen: async () => {
+    valueOrStatus(await toggleFullScreen());
+  },
 });
 
 wireWindow(lifecycle, showUnexpectedError);

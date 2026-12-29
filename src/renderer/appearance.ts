@@ -13,18 +13,20 @@ import { applyTheme } from "./features/theme/theme";
 
 export function createAppearanceController(
   boundary: SettingsBoundary,
+  applyEditorTextColour?: (colour: string) => void,
 ): SettingsController {
   return new SettingsController(boundary, {
     systemTheme: resolveSystemTheme,
     apply: (theme, settings) => {
       applyTheme(theme);
-      applyBackgrounds(
+      const editorText = applyBackgrounds(
         {
           editor: settings.editor.background,
           preview: settings.preview.background,
         },
         theme,
       );
+      applyEditorTextColour?.(editorText);
       applyFontSize(settings.fontSize);
     },
     watchSystem: watchSystemTheme,

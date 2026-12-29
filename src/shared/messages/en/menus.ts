@@ -7,4 +7,10 @@ export const menuMessages = {
   "menu.redo": "Redo",
   "menu.increaseFontSize": "Increase Font Size",
   "menu.decreaseFontSize": "Decrease Font Size",
+  "menu.view": "View",
+  "menu.viewSplit": "Split View",
+  "menu.viewEditor": "Editor Only",
+  "menu.viewPreview": "Preview Only",
+  "menu.focusMode": "Focus Mode",
+  "menu.viewFullScreen": "Full Screen",
 } as const;
