@@ -77,7 +77,7 @@ export async function resolveUpdateTarget(
   input: UpdateTargetInput,
 ): Promise<UpdateTarget | null> {
   const version = releaseVersion(input.version);
-  if (input.appImagePath) {
+  if (input.platform === "linux" && input.appImagePath) {
     const arch = appImageArchitecture(input.arch);
     return arch === null ? null : {
       destination: input.appImagePath,

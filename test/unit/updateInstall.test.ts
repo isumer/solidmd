@@ -118,6 +118,7 @@ describe("self-update installation", () => {
       stageDirectory: directory,
     });
     await expect(resolveUpdateTarget({
+      appImagePath,
       arch: "arm64",
       executablePath,
       packaged: true,
@@ -135,9 +136,11 @@ describe("self-update installation", () => {
   it("AC-R9-09: portable Windows and other builds do not self-update", async () => {
     const directory = await temporaryDirectory();
     const executablePath = path.join(directory, "SolidMD.exe");
+    const appImagePath = path.join(directory, "SolidMD.AppImage");
     await writeFile(path.join(directory, "portable"), "");
 
     await expect(resolveUpdateTarget({
+      appImagePath,
       arch: "x64",
       executablePath,
       packaged: true,
@@ -151,6 +154,14 @@ describe("self-update installation", () => {
       packaged: true,
       platform: "linux",
       stageDirectory: directory,
+      version: "1.2.3",
+    })).resolves.toBeNull();
+    await expect(resolveUpdateTarget({
+      appImagePath,
+      arch: "arm64",
+      executablePath,
+      packaged: true,
+      platform: "darwin",
       version: "1.2.3",
     })).resolves.toBeNull();
   });
