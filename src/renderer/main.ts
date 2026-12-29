@@ -67,8 +67,6 @@ import { RenderController } from "./tabs/renderController";
 import { TabStrip } from "./tabs/tabStrip";
 import "./styles.css";
 
-performance.mark("startup-renderer-entry");
-
 function requiredElement<T extends HTMLElement>(selector: string): T {
   const element = document.querySelector<T>(selector);
   if (!element) {
@@ -587,8 +585,7 @@ let startupOpenCompleted = false;
 
 onOpenRequest((request) => {
   if (!startupOpenCompleted && request.ok) {
-    performance.mark("startup-open-request-received");
-    const opening = lifecycle.openReference(request.value, true).catch(showUnexpectedError);
+    const opening = lifecycle.openReference(request.value).catch(showUnexpectedError);
     startupOpenPromise = startupOpenPromise
       ? startupOpenPromise.then(() => opening)
       : opening;
@@ -667,9 +664,7 @@ async function initialize(): Promise<void> {
       button.textContent = formatMessage(`close.${action}`, {});
     }
   }
-  performance.mark("startup-features-start");
   installedFeatures.start();
-  performance.mark("startup-features-ready");
   let startupSettled: Promise<unknown> = Promise.resolve();
   const readyRequest = beginStartup({
     openInitialDocument: () => undefined,

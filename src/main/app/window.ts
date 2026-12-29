@@ -8,7 +8,6 @@ import {
 } from "../ipc/handle";
 import { WINDOW_CHANNELS } from "../../shared/ipc/window";
 import { APP_ENTRY_URL } from "./appProtocol";
-import { markMacStartupOnce, markMainStartup } from "./startupTimings";
 
 let mainWindow: BrowserWindow | null = null;
 
@@ -70,9 +69,7 @@ export function createWindow(
   preloadPath: string,
   dependencies: WindowDependencies,
 ): BrowserWindow {
-  markMacStartupOnce("windowSetupStart");
   const icon = getWindowIconPath();
-  markMacStartupOnce("windowConstructorStart");
   const window = new BrowserWindow({
     width: 1200,
     height: 800,
@@ -88,14 +85,12 @@ export function createWindow(
       webSecurity: true,
     },
   });
-  markMacStartupOnce("windowConstructorEnd");
   registerTrustedWindow(window, APP_ENTRY_URL);
   wireWindowSecurity(
     window,
     dependencies.logProcessEvent,
     dependencies.openExternalBackstop,
   );
-  markMacStartupOnce("windowSecurityWired");
   let domReadyAttached = false;
   const attachPort = (): void => {
     void dependencies.attachIoPort(window).catch((error) => {
@@ -103,12 +98,10 @@ export function createWindow(
     });
   };
   window.webContents.on("dom-ready", () => {
-    markMainStartup("webDomReady");
     domReadyAttached = true;
     attachPort();
   });
   window.webContents.on("did-finish-load", () => {
-    markMainStartup("webDidFinishLoad");
     if (domReadyAttached) {
       domReadyAttached = false;
       return;
@@ -116,7 +109,6 @@ export function createWindow(
     attachPort();
   });
   window.once("ready-to-show", () => {
-    markMainStartup("windowReadyToShow");
     if (!window.isDestroyed()) {
       window.show();
     }
@@ -161,8 +153,6 @@ export function createWindow(
       mainWindow = null;
     }
   });
-  markMainStartup("loadUrlStart");
   void window.loadURL(APP_ENTRY_URL);
-  markMainStartup("loadUrlCalled");
   return window;
 }

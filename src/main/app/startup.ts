@@ -13,7 +13,6 @@ import { handle } from "../ipc/handle";
 import type { DocumentGrantService } from "../services/documentGrants";
 import { isFile } from "../services/fileDialogs";
 import { createMenu } from "./menu";
-import { markMacStartupOnce, markMainStartup } from "./startupTimings";
 import { getMainWindow } from "./window";
 
 export interface DataDirectoryInput {
@@ -192,10 +191,10 @@ async function prepareOpenRequest(
   if (!mainWindow || mainWindow.isDestroyed()) {
     return undefined;
   }
-  markMacStartupOnce("openPrepareGrantStart");
-  const reference = await fileService.openPath(mainWindow.id, filePath);
-  markMacStartupOnce("openPrepareGrantEnd");
-  return { windowId: mainWindow.id, reference };
+  return {
+    windowId: mainWindow.id,
+    reference: await fileService.openPath(mainWindow.id, filePath),
+  };
 }
 
 async function deliverOpenRequest(
@@ -208,16 +207,13 @@ async function deliverOpenRequest(
     return;
   }
   try {
-    markMacStartupOnce("openDeliveryStart");
     const opened = prepared?.windowId === mainWindow.id
       ? prepared.reference
       : await fileService.openPath(mainWindow.id, filePath);
-    markMacStartupOnce("openDeliveryGrantReady");
     mainWindow.webContents.send(FILE_CHANNELS.openRequest, {
       ok: true,
       value: opened,
     } satisfies Result<DocumentReference>);
-    markMacStartupOnce("openRequestSent");
   } catch (error) {
     mainWindow.webContents.send(
       FILE_CHANNELS.openRequest,
@@ -236,9 +232,7 @@ export function createOpenRequests(fileService: DocumentGrantService): OpenReque
 
 export function registerOpenRequestIpcHandler(openRequests: OpenRequests): void {
   handle(fileContracts.openRequestsReady, async (_request, context) => {
-    markMacStartupOnce("rendererReadyIpcStart");
     await openRequests.setRendererReady();
-    markMacStartupOnce("rendererReadyIpcEnd");
     return {
       notice: startupNotice,
       productName: app.getName(),
@@ -322,13 +316,11 @@ export async function initializeApplication(
   applicationReady: () => void,
   checkForUpdates: () => void,
 ): Promise<void> {
-  markMainStartup("initStart");
   const dataDirectory = await detectDataDirectory({
     executablePath: process.execPath,
     defaultUserData: app.getPath("userData"),
     ...(process.env.APPIMAGE ? { appImagePath: process.env.APPIMAGE } : {}),
   });
-  markMainStartup("dataDirDone");
   startupNotice = dataDirectory.notice ?? null;
   app.setPath("userData", dataDirectory.path);
   // Chromium keeps its lock files in userData, so locking first would write to the
@@ -337,22 +329,16 @@ export async function initializeApplication(
     app.quit();
     return;
   }
-  markMainStartup("lockAcquired");
   const startupRequests = openRequests.enqueueArguments(
     userFileArguments(process.argv),
     process.cwd(),
   );
   await app.whenReady();
-  markMainStartup("whenReady");
   applicationReady();
-  markMainStartup("appReadyDone");
   // Open the window before spawning the worker so window startup does not contend for CPU.
   createApplicationWindow();
-  markMainStartup("windowCreated");
   startIoWorker();
-  markMainStartup("ioWorkerStarted");
   createMenu(checkForUpdates);
-  markMainStartup("menuCreated");
   await startupRequests;
   await openRequests.preparePending();
 }

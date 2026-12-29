@@ -28,7 +28,6 @@ import {
   registerApplicationEvents,
   registerOpenRequestIpcHandler,
 } from "./app/startup";
-import { markMacStartupOnce, markMainStartup } from "./app/startupTimings";
 import { CloseRequestBroker } from "./app/closeRequests";
 import { applyMenuContribution } from "./app/menu";
 import { createContributionPump } from "./app/menuContribution";
@@ -54,8 +53,6 @@ import {
 } from "./update/updateCheck";
 import { SESSION_CHANNELS } from "../shared/ipc/session";
 import type { Settings } from "../shared/settings/settings";
-
-markMainStartup("mainEntry");
 
 const rendererDirectory = path.join(__dirname, "../renderer");
 // Electron accepts this registration only once, so both schemes go in one call.
@@ -224,12 +221,9 @@ void initializeApplication(
       ioWorker,
     );
     settingsStore = createSettingsStore();
-    markMacStartupOnce("readyStoresCreated");
     registerSessionIpcHandler(sessionStore, fileService, closeRequests);
     registerSettingsIpcHandler(settingsStore);
-    markMacStartupOnce("readyIpcRegistered");
     registerAppProtocol(rendererDirectory);
-    markMacStartupOnce("readyAppProtocolRegistered");
     registerDocAssetProtocol(ioWorker);
   },
   () => {

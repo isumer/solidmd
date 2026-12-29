@@ -482,18 +482,9 @@ test("AC-PERF-10: opening a 20 MB document keeps every main-thread task under 10
 }, async () => {
   const firstLine = (await fs.readFile(large20, "utf8")).split("\n")[0] ?? "";
   const { application, page } = await launchEditor();
-  const sessionSetupStarted = performance.now();
-  const cdp = process.platform === "darwin"
-    ? await page.context().newCDPSession(page).catch(() => undefined)
-    : undefined;
-  const sessionSetupMs = performance.now() - sessionSetupStarted;
   try {
     await startLongTaskProbe(page);
     await expect(page.getByTestId("editor").locator(".cm-content")).toBeVisible();
-    const metricsSetupStarted = performance.now();
-    await cdp?.send("Performance.enable").catch(() => undefined);
-    const before = await cdp?.send("Performance.getMetrics").catch(() => undefined);
-    const metricsSetupMs = performance.now() - metricsSetupStarted;
     await openLargeThroughMenu(application, page, large20);
     await expect(page.getByTestId("editor").locator(".cm-content")).toContainText(
       firstLine,
@@ -515,17 +506,6 @@ test("AC-PERF-10: opening a 20 MB document keeps every main-thread task under 10
         blocks: document.querySelectorAll("#preview .preview-block").length,
       };
     });
-    if (before && cdp) {
-      const after = await cdp.send("Performance.getMetrics").catch(() => undefined);
-      const durationDeltas = Object.fromEntries([
-        "LayoutDuration", "RecalcStyleDuration", "ScriptDuration", "TaskDuration",
-      ].map((name) => {
-        const start = before.metrics.find((metric) => metric.name === name)?.value;
-        const end = after?.metrics.find((metric) => metric.name === name)?.value;
-        return [name, start === undefined || end === undefined ? null : (end - start) * 1_000];
-      }));
-      console.log(`AC-PERF-10 renderer metrics: sessionSetupMs=${sessionSetupMs.toFixed(3)} metricsSetupMs=${metricsSetupMs.toFixed(3)} blocks=${String(probe.blocks)} durationDeltasMs=${JSON.stringify(durationDeltas)}`);
-    }
     const afterOpen = probe.longtasks
       .filter((entry) => entry.start >= shownAt);
     const diagnostics = openTaskDiagnostics(afterOpen, probe.marks, probe.frames);
@@ -541,7 +521,6 @@ test("AC-PERF-10: opening a 20 MB document keeps every main-thread task under 10
       `AC-PERF-10 open task failed. ${diagnostics}`,
     ).toEqual([]);
   } finally {
-    await cdp?.detach().catch(() => undefined);
     await rememberMacProcessTree(application.process().pid);
     await closeEditor(application, page);
   }
