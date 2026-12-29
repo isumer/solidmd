@@ -23,18 +23,6 @@ const DOCUMENT_HOST = "document";
 
 const documents = new Map<string, string>();
 
-interface PdfExportTrace {
-  inFlight: boolean;
-  loadUrlMs: number | null;
-  printToPdfMs: number | null;
-  byteLength: number | null;
-  completedAt: number | null;
-}
-
-const pdfTraceGlobal = globalThis as typeof globalThis & {
-  __exportPdfTrace?: PdfExportTrace;
-};
-
 function documentFor(url: string): string | null {
   try {
     const parsed = new URL(url);
@@ -157,32 +145,17 @@ export async function createPdfBytes(value: unknown): Promise<Uint8Array> {
       window.destroy();
     }
   };
-  const trace: PdfExportTrace = {
-    inFlight: true,
-    loadUrlMs: null,
-    printToPdfMs: null,
-    byteLength: null,
-    completedAt: null,
-  };
-  pdfTraceGlobal.__exportPdfTrace = trace;
   app.once("before-quit", destroyWindow);
   try {
-    const loadStart = performance.now();
     await window.loadURL(`${DOCUMENT_SCHEME}://${DOCUMENT_HOST}/${documentId}`);
-    trace.loadUrlMs = performance.now() - loadStart;
-    const printStart = performance.now();
     const bytes = await window.webContents.printToPDF({
       pageSize: value.pageSize,
       margins: value.margins,
       printBackground: value.printBackground,
       preferCSSPageSize: false,
     });
-    trace.printToPdfMs = performance.now() - printStart;
-    trace.byteLength = bytes.byteLength;
     return new Uint8Array(bytes);
   } finally {
-    trace.inFlight = false;
-    trace.completedAt = performance.now();
     app.removeListener("before-quit", destroyWindow);
     documents.delete(documentId);
     destroyWindow();

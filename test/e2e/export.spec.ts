@@ -16,6 +16,19 @@ import {
 
 const KEYSTROKE_SAMPLES = 30;
 const WARMUP_SAMPLES = 5;
+const CONTROLLED_STALL_SAMPLES = 5;
+const CONTROLLED_STALL_MS = 22;
+
+interface KeystrokeSample {
+  readonly domMs: number;
+  readonly paintMs: number;
+}
+
+interface PdfWindowState {
+  created: number;
+  active: number;
+  closed: number;
+}
 
 function percentile95(values: readonly number[]): number {
   const sorted = [...values].sort((left, right) => left - right);
@@ -39,41 +52,133 @@ async function readStatusText(page: Page): Promise<string> {
   return (await page.getByTestId("status").textContent())?.trim() ?? "";
 }
 
-async function collectExportTraces(
-  application: ElectronApplication,
-  page: Page,
-): Promise<unknown> {
-  const [renderer, main, statusText] = await Promise.all([
-    page.evaluate(() => (globalThis as { __exportRendererTrace?: unknown }).__exportRendererTrace ?? null)
-      .catch(() => null),
-    application.evaluate(() => ({
-      main: (globalThis as { __exportMainTrace?: unknown }).__exportMainTrace ?? null,
-      pdf: (globalThis as { __exportPdfTrace?: unknown }).__exportPdfTrace ?? null,
-    })).catch(() => null),
-    readStatusText(page).catch(() => ""),
-  ]);
-  return { renderer, main, statusText };
+async function installPdfWindowObserver(application: ElectronApplication): Promise<void> {
+  await application.evaluate(({ app }) => {
+    const state: PdfWindowState = { created: 0, active: 0, closed: 0 };
+    (globalThis as unknown as { __pdfWindowState?: PdfWindowState }).__pdfWindowState = state;
+    app.on("browser-window-created", (_event, win) => {
+      state.created += 1;
+      state.active += 1;
+      win.once("closed", () => {
+        state.active -= 1;
+        state.closed += 1;
+      });
+    });
+  });
+}
+
+async function readPdfWindowState(application: ElectronApplication): Promise<PdfWindowState> {
+  return application.evaluate(() => {
+    const state = (globalThis as unknown as { __pdfWindowState?: PdfWindowState }).__pdfWindowState;
+    return state === undefined
+      ? { created: 0, active: 0, closed: 0 }
+      : { created: state.created, active: state.active, closed: state.closed };
+  });
 }
 
 async function readExportInFlight(
   application: ElectronApplication,
   page: Page,
   exportPath: string,
-): Promise<{ mainInFlight: boolean; mainCompleted: boolean; pdfExists: boolean; statusText: string }> {
-  const [mainState, statusText, pdfExists] = await Promise.all([
-    application.evaluate(() => {
-      const trace = (globalThis as {
-        __exportMainTrace?: { inFlight: boolean; completedAt: number | null };
-      }).__exportMainTrace;
-      return {
-        mainInFlight: trace?.inFlight === true,
-        mainCompleted: trace?.completedAt !== null && trace?.completedAt !== undefined,
-      };
-    }),
+): Promise<{ pdfWindow: PdfWindowState; pdfExists: boolean; statusText: string }> {
+  const [pdfWindow, statusText, pdfExists] = await Promise.all([
+    readPdfWindowState(application),
     readStatusText(page),
     fs.stat(exportPath).then(() => true, () => false),
   ]);
-  return { ...mainState, pdfExists, statusText };
+  return { pdfWindow, pdfExists, statusText };
+}
+
+async function installKeystrokePaintProbe(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const content = document.querySelector<HTMLElement>("[data-testid=editor] .cm-content");
+    if (!content) {
+      throw new Error("The editor content is missing");
+    }
+    let targetPrefix = "";
+    let startedAt = 0;
+    let pendingResult: KeystrokeSample | null = null;
+    let pendingResolve: ((value: KeystrokeSample) => void) | null = null;
+    const finish = (result: KeystrokeSample): void => {
+      if (pendingResolve !== null) {
+        const resolve = pendingResolve;
+        pendingResolve = null;
+        resolve(result);
+      } else {
+        pendingResult = result;
+      }
+    };
+    const check = (): void => {
+      if (targetPrefix === "") return;
+      const firstLine = content.querySelector(".cm-line")?.textContent ?? "";
+      if (!firstLine.startsWith(targetPrefix)) return;
+      targetPrefix = "";
+      const domMs = startedAt > 0 ? performance.now() - startedAt : -1;
+      requestAnimationFrame(() => {
+        const paintMs = startedAt > 0 ? performance.now() - startedAt : -1;
+        finish({ domMs, paintMs });
+      });
+    };
+    document.addEventListener("keydown", (event) => {
+      if (targetPrefix !== "" && event.key.length === 1 && startedAt === 0) {
+        startedAt = performance.now();
+      }
+    }, true);
+    new MutationObserver(check).observe(content, {
+      characterData: true,
+      childList: true,
+      subtree: true,
+    });
+    (window as unknown as {
+      __keystrokePaintProbe?: {
+        arm: (prefix: string) => void;
+        wait: () => Promise<KeystrokeSample>;
+      };
+    }).__keystrokePaintProbe = {
+      arm(prefix: string) {
+        targetPrefix = prefix;
+        startedAt = 0;
+        pendingResult = null;
+        pendingResolve = null;
+      },
+      wait() {
+        if (pendingResult !== null) {
+          const result = pendingResult;
+          pendingResult = null;
+          return Promise.resolve(result);
+        }
+        check();
+        if (pendingResult !== null) {
+          const result = pendingResult;
+          pendingResult = null;
+          return Promise.resolve(result);
+        }
+        return new Promise<KeystrokeSample>((resolve) => {
+          pendingResolve = resolve;
+        });
+      },
+    };
+  });
+}
+
+async function measureKeystroke(
+  page: Page,
+  expectedPrefix: string,
+  ch: string,
+): Promise<KeystrokeSample> {
+  await page.evaluate((prefix) => {
+    (window as unknown as {
+      __keystrokePaintProbe?: { arm: (nextPrefix: string) => void };
+    }).__keystrokePaintProbe?.arm(prefix);
+  }, expectedPrefix);
+  await page.keyboard.type(ch);
+  return page.evaluate(() => {
+    const probe = (window as unknown as {
+      __keystrokePaintProbe?: { wait: () => Promise<KeystrokeSample> };
+    }).__keystrokePaintProbe;
+    if (!probe) throw new Error("The keystroke paint probe is missing");
+    return probe.wait();
+  });
 }
 
 test("HTML export writes the rendered preview with inline light CSS", {
@@ -157,16 +262,14 @@ test("a 500 KB PDF export keeps keystroke-to-paint latency below one frame", {
   const sourcePath = path.join(repositoryRoot, "test/fixtures/big/large-500kb.md");
   const exportPath = path.join(temporaryDirectory, "export.pdf");
   expect((await fs.stat(sourcePath)).size).toBeGreaterThanOrEqual(500 * 1024);
-  const testStart = performance.now();
   const { application, page } = await launchEditor(sourcePath);
-  let renderCompleteMs = -1;
   try {
     await expect.poll(
       () => page.getByTestId("preview").getAttribute("data-render-complete"),
       { timeout: 10_000 },
     ).toBe("true");
-    renderCompleteMs = performance.now() - testStart;
-    console.log(`AC-R6-05 checkpoint: renderComplete=${renderCompleteMs.toFixed(1)}ms`);
+    await installPdfWindowObserver(application);
+    await installKeystrokePaintProbe(page);
     await stubSaveDialog(application, exportPath);
     await clickMenuItem(application, "file-export-pdf");
     await page.getByTestId("export-dialog").getByRole("button", { name: "Export" }).click();
@@ -176,128 +279,44 @@ test("a 500 KB PDF export keeps keystroke-to-paint latency below one frame", {
       if (statusText !== "") {
         throw new Error(`Export failed before measurement: ${statusText}`);
       }
-      return dialogCallCount(application, "save");
-    }).toBe(1);
-    console.log(`AC-R6-05 checkpoint: saveDialog=${(performance.now() - testStart).toFixed(1)}ms`);
+      const [calls, pdfWindow] = await Promise.all([
+        dialogCallCount(application, "save"),
+        readPdfWindowState(application),
+      ]);
+      return calls === 1 && pdfWindow.created === 1;
+    }).toBe(true);
 
     const beforeState = await readExportInFlight(application, page, exportPath);
     expect(beforeState.statusText).toBe("");
-    expect(beforeState.mainInFlight).toBe(true);
-    expect(beforeState.mainCompleted).toBe(false);
+    expect(beforeState.pdfWindow).toEqual({ created: 1, active: 1, closed: 0 });
     expect(beforeState.pdfExists).toBe(false);
 
     const editor = page.getByTestId("editor").locator(".cm-content");
     await editor.click();
     await page.keyboard.press(DOCUMENT_START);
 
-    await page.evaluate(() => {
-      const content = document.querySelector<HTMLElement>("[data-testid=editor] .cm-content");
-      if (!content) {
-        throw new Error("The editor content is missing");
-      }
-      let targetPrefix = "";
-      let startedAt = 0;
-      let pendingResult: { domMs: number; paintMs: number } | null = null;
-      let pendingResolve: ((value: { domMs: number; paintMs: number }) => void) | null = null;
-      const finish = (result: { domMs: number; paintMs: number }): void => {
-        if (pendingResolve !== null) {
-          const resolve = pendingResolve;
-          pendingResolve = null;
-          resolve(result);
-        } else {
-          pendingResult = result;
-        }
-      };
-      const check = (): void => {
-        if (targetPrefix === "") return;
-        const firstLine = content.querySelector(".cm-line")?.textContent ?? "";
-        if (!firstLine.startsWith(targetPrefix)) return;
-        targetPrefix = "";
-        const domMs = startedAt > 0 ? performance.now() - startedAt : -1;
-        requestAnimationFrame(() => {
-          const paintMs = startedAt > 0 ? performance.now() - startedAt : -1;
-          finish({ domMs, paintMs });
-        });
-      };
-      document.addEventListener("keydown", (event) => {
-        if (targetPrefix !== "" && event.key.length === 1 && startedAt === 0) {
-          startedAt = performance.now();
-        }
-      }, true);
-      new MutationObserver(check).observe(content, {
-        characterData: true,
-        childList: true,
-        subtree: true,
-      });
-      (window as unknown as {
-        __keystrokePaintProbe?: {
-          arm: (prefix: string) => void;
-          wait: () => Promise<{ domMs: number; paintMs: number }>;
-        };
-      }).__keystrokePaintProbe = {
-        arm(prefix: string) {
-          targetPrefix = prefix;
-          startedAt = 0;
-          pendingResult = null;
-          pendingResolve = null;
-        },
-        wait() {
-          if (pendingResult !== null) {
-            const result = pendingResult;
-            pendingResult = null;
-            return Promise.resolve(result);
-          }
-          check();
-          if (pendingResult !== null) {
-            const result = pendingResult;
-            pendingResult = null;
-            return Promise.resolve(result);
-          }
-          return new Promise<{ domMs: number; paintMs: number }>((resolve) => {
-            pendingResolve = resolve;
-          });
-        },
-      };
-    });
-
     let typedPrefix = "";
-    const measureKeystroke = async (ch: string): Promise<{ domMs: number; paintMs: number }> => {
-      typedPrefix += ch;
-      const expected = typedPrefix;
-      await page.evaluate((prefix) => {
-        (window as unknown as {
-          __keystrokePaintProbe?: { arm: (nextPrefix: string) => void };
-        }).__keystrokePaintProbe?.arm(prefix);
-      }, expected);
-      await page.keyboard.type(ch);
-      return page.evaluate(() => {
-        const probe = (window as unknown as {
-          __keystrokePaintProbe?: { wait: () => Promise<{ domMs: number; paintMs: number }> };
-        }).__keystrokePaintProbe;
-        if (!probe) throw new Error("The keystroke paint probe is missing");
-        return probe.wait();
-      });
-    };
-
     for (let index = 0; index < WARMUP_SAMPLES; index += 1) {
-      await measureKeystroke(String(index));
+      const ch = String(index);
+      typedPrefix += ch;
+      await measureKeystroke(page, typedPrefix, ch);
     }
 
     const paintSamples: number[] = [];
     const domSamples: number[] = [];
     for (let index = 0; index < KEYSTROKE_SAMPLES; index += 1) {
-      const sample = await measureKeystroke(String(index % 10));
+      const ch = String(index % 10);
+      typedPrefix += ch;
+      const sample = await measureKeystroke(page, typedPrefix, ch);
       expect(sample.domMs).toBeGreaterThanOrEqual(0);
       expect(sample.paintMs).toBeGreaterThan(0);
       domSamples.push(sample.domMs);
       paintSamples.push(sample.paintMs);
     }
-    console.log(`AC-R6-05 checkpoint: samplesDone=${(performance.now() - testStart).toFixed(1)}ms`);
 
     const afterState = await readExportInFlight(application, page, exportPath);
     expect(afterState.statusText).toBe("");
-    expect(afterState.mainInFlight).toBe(true);
-    expect(afterState.mainCompleted).toBe(false);
+    expect(afterState.pdfWindow).toEqual({ created: 1, active: 1, closed: 0 });
     expect(afterState.pdfExists).toBe(false);
 
     reportLatency(paintSamples, domSamples);
@@ -314,17 +333,53 @@ test("a 500 KB PDF export keeps keystroke-to-paint latency below one frame", {
       return (await fs.readFile(exportPath).catch(() => Buffer.alloc(0)))
         .subarray(0, 5).toString();
     }, { timeout: 10_000 }).toBe("%PDF-");
+    await expect.poll(() => readPdfWindowState(application)).toEqual({
+      created: 1,
+      active: 0,
+      closed: 1,
+    });
   } finally {
-    const traces = await Promise.race([
-      collectExportTraces(application, page).catch(() => null),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 1_000)),
-    ]);
-    console.log(
-      `AC-R6-05 phases: total=${(performance.now() - testStart).toFixed(1)}ms ` +
-      `renderComplete=${renderCompleteMs.toFixed(1)}ms traces=${JSON.stringify(traces)}`,
-    );
     await closeEditor(application, page);
     await fs.rm(temporaryDirectory, { recursive: true, force: true });
+  }
+});
+
+test("the keystroke-to-paint probe catches a controlled main-thread stall above 16 ms", async () => {
+  const { application, page } = await launchEditor(path.join(repositoryRoot, "test/fixtures/sample.md"));
+  try {
+    const editor = page.getByTestId("editor").locator(".cm-content");
+    await expect(editor).toBeVisible();
+    await installKeystrokePaintProbe(page);
+    await page.evaluate((stallMs) => {
+      document.addEventListener("keydown", (event) => {
+        if (event.key.length !== 1) return;
+        const until = performance.now() + stallMs;
+        while (performance.now() < until) {
+          // Controlled main-thread stall to prove the <16 ms gate rejects slow frames.
+        }
+      }, true);
+    }, CONTROLLED_STALL_MS);
+
+    await editor.click();
+    await page.keyboard.press(DOCUMENT_START);
+
+    let typedPrefix = "";
+    const paintSamples: number[] = [];
+    for (let index = 0; index < CONTROLLED_STALL_SAMPLES; index += 1) {
+      const ch = String(index);
+      typedPrefix += ch;
+      const sample = await measureKeystroke(page, typedPrefix, ch);
+      expect(sample.domMs).toBeGreaterThanOrEqual(16);
+      expect(sample.paintMs).toBeGreaterThanOrEqual(16);
+      paintSamples.push(sample.paintMs);
+    }
+    console.log(
+      `AC-R6-05 controlled stall (>${String(CONTROLLED_STALL_MS)} ms): ` +
+      `n=${String(paintSamples.length)} p95=${percentile95(paintSamples).toFixed(1)} ms`,
+    );
+    expect(percentile95(paintSamples)).toBeGreaterThanOrEqual(16);
+  } finally {
+    await closeEditor(application, page);
   }
 });
 
