@@ -51,9 +51,10 @@ const BLOCK_CLASS = "preview-block";
 const IMG_TAG = /<img\b/i;
 // Blocks are packed into pages, pages into sections, and sections into
 // chapters so content-visibility skips whole regions without hundreds of
-// top-level containment elements slowing down large-document scrolling.
-const PAGE_BLOCK_LIMIT = 20;
-const SECTION_PAGE_LIMIT = 5;
+// top-level containment elements slowing down large-document scrolling, while
+// keeping each unlocked page small enough to lay out inside one frame.
+const PAGE_BLOCK_LIMIT = 4;
+const SECTION_PAGE_LIMIT = 25;
 const CHAPTER_SECTION_LIMIT = 20;
 // Attach chapters live across the initial scroll runway so medium documents
 // and the top of large documents settle before scrolling, then queue deeper

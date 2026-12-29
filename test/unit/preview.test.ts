@@ -1055,10 +1055,10 @@ describe("preview render flow", () => {
     expect(sections.map((section) => section.querySelectorAll(".preview-block").length))
       .toEqual([100, 1]);
     expect(sections.map((section) => section.querySelectorAll(".preview-page").length))
-      .toEqual([5, 1]);
+      .toEqual([25, 1]);
     expect([...sections[0]?.querySelectorAll(".preview-page") ?? []]
       .map((page) => page.querySelectorAll(".preview-block").length))
-      .toEqual(Array.from({ length: 5 }, () => 20));
+      .toEqual(Array.from({ length: 25 }, () => 4));
   });
 
   it("AC-R1-07: ignores a render result from an older document epoch", () => {

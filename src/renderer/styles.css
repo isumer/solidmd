@@ -490,11 +490,12 @@ body.focus-mode #workspace[data-divider-custom="true"] #divider {
    grouped into pages, pages into sections, and sections into chapters:
    content-visibility checks scale with the number of contained elements, so
    one wrapper per block or hundreds of top-level sections make scrolling worse
-   as the document grows. A page holds 20 blocks (2,400px), a section holds 5
-   pages (12,000px), and a chapter holds 20 sections (240,000px). */
+   as the document grows. A page holds 4 blocks (480px) so each viewport unlock
+   fits in one frame budget, a section holds 25 pages (12,000px), and a chapter
+   holds 20 sections (240,000px). */
 .preview-page {
   content-visibility: auto;
-  contain-intrinsic-size: auto 2400px;
+  contain-intrinsic-size: auto 480px;
 }
 
 .preview-section {
