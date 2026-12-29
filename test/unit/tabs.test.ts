@@ -49,6 +49,12 @@ describe("tab modules", () => {
       "file-export-html",
       "file-export-pdf",
       "file-compare-open",
+      "file-merge-open",
+      "view-split",
+      "view-editor",
+      "view-preview",
+      "view-focus-mode",
+      "view-full-screen",
     ]);
   });
 

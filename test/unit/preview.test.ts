@@ -186,6 +186,107 @@ describe("preview render flow", () => {
     vi.unstubAllGlobals();
   });
 
+  it("AC-R4-01: a tab switch caches a pending first screen without displaying it", () => {
+    vi.useFakeTimers();
+    let currentTime = 0;
+    const version = { docId: "beta", epoch: 1, version: 1 };
+    const { worker, preview, documents } = wiring({
+      version,
+      now: () => currentTime,
+      rewriteHtml: (html) => {
+        currentTime += 4;
+        return html;
+      },
+    });
+    send(worker, {
+      id: 1,
+      docId: "beta",
+      epoch: 1,
+      version: 1,
+      ok: true,
+      mode: "replace",
+      blocks: [{ id: "b1", startLine: 0, endLine: 1, html: "<p>beta</p>" }],
+      complete: true,
+    });
+    const betaBlock = blocks(preview)[0];
+    version.docId = "alpha";
+    send(worker, {
+      id: 2,
+      docId: "alpha",
+      epoch: 1,
+      version: 1,
+      ok: true,
+      mode: "replace",
+      blocks: [
+        { id: "a1", startLine: 0, endLine: 1, html: "<p>alpha one</p>" },
+        { id: "a2", startLine: 1, endLine: 2, html: "<p>alpha two</p>" },
+        { id: "a3", startLine: 2, endLine: 3, html: "<p>alpha three</p>" },
+      ],
+      complete: true,
+    });
+    version.docId = "beta";
+    expect(documents.show(version)).toBe(true);
+    vi.runAllTimers();
+
+    expect(preview.textContent).toBe("beta");
+    expect(blocks(preview)[0]?.isSameNode(betaBlock ?? null)).toBe(true);
+    version.docId = "alpha";
+    expect(documents.show(version)).toBe(true);
+    const restored = blocks(preview);
+    expect(restored.map((block) => block.dataset["blockId"]))
+      .toEqual(["a1", "a2", "a3"]);
+    expect(worker.postMessage).not.toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+  it("AC-R4-01: a cached first screen leaves the shown preview's status alone", () => {
+    vi.useFakeTimers();
+    let currentTime = 0;
+    const version = { docId: "beta", epoch: 1, version: 1 };
+    const { worker, preview, documents, showStatus, showError } = wiring({
+      version,
+      now: () => currentTime,
+      rewriteHtml: (html) => {
+        currentTime += 4;
+        return html;
+      },
+    });
+    send(worker, {
+      id: 1,
+      docId: "beta",
+      epoch: 1,
+      version: 1,
+      ok: true,
+      mode: "replace",
+      blocks: [{ id: "b1", startLine: 0, endLine: 1, html: "<p>beta</p>" }],
+      complete: true,
+    });
+    version.docId = "alpha";
+    send(worker, {
+      id: 2,
+      docId: "alpha",
+      epoch: 1,
+      version: 1,
+      ok: true,
+      mode: "replace",
+      blocks: [
+        { id: "a1", startLine: 0, endLine: 1, html: "<p>alpha one</p>" },
+        { id: "a2", startLine: 1, endLine: 2, html: "<p>alpha two</p>" },
+      ],
+      complete: true,
+    });
+    version.docId = "beta";
+    expect(documents.show(version)).toBe(true);
+    const statusCalls = showStatus.mock.calls.length;
+    const errorCalls = showError.mock.calls.length;
+    vi.runAllTimers();
+
+    expect(showStatus).toHaveBeenCalledTimes(statusCalls);
+    expect(showError).toHaveBeenCalledTimes(errorCalls);
+    expect(preview.textContent).toBe("beta");
+    vi.useRealTimers();
+  });
+
   it("AC-PERF-10: a large preview keeps the time budget and acknowledges once", () => {
     vi.useFakeTimers();
     const frames: FrameRequestCallback[] = [];
@@ -378,7 +479,7 @@ describe("preview render flow", () => {
     vi.useRealTimers();
   });
 
-  it("AC-PERF-10: drops a pending append when the document changes", () => {
+  it("AC-R4-01 AC-PERF-10: a stale fill is not cached after a document change", () => {
     vi.useFakeTimers();
     const version = { docId: "doc", epoch: 1, version: 1 };
     let currentTime = 0;
@@ -559,6 +660,121 @@ describe("preview render flow", () => {
       "preview-apply-end",
     ]);
     clearMarks.mockRestore();
+  });
+
+  it("AC-PERF-11: marks each first-preview main-thread phase", () => {
+    const mark = vi.spyOn(performance, "mark");
+    const { worker } = wiring();
+
+    send(worker, {
+      id: 1,
+      docId: "doc",
+      epoch: 1,
+      version: 1,
+      ok: true,
+      mode: "replace",
+      blocks: [{ id: "b1", startLine: 0, endLine: 1, html: "<p>one</p>" }],
+      complete: true,
+    });
+
+    expect(mark.mock.calls.map(([name]) => name)).toEqual([
+      "preview-apply-start",
+      "preview-sanitize-start",
+      "preview-sanitize-end",
+      "preview-rewrite-start",
+      "preview-rewrite-end",
+      "preview-dom-start",
+      "preview-dom-end",
+      "preview-apply-end",
+    ]);
+    mark.mockRestore();
+  });
+
+  it("AC-PERF-11: marks only the first block of a replace", () => {
+    const mark = vi.spyOn(performance, "mark");
+    const { worker } = wiring();
+
+    send(worker, {
+      id: 1,
+      docId: "doc",
+      epoch: 1,
+      version: 1,
+      ok: true,
+      mode: "replace",
+      blocks: [
+        { id: "b1", startLine: 0, endLine: 1, html: "<p>one</p>" },
+        { id: "b2", startLine: 1, endLine: 2, html: "<p>two</p>" },
+      ],
+      complete: true,
+    });
+
+    expect(mark.mock.calls.map(([name]) => name)).toEqual([
+      "preview-apply-start",
+      "preview-sanitize-start",
+      "preview-sanitize-end",
+      "preview-rewrite-start",
+      "preview-rewrite-end",
+      "preview-dom-start",
+      "preview-dom-end",
+      "preview-apply-end",
+    ]);
+    mark.mockRestore();
+  });
+
+  it("AC-PERF-11: clears each previous first-preview phase mark", () => {
+    const clearMarks = vi.spyOn(performance, "clearMarks");
+    const { worker } = wiring();
+
+    send(worker, {
+      id: 1,
+      docId: "doc",
+      epoch: 1,
+      version: 1,
+      ok: true,
+      mode: "replace",
+      blocks: [{ id: "b1", startLine: 0, endLine: 1, html: "<p>one</p>" }],
+      complete: true,
+    });
+
+    expect(clearMarks.mock.calls.map(([name]) => name)).toEqual([
+      "preview-apply-start",
+      "preview-apply-end",
+      "preview-sanitize-start",
+      "preview-sanitize-end",
+      "preview-rewrite-start",
+      "preview-rewrite-end",
+      "preview-dom-start",
+      "preview-dom-end",
+    ]);
+    clearMarks.mockRestore();
+  });
+
+  it("AC-PERF-11: an empty replace does not mark a later patch as first preview", () => {
+    const mark = vi.spyOn(performance, "mark");
+    const { worker } = wiring();
+
+    send(worker, {
+      id: 1, docId: "doc", epoch: 1, version: 1, ok: true,
+      mode: "replace", blocks: [], complete: true,
+    });
+    send(worker, {
+      id: 2, docId: "doc", epoch: 1, version: 1, ok: true,
+      mode: "patch",
+      blocks: [{
+        block: { id: "b1", startLine: 0, endLine: 1, html: "<p>one</p>" },
+        after: null,
+      }],
+      removed: [],
+      complete: true,
+    });
+
+    expect(mark.mock.calls.map(([name]) => name)).toEqual([
+      "preview-apply-start",
+      "preview-apply-end",
+      "preview-apply-start",
+      "preview-apply-end",
+    ]);
+    mark.mockRestore();
   });
 
   it("AC-PERF-10: samples one append timing in every 64 batches", () => {
@@ -896,6 +1112,37 @@ describe("preview render flow", () => {
     expect(blocks(preview)[2]?.textContent).toBe("three edited");
     expect(blocks(preview)[0]?.textContent).toBe("one");
     expect(blocks(preview)[1]?.textContent).toBe("two");
+  });
+
+  it("AC-PERF-08: updates a generated text element without replacing it", () => {
+    const { worker, preview } = wiring();
+    send(worker, {
+      id: 1, docId: "doc", epoch: 1, version: 1, ok: true,
+      mode: "replace",
+      blocks: [{
+        id: "b1", startLine: 4, endLine: 5,
+        html: '<p data-line="4">before</p>\n',
+      }],
+      complete: true,
+    });
+    const paragraph = preview.querySelector("p");
+
+    send(worker, {
+      id: 2, docId: "doc", epoch: 1, version: 1, ok: true,
+      mode: "patch",
+      blocks: [{
+        block: {
+          id: "b1", startLine: 4, endLine: 5,
+          html: '<p data-line="4">after</p>\n',
+        },
+        after: null,
+      }],
+      removed: [],
+      complete: true,
+    });
+
+    expect(preview.querySelector("p")).toBe(paragraph);
+    expect(paragraph?.textContent).toBe("after");
   });
 
   it("AC-R1-09: inserts a new block after its anchor and removes deleted blocks", () => {

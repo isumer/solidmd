@@ -43,6 +43,7 @@ import { registerMenuIpcHandler } from "./ipc/menu";
 import { registerSessionIpcHandler } from "./ipc/session";
 import { registerSettingsIpcHandler } from "./ipc/settings";
 import { registerWorkspaceIpcHandlers } from "./ipc/workspace";
+import { registerWindowIpcHandler } from "./ipc/window";
 import { DocumentGrantService } from "./services/documentGrants";
 import { FileDialogs } from "./services/fileDialogs";
 import { ExportService } from "./export/service";
@@ -205,6 +206,7 @@ registerLinkIpcHandler();
 registerOpenRequestIpcHandler(openRequests);
 registerMenuIpcHandler(menuContributions);
 registerWorkspaceIpcHandlers(workspaceService);
+registerWindowIpcHandler();
 const applicationEvents = registerApplicationEvents(
   createApplicationWindow,
   logProcessEvent,

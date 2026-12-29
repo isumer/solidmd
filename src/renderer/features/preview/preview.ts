@@ -49,7 +49,16 @@ const PAGE_BLOCK_LIMIT = 20;
 const SECTION_PAGE_LIMIT = 5;
 const APPEND_TASK_BUDGET_MS = 4;
 const APPEND_MEASURE_INTERVAL = 64;
+const PREVIEW_PHASE_MARKS = [
+  "preview-sanitize-start",
+  "preview-sanitize-end",
+  "preview-rewrite-start",
+  "preview-rewrite-end",
+  "preview-dom-start",
+  "preview-dom-end",
+] as const;
 let appendMeasureCount = 0;
+let measureNextPreviewBlock = false;
 // Worker fills have at most eight blocks; only the larger initial batch is
 // frame-paced.
 const APPEND_FRAME_BLOCK_THRESHOLD = 8;
@@ -98,6 +107,24 @@ function createBlock(
   return element;
 }
 
+function updateSingleTextElement(element: HTMLDivElement, html: string): boolean {
+  const match = /^<(h[1-6]|p) data-line="(\d+)">([^<]*)<\/\1>\n$/.exec(html);
+  const current = element.firstElementChild;
+  if (match === null || current === null || element.childElementCount !== 1 ||
+    current.localName !== match[1] || current.getAttribute("data-line") !== match[2] ||
+    current.getAttributeNames().length !== 1 || current.childElementCount !== 0) {
+    return false;
+  }
+  current.innerHTML = match[3] ?? "";
+  return true;
+}
+
+function updateBlockHtml(element: HTMLDivElement, html: string): void {
+  if (!updateSingleTextElement(element, html)) {
+    element.innerHTML = html;
+  }
+}
+
 function updateBlock(
   element: HTMLDivElement,
   block: RenderBlock,
@@ -108,10 +135,27 @@ function updateBlock(
   element.dataset["line"] = String(block.startLine);
   element.dataset["version"] = String(version);
   recordShiftTable(element, wiring.preview, shifts);
-  const html = wiring.rewriteHtml(sanitizeRenderedHtml(block.html));
-  element.innerHTML = html;
+  const measurePhases = measureNextPreviewBlock;
+  measureNextPreviewBlock = false;
+  if (measurePhases) {
+    performance.mark("preview-sanitize-start");
+  }
+  const sanitized = sanitizeRenderedHtml(block.html);
+  if (measurePhases) {
+    performance.mark("preview-sanitize-end");
+    performance.mark("preview-rewrite-start");
+  }
+  const rewritten = wiring.rewriteHtml(sanitized);
+  if (measurePhases) {
+    performance.mark("preview-rewrite-end");
+    performance.mark("preview-dom-start");
+  }
+  updateBlockHtml(element, rewritten);
+  if (measurePhases) {
+    performance.mark("preview-dom-end");
+  }
   document.dispatchEvent(new CustomEvent("solidmd:preview-block-html", {
-    detail: { element, html },
+    detail: { element, html: rewritten },
   }));
 }
 
@@ -157,6 +201,9 @@ function replaceBlocks(
   elements.clear();
   wiring.preview.replaceChildren();
   resetLayout(layout);
+  // Record only the first block. Per-block marks would add work to large fills.
+  for (const mark of PREVIEW_PHASE_MARKS) performance.clearMarks(mark);
+  measureNextPreviewBlock = blocks.length > 0;
   return appendBlocks(blocks, version, shifts, wiring, elements, layout, budget);
 }
 
@@ -416,12 +463,22 @@ export function wireRenderWorker(
   const applyAccepted = (
     response: RenderResult,
     requestFill: boolean,
+    display: boolean = true,
   ): AppliedRenderResult => {
     performance.clearMarks("preview-apply-start");
     performance.clearMarks("preview-apply-end");
     performance.mark("preview-apply-start");
     const documentPreview = previews.getOrCreate(response.docId, response.epoch);
-    const documentWiring = { ...wiring, preview: documentPreview.container };
+    // A response for a document that is not shown must not touch the status
+    // line or the error banner the shown document owns.
+    const documentWiring = display
+      ? { ...wiring, preview: documentPreview.container }
+      : {
+        ...wiring,
+        preview: documentPreview.container,
+        showStatus: () => undefined,
+        showError: () => undefined,
+      };
     const applied = applyRenderResult(
       response,
       documentPreview.shifts,
@@ -433,12 +490,14 @@ export function wireRenderWorker(
     performance.mark("preview-apply-end");
     if (applied.accepted && response.ok) {
       documentPreview.version = response.version;
-      previews.display(documentPreview);
-      shown = {
-        docId: response.docId,
-        epoch: response.epoch,
-        version: response.version,
-      };
+      if (display) {
+        previews.display(documentPreview);
+        shown = {
+          docId: response.docId,
+          epoch: response.epoch,
+          version: response.version,
+        };
+      }
       if (requestFill && response.mode === "append" &&
         applied.appliedBlockCount === response.blocks.length) {
         requestNextFill(
@@ -462,10 +521,14 @@ export function wireRenderWorker(
     const current = wiring.currentVersion();
     if (pending.response.docId !== current.docId ||
       pending.response.epoch !== current.epoch) {
-      scheduleQueuedResponse();
-      return;
+      if (pending.requestFill) {
+        scheduleQueuedResponse();
+        return;
+      }
     }
-    const applied = applyAccepted(pending.response, pending.requestFill);
+    const display = pending.response.docId === current.docId &&
+      pending.response.epoch === current.epoch;
+    const applied = applyAccepted(pending.response, pending.requestFill, display);
     if (!applied.accepted) {
       scheduleQueuedResponse();
       return;
@@ -491,16 +554,20 @@ export function wireRenderWorker(
   function handleResponse(response: RenderResponse): void {
     const current = wiring.currentVersion();
     if ("op" in response) {
-      if (response.op === "resync" &&
-        response.docId === current.docId && response.epoch === current.epoch) {
-        wiring.onResync(response);
+      if (response.op === "resync") {
+        if (response.docId === current.docId && response.epoch === current.epoch) {
+          wiring.onResync(response);
+        }
+        wiring.scheduler.discardResult(response.id);
       }
       return;
     }
     if (response.docId !== current.docId || response.epoch !== current.epoch) {
+      wiring.scheduler.discardResult(response.id);
       return;
     }
     if (response.version > current.version) {
+      wiring.scheduler.discardResult(response.id);
       return;
     }
     if (shown !== null && shown.docId === response.docId &&
