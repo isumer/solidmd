@@ -55,6 +55,11 @@ const IMG_TAG = /<img\b/i;
 // one wrapper per block makes scrolling slower as the document gets larger.
 const PAGE_BLOCK_LIMIT = 20;
 const SECTION_PAGE_LIMIT = 5;
+// Attach completed sections individually across the initial scroll runway so
+// medium documents and the top of large documents settle before scrolling, then
+// batch deeper off-screen sections to avoid hundreds of layout passes.
+const INCREMENTAL_SECTION_BLOCK_LIMIT = 3_000;
+const PENDING_SECTION_FLUSH_LIMIT = 20;
 // Sanitise up to 16 eligible blocks per DOMPurify document so large fills avoid
 // allocating tens of thousands of throwaway HTML documents while keeping each
 // main-thread slice bounded.
@@ -113,12 +118,16 @@ function placeBlock(
   wiring: RenderWorkerWiring,
   layout: BlockLayout,
   deferSectionAttach = false,
+  sectionFlushLimit = 1,
 ): boolean {
   let flushed = false;
   if (layout.page === null || layout.blocksInPage >= PAGE_BLOCK_LIMIT) {
     if (layout.section === null || layout.pagesInSection >= SECTION_PAGE_LIMIT) {
       if (deferSectionAttach) {
         queueDetachedSection(wiring.preview, layout);
+        if (layout.pendingSections.length >= sectionFlushLimit) {
+          flushed = flushPendingSections(wiring.preview, layout, false);
+        }
       } else {
         flushed = flushPendingSections(wiring.preview, layout, true);
       }
@@ -143,6 +152,9 @@ function placeBlock(
     layout.blocksInPage >= PAGE_BLOCK_LIMIT) {
     if (deferSectionAttach) {
       queueDetachedSection(wiring.preview, layout);
+      if (layout.pendingSections.length >= sectionFlushLimit) {
+        flushed = flushPendingSections(wiring.preview, layout, false) || flushed;
+      }
     } else {
       flushed = flushPendingSections(wiring.preview, layout, true) || flushed;
     }
@@ -310,7 +322,10 @@ function appendBlocks(
           element = createBlock(block, version, shifts, wiring);
         }
         elements.set(block.id, element);
-        if (placeBlock(element, wiring, layout, deferSectionAttach)) {
+        const sectionFlushLimit = elements.size > INCREMENTAL_SECTION_BLOCK_LIMIT
+          ? PENDING_SECTION_FLUSH_LIMIT
+          : 1;
+        if (placeBlock(element, wiring, layout, deferSectionAttach, sectionFlushLimit)) {
           flushedSections = true;
         }
         appendedBlockCount += 1;
@@ -324,7 +339,10 @@ function appendBlocks(
     for (const block of blocks) {
       const element = createBlock(block, version, shifts, wiring);
       elements.set(block.id, element);
-      if (placeBlock(element, wiring, layout, deferSectionAttach)) {
+      const sectionFlushLimit = elements.size > INCREMENTAL_SECTION_BLOCK_LIMIT
+        ? PENDING_SECTION_FLUSH_LIMIT
+        : 1;
+      if (placeBlock(element, wiring, layout, deferSectionAttach, sectionFlushLimit)) {
         flushedSections = true;
       }
       appendedBlockCount += 1;
@@ -732,30 +750,35 @@ export function wireRenderWorker(
         const completedVersion = response.version;
         const completion = { docId: completedDocId, frame: 0, timer: 0 };
         pendingComplete = completion;
-        // Let Blink commit layout for the final flushed sections before
-        // signaling renderComplete to callers that start scrolling right away.
+        // Let Blink commit layout and content-visibility locks across two
+        // frames for the final flushed sections before signaling renderComplete.
         completion.frame = requestAnimationFrame(() => {
           if (pendingComplete !== completion) {
             return;
           }
-          completion.frame = 0;
-          completion.timer = window.setTimeout(() => {
+          completion.frame = requestAnimationFrame(() => {
             if (pendingComplete !== completion) {
               return;
             }
-            pendingComplete = null;
-            if (completedPreview.epoch !== completedEpoch ||
-              completedPreview.version !== completedVersion) {
-              return;
-            }
-            completedPreview.container.dataset["renderComplete"] = "true";
-            if (shown !== null &&
-              shown.docId === completedDocId &&
-              shown.epoch === completedEpoch &&
-              shown.version === completedVersion) {
-              previews.display(completedPreview);
-            }
-          }, 0);
+            completion.frame = 0;
+            completion.timer = window.setTimeout(() => {
+              if (pendingComplete !== completion) {
+                return;
+              }
+              pendingComplete = null;
+              if (completedPreview.epoch !== completedEpoch ||
+                completedPreview.version !== completedVersion) {
+                return;
+              }
+              completedPreview.container.dataset["renderComplete"] = "true";
+              if (shown !== null &&
+                shown.docId === completedDocId &&
+                shown.epoch === completedEpoch &&
+                shown.version === completedVersion) {
+                previews.display(completedPreview);
+              }
+            }, 0);
+          });
         });
       }
       if (requestFill && response.mode === "append" &&

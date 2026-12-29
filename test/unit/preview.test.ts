@@ -425,18 +425,18 @@ describe("preview render flow", () => {
     });
     const documentPreview = documents.getOrCreate("doc", 1);
     const existing = document.createElement("div");
-    for (let index = 0; index < 513; index += 1) {
+    for (let index = 0; index < 3_001; index += 1) {
       documentPreview.elements.set(`existing-${String(index)}`, existing);
     }
     const batch = Array.from({ length: 100 }, (_, index) => ({
       id: `sec-${String(index)}`,
-      startLine: 513 + index,
-      endLine: 514 + index,
+      startLine: 3_001 + index,
+      endLine: 3_002 + index,
       html: index === 0
-        ? '<h1 data-line="513">Heading</h1>\n'
+        ? '<h1 data-line="3001">Heading</h1>\n'
         : index === 1
-          ? '<p data-line="514"><img src="pic.png" onerror="bad()"></p>\n'
-          : `<p data-line="${String(513 + index)}"><code>code</code></p>\n`,
+          ? '<p data-line="3002"><img src="pic.png" onerror="bad()"></p>\n'
+          : `<p data-line="${String(3_001 + index)}"><code>code</code></p>\n`,
     }));
 
     send(worker, {
@@ -472,6 +472,8 @@ describe("preview render flow", () => {
     expect(documentPreview.layout.pendingSections).toHaveLength(0);
     expect(preview.dataset["renderComplete"]).toBe("false");
     frames.splice(0).forEach((frame) => frame(16));
+    expect(preview.dataset["renderComplete"]).toBe("false");
+    frames.splice(0).forEach((frame) => frame(32));
     vi.runOnlyPendingTimers();
     expect(preview.dataset["renderComplete"]).toBe("true");
     expect(preview.querySelector("img")?.getAttribute("src")).toBe("doc-asset://1/grant/pic.png");
