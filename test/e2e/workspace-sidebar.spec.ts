@@ -264,39 +264,44 @@ test("CmdOrCtrl+B persists the closed sidebar across a restart", {
   )).toBe("true");
   await first.page.keyboard.press(`${PRIMARY_MODIFIER}+b`);
   await expect(first.page.getByRole("complementary", { name: "Workspace" })).toBeHidden();
-  const samples = await first.page.evaluate((useMeta) => {
-    const sidebar = document.querySelector<HTMLElement>("#workspace-sidebar");
-    const durations: number[] = [];
-    let toggles = 0;
-    for (let index = 0; index < 30; index += 1) {
-      const before = sidebar?.hidden;
-      const started = performance.now();
-      document.dispatchEvent(new KeyboardEvent("keydown", {
-        bubbles: true,
-        code: "KeyB",
-        key: "b",
-        ctrlKey: !useMeta,
-        metaKey: useMeta,
-      }));
-      durations.push(sidebar ? performance.now() - started : Number.POSITIVE_INFINITY);
-      if (sidebar && sidebar.hidden !== before) toggles += 1;
-    }
-    return { durations, toggles };
-  }, process.platform === "darwin");
-  console.log(`AC-R11-06 toggle p95 ${percentile95(samples.durations).toFixed(1)} ms`);
-  expect(samples.durations).toHaveLength(30);
-  expect(samples.toggles).toBe(30);
-  expect(percentile95(samples.durations)).toBeLessThan(50);
-  await expect(first.page.getByRole("complementary", { name: "Workspace" })).toBeHidden();
-  await expect.poll(async () => fs.readFile(
-    path.join(first.userDataDir, "settings.json"),
-    "utf8",
-  ).catch(() => "")).toContain('"workspaceSidebarOpen": false');
+  // Verify the single persisted toggle before the timing loop queues alternating writes.
+  const settingsPath = path.join(first.userDataDir, "settings.json");
+  const readSidebarPreference = async (): Promise<unknown> => {
+    const settings = JSON.parse(await fs.readFile(settingsPath, "utf8")) as Record<string, unknown>;
+    return settings["workspaceSidebarOpen"];
+  };
+  await expect.poll(() => readSidebarPreference().catch(() => undefined)).toBe(false);
   await first.application.close();
+  expect(await readSidebarPreference()).toBe(false);
 
   const second = await launchEditor(undefined, first.userDataDir);
   try {
-    await expect(second.page.getByRole("complementary", { name: "Workspace" })).toBeHidden();
+    const sidebar = second.page.getByRole("complementary", { name: "Workspace" });
+    await expect(sidebar).toBeHidden();
+    const samples = await second.page.evaluate((useMeta) => {
+      const sidebar = document.querySelector<HTMLElement>("#workspace-sidebar");
+      const durations: number[] = [];
+      let toggles = 0;
+      for (let index = 0; index < 30; index += 1) {
+        const before = sidebar?.hidden;
+        const started = performance.now();
+        document.dispatchEvent(new KeyboardEvent("keydown", {
+          bubbles: true,
+          code: "KeyB",
+          key: "b",
+          ctrlKey: !useMeta,
+          metaKey: useMeta,
+        }));
+        durations.push(sidebar ? performance.now() - started : Number.POSITIVE_INFINITY);
+        if (sidebar && sidebar.hidden !== before) toggles += 1;
+      }
+      return { durations, toggles };
+    }, process.platform === "darwin");
+    console.log(`AC-R11-06 toggle p95 ${percentile95(samples.durations).toFixed(1)} ms`);
+    expect(samples.durations).toHaveLength(30);
+    expect(samples.toggles).toBe(30);
+    expect(percentile95(samples.durations)).toBeLessThan(50);
+    await expect(sidebar).toBeHidden();
   } finally {
     await closeEditor(second.application, second.page);
   }
@@ -395,7 +400,7 @@ test("a permission failure names the entry and keeps disk and tree state", {
   const target = path.join(root, "renamed.md");
   await fs.writeFile(source, "protected");
   const { application, page } = await launchEditor();
-  let restore = async (): Promise<void> => undefined;
+  let restore: (() => Promise<void>) | undefined;
   try {
     await openWorkspace(application, page, root);
     const tree = page.getByTestId("workspace-tree");
@@ -412,10 +417,13 @@ test("a permission failure names the entry and keeps disk and tree state", {
     );
     await expect(tree.getByRole("button", { name: "protected.md" })).toBeVisible();
     await expect(tree.getByRole("button", { name: "renamed.md" })).toHaveCount(0);
+    // The inherited Windows deny rule may also block the test from reopening the file.
+    await restore();
+    restore = undefined;
     await expect(fs.readFile(source, "utf8")).resolves.toBe("protected");
     await expect(fs.stat(target)).rejects.toMatchObject({ code: "ENOENT" });
   } finally {
-    await restore();
+    await restore?.();
     await closeEditor(application, page);
     await fs.rm(root, { recursive: true, force: true });
   }
