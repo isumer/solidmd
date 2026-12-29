@@ -158,6 +158,7 @@ describe("font size", () => {
 describe("appearance controller", () => {
   it("applies the theme, backgrounds and font size from loaded settings", async () => {
     const save = vi.fn(async (): Promise<Result<void>> => ({ ok: true, value: undefined }));
+    const applyEditorTextColour = vi.fn();
     const controller = createAppearanceController({
       load: async () => ({
         ok: true,
@@ -168,7 +169,7 @@ describe("appearance controller", () => {
         }),
       }),
       save,
-    });
+    }, applyEditorTextColour);
 
     await controller.load();
 
@@ -177,6 +178,7 @@ describe("appearance controller", () => {
       .toBe("16px");
     expect(document.documentElement.style.getPropertyValue("--editor-background"))
       .toBe("#123456");
+    expect(applyEditorTextColour).toHaveBeenCalledWith("#ffffff");
   });
 
   it("reports a failed font-size save", async () => {

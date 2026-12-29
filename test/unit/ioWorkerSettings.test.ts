@@ -74,6 +74,12 @@ describe("SettingsStore (io-worker)", () => {
     await expect(fs.readFile(filePath, "utf8")).resolves.toBe(corrupt);
   });
 
+  it("propagates a read error when the settings path is a directory", async () => {
+    const store = new SettingsStore();
+
+    await expect(store.read(testDirectory)).rejects.toThrow();
+  });
+
   it("writes settings atomically", async () => {
     const filePath = path.join(testDirectory, "settings.json");
     const store = new SettingsStore();
