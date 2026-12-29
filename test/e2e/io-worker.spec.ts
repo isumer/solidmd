@@ -10,6 +10,7 @@ import {
   dialogCallCount,
   fixturePath,
   launchEditor,
+  type LaunchEditorTimings,
   readTextOrNull,
   stubOpenDialog,
   stubSaveDialog,
@@ -105,33 +106,68 @@ if (process.platform !== "win32") {
   });
 }
 
+function formatLoad(values: number[]): string {
+  return values.map((value) => value.toFixed(2)).join(",");
+}
+
+function formatOffsetMs(at: number | undefined, origin: number): string {
+  return at === undefined ? "n/a" : (at - origin).toFixed(3);
+}
+
 test("an argv file is editable within the cold-start budget", {
   tag: "@AC-PERF-03",
   annotation: { type: "AC-PERF-03" },
 }, async () => {
-  const startedAt = performance.now();
-  const { application, page } = await launchEditor(fixturePath);
-  const launchReturnedAt = performance.now();
-  try {
-    const editor = page.getByTestId("editor").locator(".cm-content");
-    await expect(editor).toContainText("Sample document");
-    const fixtureTextObservedAt = performance.now();
-    await editor.click();
-    await page.keyboard.press("Control+End");
-    await page.keyboard.type(" cold-start-ready");
-    await expect(editor).toContainText("cold-start-ready");
-    const totalMs = performance.now() - startedAt;
+  const loadBefore = os.loadavg();
+  const launchTimings: LaunchEditorTimings = {};
+  let launchReturnedAt: number | undefined;
+  let fixtureTextObservedAt: number | undefined;
+  let editorClickedAt: number | undefined;
+  let documentEndPressedAt: number | undefined;
+  let typedAt: number | undefined;
+  let writtenTextObservedAt: number | undefined;
+  let loadAfter: number[] | undefined;
 
-    console.log(
-      `[AC-PERF-03] platform=${process.platform} cores=${String(os.cpus().length)} `
-      + `load=${os.loadavg().map((value) => value.toFixed(2)).join(",")} `
-      + `launchReturnedMs=${(launchReturnedAt - startedAt).toFixed(3)} `
-      + `fixtureTextObservedMs=${(fixtureTextObservedAt - startedAt).toFixed(3)} `
-      + `writtenTextObservedMs=${totalMs.toFixed(3)}`,
-    );
+  const startedAt = performance.now();
+  let launched: Awaited<ReturnType<typeof launchEditor>> | undefined;
+  try {
+    launched = await launchEditor(fixturePath, { timings: launchTimings });
+    launchReturnedAt = performance.now();
+    const editor = launched.page.getByTestId("editor").locator(".cm-content");
+    await expect(editor).toContainText("Sample document");
+    fixtureTextObservedAt = performance.now();
+    await editor.click();
+    editorClickedAt = performance.now();
+    await launched.page.keyboard.press("Control+End");
+    documentEndPressedAt = performance.now();
+    await launched.page.keyboard.type(" cold-start-ready");
+    typedAt = performance.now();
+    await expect(editor).toContainText("cold-start-ready");
+    writtenTextObservedAt = performance.now();
+    const totalMs = writtenTextObservedAt - startedAt;
+    loadAfter = os.loadavg();
 
     expect(totalMs).toBeLessThan(2_000);
   } finally {
-    await closeEditor(application, page);
+    const afterLoad = loadAfter ?? os.loadavg();
+    console.log(
+      `[AC-PERF-03] platform=${process.platform} cores=${String(os.cpus().length)} `
+      + `loadBefore=${formatLoad(loadBefore)} `
+      + `loadAfter=${formatLoad(afterLoad)} `
+      + `profileReadyMs=${formatOffsetMs(launchTimings.profileReadyAt, startedAt)} `
+      + `electronLaunchedMs=${formatOffsetMs(launchTimings.electronLaunchedAt, startedAt)} `
+      + `firstWindowMs=${formatOffsetMs(launchTimings.firstWindowAt, startedAt)} `
+      + `argvTitleStartMs=${formatOffsetMs(launchTimings.argvTitleStartAt, startedAt)} `
+      + `argvTitleDoneMs=${formatOffsetMs(launchTimings.argvTitleDoneAt, startedAt)} `
+      + `launchReturnedMs=${formatOffsetMs(launchReturnedAt, startedAt)} `
+      + `fixtureTextObservedMs=${formatOffsetMs(fixtureTextObservedAt, startedAt)} `
+      + `clickMs=${formatOffsetMs(editorClickedAt, startedAt)} `
+      + `keyMs=${formatOffsetMs(documentEndPressedAt, startedAt)} `
+      + `typeMs=${formatOffsetMs(typedAt, startedAt)} `
+      + `writtenTextObservedMs=${formatOffsetMs(writtenTextObservedAt, startedAt)}`,
+    );
+    if (launched) {
+      await closeEditor(launched.application, launched.page);
+    }
   }
 });

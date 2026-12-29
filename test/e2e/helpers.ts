@@ -48,12 +48,22 @@ function prewarmElectronBinary(): void {
 }
 prewarmElectronBinary();
 
+export interface LaunchEditorTimings {
+  profileReadyAt?: number;
+  electronLaunchedAt?: number;
+  firstWindowAt?: number;
+  argvTitleStartAt?: number;
+  argvTitleDoneAt?: number;
+}
+
 export interface LaunchEditorOptions {
   // Runs after the first window exists and before the argv document is applied.
   // userDataDir is the profile launchEditor created and must remove on failure.
   onPage?: (editor: LaunchedEditor) => void;
   // Test-only override; the real bound is ARGV_TITLE_TIMEOUT_MS.
   titleTimeoutMs?: number;
+  // Optional host monotonic timestamps collected during launch.
+  timings?: LaunchEditorTimings;
 }
 
 // Bound by the 15_000 ms test timeout (the 2_000 ms expect timeout is separate):
@@ -130,9 +140,13 @@ export async function launchEditor(
   const userDataDir = typeof optionsOrUserDataDir === "string"
     ? optionsOrUserDataDir
     : undefined;
+  const timings = options.timings;
   // A unique profile per launch keeps session.json and Chromium state out of
   // other tests; a second launch for session restore passes the same path.
   const profileDirectory = userDataDir ?? await createUserDataDirectory();
+  if (timings) {
+    timings.profileReadyAt = performance.now();
+  }
   let application: ElectronApplication;
   try {
     application = await electron.launch({
@@ -144,12 +158,18 @@ export async function launchEditor(
       cwd: repositoryRoot,
       env: launchEnvironment(),
     });
+    if (timings) {
+      timings.electronLaunchedAt = performance.now();
+    }
   } catch (error) {
     await removeProfileDirectory(profileDirectory);
     throw error;
   }
   try {
     const page = await application.firstWindow();
+    if (timings) {
+      timings.firstWindowAt = performance.now();
+    }
     const configuredCpuThrottle = process.env["MDEDITOR_CPU_THROTTLE"];
     if (configuredCpuThrottle !== undefined) {
       await applyCpuThrottle(page, configuredCpuThrottle);
@@ -157,11 +177,17 @@ export async function launchEditor(
     // Runs before the argv document is applied, so startup traffic is observable.
     options.onPage?.({ application, page, userDataDir: profileDirectory });
     if (filePath) {
+      if (timings) {
+        timings.argvTitleStartAt = performance.now();
+      }
       await waitForArgvDocument(
         page,
         filePath,
         options.titleTimeoutMs ?? ARGV_TITLE_TIMEOUT_MS,
       );
+      if (timings) {
+        timings.argvTitleDoneAt = performance.now();
+      }
     }
     return { application, page, userDataDir: profileDirectory };
   } catch (error) {
