@@ -21,6 +21,7 @@ export interface BackgroundSettingsDependencies {
   load(): Promise<Result<SettingsReadResponse>>;
   save(settings: SettingsWriteRequest): Promise<Result<SettingsWriteResponse>>;
   reportError(message: string): void;
+  applyEditorTextColour?(colour: string): void;
 }
 
 export interface BackgroundSettingsController {
@@ -98,10 +99,11 @@ class Controller implements BackgroundSettingsController {
     } else {
       document.documentElement.dataset["theme"] = theme;
     }
-    applyBackgrounds({
+    const editorText = applyBackgrounds({
       editor: this.settings.editor.background,
       preview: this.settings.preview.background,
     }, theme);
+    this.dependencies.applyEditorTextColour?.(editorText);
     this.dialog?.update(this.settings, theme);
   }
 

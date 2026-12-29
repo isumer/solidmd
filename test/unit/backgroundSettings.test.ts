@@ -84,10 +84,12 @@ describe("background settings", () => {
 
   it("AC-R7-01: applies separate colours at once and saves both", async () => {
     const save = vi.fn(async () => ({ ok: true as const, value: undefined }));
+    const applyEditorTextColour = vi.fn();
     controller = createBackgroundSettingsController({
       load: async () => ({ ok: true, value: settings("light", null, null) }),
       save,
       reportError: vi.fn(),
+      applyEditorTextColour,
     });
 
     await controller.start();
@@ -101,6 +103,7 @@ describe("background settings", () => {
       .toBe("#123456");
     expect(document.documentElement.style.getPropertyValue("--preview-background"))
       .toBe("#abcdef");
+    expect(applyEditorTextColour).toHaveBeenLastCalledWith("#ffffff");
     await vi.waitFor(() => expect(save).toHaveBeenLastCalledWith(
       expect.objectContaining({
         editor: expect.objectContaining({ background: "#123456" }),
