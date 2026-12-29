@@ -3,10 +3,13 @@ import type { ReplicatedVersion } from "../../core/replication";
 export type BlockElements = Map<string, HTMLDivElement>;
 
 export interface BlockLayout {
+  chapter: HTMLDivElement | null;
   section: HTMLDivElement | null;
   page: HTMLDivElement | null;
   blocksInPage: number;
   pagesInSection: number;
+  sectionsInChapter: number;
+  pendingChapters: HTMLDivElement[];
 }
 
 export interface LineShiftRecord {
@@ -67,10 +70,13 @@ export function blockLine(element: HTMLElement): number {
 }
 
 export function resetLayout(layout: BlockLayout): void {
+  layout.chapter = null;
   layout.section = null;
   layout.page = null;
   layout.blocksInPage = 0;
   layout.pagesInSection = 0;
+  layout.sectionsInChapter = 0;
+  layout.pendingChapters.length = 0;
 }
 
 function createDocumentPreview(epoch: number): DocumentPreview {
@@ -81,10 +87,13 @@ function createDocumentPreview(epoch: number): DocumentPreview {
     elements: new Map(),
     shifts: [],
     layout: {
+      chapter: null,
       section: null,
       page: null,
       blocksInPage: 0,
       pagesInSection: 0,
+      sectionsInChapter: 0,
+      pendingChapters: [],
     },
     epoch,
     version: -1,

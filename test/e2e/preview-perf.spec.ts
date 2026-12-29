@@ -476,80 +476,15 @@ async function openLargeThroughMenu(
   expect(clicked).toBe(true);
 }
 
-async function startOpenCpuSamples(page: Page) {
-  const session = await page.context().newCDPSession(page);
-  try {
-    await session.send("Performance.enable");
-    const before = await page.evaluate(() => performance.now());
-    const { metrics } = await session.send("Performance.getMetrics");
-    const after = await page.evaluate(() => performance.now());
-    const timestamp = metrics.find(({ name }) => name === "Timestamp")?.value;
-    if (timestamp === undefined) throw new Error("CDP timestamp unavailable");
-    const offsetMs = timestamp * 1_000 - (before + after) / 2;
-    const alignmentUncertaintyMs = (after - before) / 2;
-    await session.send("Profiler.enable");
-    await session.send("Profiler.start");
-    return async (slices: readonly { start: number; duration: number }[]) => {
-      try {
-        const { profile } = await session.send("Profiler.stop");
-        const nodes = new Map(profile.nodes.map((node) => [node.id, node]));
-        const parents = new Map<number, number>();
-        for (const node of profile.nodes) {
-          for (const child of node.children ?? []) parents.set(child, node.id);
-        }
-        const samples: { time: number; kind: "gc" | "idle" | "sanitize" | "other" }[] = [];
-        let time = profile.startTime / 1_000 - offsetMs;
-        for (const [index, delta] of (profile.timeDeltas ?? []).entries()) {
-          time += delta / 1_000;
-          let id = profile.samples?.[index];
-          const leaf = id === undefined ? undefined : nodes.get(id)?.callFrame.functionName;
-          let kind: (typeof samples)[number]["kind"] = leaf === "(garbage collector)"
-            ? "gc"
-            : leaf === "(idle)" ? "idle" : "other";
-          while (kind === "other" && id !== undefined) {
-            const name = nodes.get(id)?.callFrame.functionName;
-            if (name === "sanitizeRenderedHtml") kind = "sanitize";
-            id = parents.get(id);
-          }
-          samples.push({ time, kind });
-        }
-        return {
-          alignmentUncertaintyMs,
-          slices: slices.map(({ start, duration }) => {
-            const counts = { gc: 0, idle: 0, sanitize: 0, other: 0 };
-            for (const sample of samples) {
-              if (sample.time >= start + alignmentUncertaintyMs &&
-                sample.time < start + duration - alignmentUncertaintyMs) {
-                counts[sample.kind] += 1;
-              }
-            }
-            return { start, duration, counts };
-          }),
-        };
-      } finally {
-        await session.detach().catch(() => undefined);
-      }
-    };
-  } catch (error) {
-    await session.detach().catch(() => undefined);
-    throw error;
-  }
-}
-
 test("AC-PERF-10: opening a 20 MB document keeps every main-thread task under 100 ms", {
   tag: "@AC-PERF-10",
   annotation: { type: "AC-PERF-10" },
 }, async () => {
   const firstLine = (await fs.readFile(large20, "utf8")).split("\n")[0] ?? "";
   const { application, page } = await launchEditor();
-  let stopCpuSamples: Awaited<ReturnType<typeof startOpenCpuSamples>> | undefined;
   try {
     await startLongTaskProbe(page);
     await expect(page.getByTestId("editor").locator(".cm-content")).toBeVisible();
-    if (process.platform === "darwin") {
-      stopCpuSamples = await startOpenCpuSamples(page).catch(() => undefined);
-      await page.evaluate(() => performance.mark("preview-trace-collect"));
-    }
     await openLargeThroughMenu(application, page, large20);
     await expect(page.getByTestId("editor").locator(".cm-content")).toContainText(
       firstLine,
@@ -580,26 +515,12 @@ test("AC-PERF-10: opening a 20 MB document keeps every main-thread task under 10
       `blocks=${String(probe.blocks)}`,
     );
     console.log(`AC-PERF-10 open attribution: ${diagnostics}`);
-    if (process.platform === "darwin") {
-      const slices = await page.evaluate(() =>
-        performance.getEntriesByName("preview-trace-slow-apply", "measure")
-          .map((entry) => {
-            const totals: unknown = (entry as PerformanceMeasure).detail;
-            return { start: entry.startTime, duration: entry.duration, totals };
-          }));
-      console.log(`AC-PERF-10 slow apply slices: ${JSON.stringify(slices)}`);
-      const stop = stopCpuSamples;
-      stopCpuSamples = undefined;
-      const cpu = await stop?.(slices).catch(() => undefined);
-      console.log(`AC-PERF-10 CPU sample counts: ${JSON.stringify(cpu ?? "unavailable")}`);
-    }
     expect(probe.blocks).toBeGreaterThan(1);
     expect(
       afterOpen.filter((entry) => entry.duration >= 100),
       `AC-PERF-10 open task failed. ${diagnostics}`,
     ).toEqual([]);
   } finally {
-    await stopCpuSamples?.([]).catch(() => undefined);
     await rememberMacProcessTree(application.process().pid);
     await closeEditor(application, page);
   }

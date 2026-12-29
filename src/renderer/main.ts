@@ -47,6 +47,7 @@ import {
 } from "./features/installer";
 import { previewFeature } from "./features/preview/wiring";
 import { viewsFeature } from "./features/views/wiring";
+import { rewriteAssetFragment } from "./features/preview/rewriteAssets";
 import renderWorkerUrl from "./workers/render/render.worker.ts?worker&url";
 import {
   attachDocument,
@@ -106,8 +107,13 @@ function showPreviewStatus(message = ""): void {
 }
 
 function showPreviewError(message = ""): void {
-  previewError.textContent = message;
-  previewError.hidden = message === "";
+  const hidden = message === "";
+  if (previewError.textContent !== message) {
+    previewError.textContent = message;
+  }
+  if (previewError.hidden !== hidden) {
+    previewError.hidden = hidden;
+  }
 }
 
 function updateTitle(): void {
@@ -278,6 +284,10 @@ const renderController = new RenderController({
   preview,
   restartMessage: formatMessage("preview.workerRestarted", {}),
   rewriteHtml: (html) => rewriteFeatureHtmlWith(coreRegistrations, html, {
+    windowId,
+    grant: activeDocument?.grant ?? null,
+  }),
+  rewriteFragment: (fragment) => rewriteAssetFragment(fragment, {
     windowId,
     grant: activeDocument?.grant ?? null,
   }),

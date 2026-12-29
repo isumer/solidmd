@@ -18,7 +18,13 @@ import {
   recordShiftTable,
   resetLayout,
 } from "./previewDocuments";
-import { isSafeTextBlock, sanitizeRenderedHtml } from "./sanitize";
+import {
+  canBatchSanitize,
+  isSafeTextBlock,
+  sanitizeRenderedBlockBatch,
+  sanitizeRenderedFragment,
+  sanitizeRenderedHtml,
+} from "./sanitize";
 
 export { PreviewDocuments } from "./previewDocuments";
 export { blockLine } from "./previewDocuments";
@@ -37,16 +43,27 @@ interface RenderWorkerWiring {
   currentVersion(): ReplicatedVersion;
   onResync(response: RenderResync): void;
   rewriteHtml(html: string): string;
+  rewriteFragment?(fragment: DocumentFragment): void;
   now?: () => number;
 }
 
 const BLOCK_CLASS = "preview-block";
-// Blocks are packed into pages and pages into sections so content-visibility
-// skips whole regions without one containment decision per block: the cost of
-// re-checking containing elements grows with their count, so a flat list of
-// one wrapper per block makes scrolling slower as the document gets larger.
-const PAGE_BLOCK_LIMIT = 20;
-const SECTION_PAGE_LIMIT = 5;
+const IMG_TAG = /<img\b/i;
+// Blocks are packed into pages, pages into sections, and sections into
+// chapters so content-visibility skips whole regions without hundreds of
+// top-level containment elements slowing down large-document scrolling, while
+// keeping each unlocked page small enough to lay out inside one frame.
+const PAGE_BLOCK_LIMIT = 4;
+const SECTION_PAGE_LIMIT = 25;
+const CHAPTER_SECTION_LIMIT = 20;
+// Attach chapters live across the initial scroll runway so medium documents
+// and the top of large documents settle before scrolling, then queue deeper
+// off-screen chapters until completion or user scroll.
+const INCREMENTAL_CHAPTER_BLOCK_LIMIT = 3_000;
+// Sanitise up to 16 eligible blocks per DOMPurify document so large fills avoid
+// allocating tens of thousands of throwaway HTML documents while keeping each
+// main-thread slice bounded.
+const SANITIZE_BATCH_SIZE = 16;
 const APPEND_TASK_BUDGET_MS = 4;
 const APPEND_MEASURE_INTERVAL = 64;
 const PREVIEW_PHASE_MARKS = [
@@ -59,18 +76,6 @@ const PREVIEW_PHASE_MARKS = [
 ] as const;
 let appendMeasureCount = 0;
 let measureNextPreviewBlock = false;
-interface ApplyTraceBlock {
-  id: string;
-  line: number;
-  htmlCodeUnits: number;
-  fastPath: boolean;
-}
-
-let applyTrace: {
-  sanitizeMs: number;
-  domMs: number;
-  blocks: ApplyTraceBlock[];
-} | undefined;
 // Worker fills have at most eight blocks; only the larger initial batch is
 // frame-paced.
 const APPEND_FRAME_BLOCK_THRESHOLD = 8;
@@ -82,31 +87,104 @@ const DEFERRED_FILL_BLOCK_LIMIT = 512;
 // Patches insert into and remove from existing pages, so later pages can be
 // uneven: content-visibility needs a bounded page size, not an even one.
 
+function queueDetachedChapter(
+  preview: HTMLElement,
+  layout: BlockLayout,
+): void {
+  if (layout.chapter !== null && layout.chapter.parentElement !== preview &&
+    !layout.pendingChapters.includes(layout.chapter)) {
+    layout.pendingChapters.push(layout.chapter);
+  }
+}
+
+function flushPendingChapters(
+  preview: HTMLElement,
+  layout: BlockLayout,
+  includeCurrentChapter: boolean,
+): boolean {
+  if (includeCurrentChapter) {
+    queueDetachedChapter(preview, layout);
+  }
+  if (layout.pendingChapters.length === 0) {
+    return false;
+  }
+  preview.append(...layout.pendingChapters);
+  layout.pendingChapters.length = 0;
+  return true;
+}
+
+function appendContainer(
+  parent: HTMLElement,
+  className: string,
+  attach = true,
+): HTMLDivElement {
+  const container = document.createElement("div");
+  container.className = className;
+  if (attach) {
+    parent.append(container);
+  }
+  return container;
+}
+
 function placeBlock(
   element: HTMLDivElement,
   wiring: RenderWorkerWiring,
   layout: BlockLayout,
-): void {
-  const trace = applyTrace;
-  const domStart = trace === undefined ? 0 : performance.now();
+  deferChapterAttach = false,
+): boolean {
+  let flushed = false;
   if (layout.page === null || layout.blocksInPage >= PAGE_BLOCK_LIMIT) {
     if (layout.section === null || layout.pagesInSection >= SECTION_PAGE_LIMIT) {
-      const section = document.createElement("div");
-      section.className = "preview-section";
-      wiring.preview.append(section);
-      layout.section = section;
+      if (layout.chapter === null || layout.sectionsInChapter >= CHAPTER_SECTION_LIMIT) {
+        if (deferChapterAttach) {
+          queueDetachedChapter(wiring.preview, layout);
+        } else {
+          flushed = flushPendingChapters(wiring.preview, layout, true);
+        }
+        layout.chapter = appendContainer(
+          wiring.preview,
+          "preview-chapter",
+          !deferChapterAttach,
+        );
+        layout.sectionsInChapter = 0;
+      }
+      layout.section = appendContainer(
+        layout.chapter as HTMLDivElement,
+        "preview-section",
+      );
       layout.pagesInSection = 0;
+      layout.sectionsInChapter += 1;
     }
-    const page = document.createElement("div");
-    page.className = "preview-page";
-    (layout.section as HTMLDivElement).append(page);
-    layout.page = page;
+    layout.page = appendContainer(
+      layout.section as HTMLDivElement,
+      "preview-page",
+    );
     layout.pagesInSection += 1;
     layout.blocksInPage = 0;
   }
   (layout.page as HTMLDivElement).append(element);
   layout.blocksInPage += 1;
-  if (trace !== undefined) trace.domMs += performance.now() - domStart;
+  if (deferChapterAttach &&
+    layout.sectionsInChapter >= CHAPTER_SECTION_LIMIT &&
+    layout.pagesInSection >= SECTION_PAGE_LIMIT &&
+    layout.blocksInPage >= PAGE_BLOCK_LIMIT) {
+    queueDetachedChapter(wiring.preview, layout);
+  }
+  return flushed;
+}
+
+function initBlockElement(
+  element: HTMLDivElement,
+  block: RenderBlock,
+  version: number,
+  shifts: readonly LineShiftRecord[],
+  wiring: RenderWorkerWiring,
+): void {
+  element.className = BLOCK_CLASS;
+  element.dataset["blockId"] = block.id;
+  element.dataset["line"] = String(block.startLine);
+  element.dataset["version"] = String(version);
+  recordShiftTable(element, wiring.preview, shifts);
 }
 
 function createBlock(
@@ -155,33 +233,55 @@ function updateBlock(
   if (measurePhases) {
     performance.mark("preview-sanitize-start");
   }
-  const trace = applyTrace;
-  const sanitizeStart = trace === undefined ? 0 : performance.now();
-  const sanitized = sanitizeRenderedHtml(block.html);
-  if (trace !== undefined) trace.sanitizeMs += performance.now() - sanitizeStart;
-  if (measurePhases) {
-    performance.mark("preview-sanitize-end");
-    performance.mark("preview-rewrite-start");
-  }
-  const rewritten = wiring.rewriteHtml(sanitized);
-  if (measurePhases) {
-    performance.mark("preview-rewrite-end");
-    performance.mark("preview-dom-start");
-  }
-  const domStart = trace === undefined ? 0 : performance.now();
-  updateBlockHtml(element, rewritten);
-  if (trace !== undefined) {
-    trace.domMs += performance.now() - domStart;
-    trace.blocks.push({
-      id: block.id,
-      line: block.startLine,
-      htmlCodeUnits: block.html.length,
-      fastPath: isSafeTextBlock(block.html),
-    });
+  if (wiring.rewriteFragment !== undefined) {
+    if (isSafeTextBlock(block.html)) {
+      if (measurePhases) {
+        performance.mark("preview-sanitize-end");
+        performance.mark("preview-rewrite-start");
+        performance.mark("preview-rewrite-end");
+        performance.mark("preview-dom-start");
+      }
+      updateBlockHtml(element, block.html);
+    } else {
+      const fragment = sanitizeRenderedFragment(block.html);
+      if (measurePhases) {
+        performance.mark("preview-sanitize-end");
+        performance.mark("preview-rewrite-start");
+      }
+      if (IMG_TAG.test(block.html)) {
+        wiring.rewriteFragment(fragment);
+      }
+      if (measurePhases) {
+        performance.mark("preview-rewrite-end");
+        performance.mark("preview-dom-start");
+      }
+      element.replaceChildren(fragment);
+    }
+  } else {
+    const sanitized = sanitizeRenderedHtml(block.html);
+    if (measurePhases) {
+      performance.mark("preview-sanitize-end");
+      performance.mark("preview-rewrite-start");
+    }
+    const rewritten = wiring.rewriteHtml(sanitized);
+    if (measurePhases) {
+      performance.mark("preview-rewrite-end");
+      performance.mark("preview-dom-start");
+    }
+    updateBlockHtml(element, rewritten);
   }
   if (measurePhases) {
     performance.mark("preview-dom-end");
   }
+}
+
+interface AppendOutcome {
+  appendedBlockCount: number;
+  flushedChapters: boolean;
+}
+
+interface ApplyBlocksOutcome extends AppendOutcome {
+  deferredRenderComplete: boolean;
 }
 
 function appendBlocks(
@@ -192,18 +292,69 @@ function appendBlocks(
   elements: BlockElements,
   layout: BlockLayout,
   budget?: { milliseconds: number; now: () => number },
-): number {
+  deferChapterAttach = false,
+): AppendOutcome {
   const start = performance.now();
   const taskStartedAt = budget?.now() ?? 0;
   let appendedBlockCount = 0;
-  for (const block of blocks) {
-    const element = createBlock(block, version, shifts, wiring);
-    elements.set(block.id, element);
-    placeBlock(element, wiring, layout);
-    appendedBlockCount += 1;
-    if (budget !== undefined &&
-      budget.now() - taskStartedAt >= budget.milliseconds) {
-      break;
+  let flushedChapters = false;
+  if (wiring.rewriteFragment !== undefined && !measureNextPreviewBlock &&
+    blocks.length >= 2) {
+    for (let offset = 0; offset < blocks.length; offset += SANITIZE_BATCH_SIZE) {
+      const sliceEnd = Math.min(blocks.length, offset + SANITIZE_BATCH_SIZE);
+      const batchIndices: number[] = [];
+      const batchHtmls: string[] = [];
+      let hasImages = false;
+      for (let index = offset; index < sliceEnd; index += 1) {
+        const block = blocks[index] as RenderBlock;
+        if (!isSafeTextBlock(block.html) && canBatchSanitize(block.html)) {
+          batchIndices.push(index);
+          batchHtmls.push(block.html);
+          if (!hasImages && IMG_TAG.test(block.html)) {
+            hasImages = true;
+          }
+        }
+      }
+      const prebuilt = batchHtmls.length >= 2
+        ? sanitizeRenderedBlockBatch(
+          batchHtmls,
+          hasImages ? wiring.rewriteFragment : undefined,
+        )
+        : null;
+      let prebuiltCursor = 0;
+      for (let index = offset; index < sliceEnd; index += 1) {
+        const block = blocks[index] as RenderBlock;
+        let element: HTMLDivElement;
+        if (prebuilt !== null && batchIndices[prebuiltCursor] === index) {
+          element = prebuilt[prebuiltCursor] as HTMLDivElement;
+          prebuiltCursor += 1;
+          initBlockElement(element, block, version, shifts, wiring);
+        } else {
+          element = createBlock(block, version, shifts, wiring);
+        }
+        elements.set(block.id, element);
+        if (placeBlock(element, wiring, layout, deferChapterAttach)) {
+          flushedChapters = true;
+        }
+        appendedBlockCount += 1;
+      }
+      if (budget !== undefined &&
+        budget.now() - taskStartedAt >= budget.milliseconds) {
+        break;
+      }
+    }
+  } else {
+    for (const block of blocks) {
+      const element = createBlock(block, version, shifts, wiring);
+      elements.set(block.id, element);
+      if (placeBlock(element, wiring, layout, deferChapterAttach)) {
+        flushedChapters = true;
+      }
+      appendedBlockCount += 1;
+      if (budget !== undefined &&
+        budget.now() - taskStartedAt >= budget.milliseconds) {
+        break;
+      }
     }
   }
   if (appendMeasureCount === 0) {
@@ -211,7 +362,7 @@ function appendBlocks(
     performance.measure("preview-append", { start, end: performance.now() });
   }
   appendMeasureCount = (appendMeasureCount + 1) % APPEND_MEASURE_INTERVAL;
-  return appendedBlockCount;
+  return { appendedBlockCount, flushedChapters };
 }
 
 function replaceBlocks(
@@ -222,7 +373,7 @@ function replaceBlocks(
   elements: BlockElements,
   layout: BlockLayout,
   budget: { milliseconds: number; now: () => number },
-): number {
+): AppendOutcome {
   elements.clear();
   wiring.preview.replaceChildren();
   resetLayout(layout);
@@ -245,12 +396,22 @@ function removeElement(element: HTMLDivElement, layout: BlockLayout): void {
     layout.page = null;
     layout.blocksInPage = 0;
   }
-  if (section && section.classList.contains("preview-section") &&
-    section.childElementCount === 0) {
-    section.remove();
-    if (layout.section === section) {
-      layout.section = null;
-      layout.pagesInSection = 0;
+  if (!section || section.classList.contains("preview-section") === false ||
+    section.childElementCount > 0) {
+    return;
+  }
+  const chapter = section.parentElement;
+  section.remove();
+  if (layout.section === section) {
+    layout.section = null;
+    layout.pagesInSection = 0;
+  }
+  if (chapter && chapter.classList.contains("preview-chapter") &&
+    chapter.childElementCount === 0) {
+    chapter.remove();
+    if (layout.chapter === chapter) {
+      layout.chapter = null;
+      layout.sectionsInChapter = 0;
     }
   }
 }
@@ -324,8 +485,9 @@ function applyBlocks(
   elements: BlockElements,
   layout: BlockLayout,
   appendBudget: { milliseconds: number; now: () => number },
-): number {
-  let appliedBlockCount = 0;
+  deferFinalRenderComplete: boolean,
+): ApplyBlocksOutcome {
+  let outcome: AppendOutcome = { appendedBlockCount: 0, flushedChapters: false };
   if (result.mode === "replace") {
     // Replaced blocks are rendered from the current document, so no old shift
     // can apply to them.
@@ -333,7 +495,7 @@ function applyBlocks(
     // The first screen is budgeted like a fill: sanitizing a block costs most
     // while the sanitizer is still cold, so a slow machine can spend over
     // 100 ms on a dozen blocks in one task.
-    appliedBlockCount = replaceBlocks(
+    outcome = replaceBlocks(
       result.blocks,
       result.version,
       shifts,
@@ -343,7 +505,7 @@ function applyBlocks(
       appendBudget,
     );
   } else if (result.mode === "append") {
-    appliedBlockCount = appendBlocks(
+    outcome = appendBlocks(
       result.blocks,
       result.version,
       shifts,
@@ -351,8 +513,10 @@ function applyBlocks(
       elements,
       layout,
       appendBudget,
+      elements.size > INCREMENTAL_CHAPTER_BLOCK_LIMIT,
     );
   } else {
+    flushPendingChapters(wiring.preview, layout, true);
     for (const shift of result.lineShifts ?? []) {
       shifts.push({ ...shift, version: result.version });
     }
@@ -367,16 +531,30 @@ function applyBlocks(
     );
   }
   const appliedCompleteResult = result.mode === "patch" ||
-    appliedBlockCount === result.blocks.length;
-  wiring.preview.dataset["renderComplete"] = String(
-    result.complete && appliedCompleteResult,
+    outcome.appendedBlockCount === result.blocks.length;
+  let flushedFinalChapters = false;
+  if (result.complete && appliedCompleteResult) {
+    flushedFinalChapters = flushPendingChapters(wiring.preview, layout, true);
+    if (flushedFinalChapters) {
+      outcome.flushedChapters = true;
+    }
+  }
+  const deferredRenderComplete = result.complete && appliedCompleteResult &&
+    deferFinalRenderComplete && flushedFinalChapters;
+  const nextRenderComplete = String(
+    result.complete && appliedCompleteResult && !deferredRenderComplete,
   );
-  return appliedBlockCount;
+  if (wiring.preview.dataset["renderComplete"] !== nextRenderComplete) {
+    wiring.preview.dataset["renderComplete"] = nextRenderComplete;
+  }
+  return { ...outcome, deferredRenderComplete };
 }
 
 interface AppliedRenderResult {
   accepted: boolean;
   appliedBlockCount: number;
+  flushedChapters: boolean;
+  deferredRenderComplete: boolean;
 }
 
 function applyRenderResult(
@@ -386,20 +564,26 @@ function applyRenderResult(
   elements: BlockElements,
   layout: BlockLayout,
   appendBudget: { milliseconds: number; now: () => number },
+  deferFinalRenderComplete: boolean,
 ): AppliedRenderResult {
-  let appliedBlockCount = 0;
+  let outcome: ApplyBlocksOutcome = {
+    appendedBlockCount: 0,
+    flushedChapters: false,
+    deferredRenderComplete: false,
+  };
   const accepted = wiring.scheduler.applyResult(
     result.id,
     result,
     (appliedResponse) => {
       if (appliedResponse.ok) {
-        appliedBlockCount = applyBlocks(
+        outcome = applyBlocks(
           appliedResponse,
           shifts,
           wiring,
           elements,
           layout,
           appendBudget,
+          deferFinalRenderComplete,
         );
         wiring.showError();
         wiring.showStatus();
@@ -409,13 +593,19 @@ function applyRenderResult(
       }
     },
   );
-  return { accepted, appliedBlockCount };
+  return {
+    accepted,
+    appliedBlockCount: outcome.appendedBlockCount,
+    flushedChapters: outcome.flushedChapters,
+    deferredRenderComplete: outcome.deferredRenderComplete,
+  };
 }
 
 function requestNextFill(
   renderWorker: RenderWorkerEvents,
   response: RenderResult & { ok: true; mode: "append" },
   deferToTask: boolean,
+  waitForFrame: boolean,
 ): void {
   const postFillReady = (): void => {
     renderWorker.postMessage({
@@ -426,13 +616,19 @@ function requestNextFill(
       token: response.fillToken,
     } satisfies RenderFillReadyMessage);
   };
-  requestAnimationFrame(() => {
-    if (deferToTask) {
+  if (deferToTask) {
+    requestAnimationFrame(() => {
       window.setTimeout(postFillReady, 0);
-    } else {
-      postFillReady();
-    }
-  });
+    });
+    return;
+  }
+  if (waitForFrame) {
+    requestAnimationFrame(postFillReady);
+    return;
+  }
+  // Once enough blocks are cached for extended scrolling, avoid stalling each
+  // batch on an animation frame; the worker posts the next batch in a new task.
+  postFillReady();
 }
 
 export function wireRenderWorker(
@@ -453,8 +649,28 @@ export function wireRenderWorker(
     frame: number;
     timer: number;
   } | null = null;
+  let pendingComplete: { docId: string; frame: number; timer: number } | null = null;
   const queuedResponses: RenderResponse[] = [];
   let queuedResponseTimer = 0;
+
+  function cancelPendingComplete(): void {
+    if (pendingComplete === null) {
+      return;
+    }
+    cancelAnimationFrame(pendingComplete.frame);
+    window.clearTimeout(pendingComplete.timer);
+    pendingComplete = null;
+  }
+
+  wiring.preview.addEventListener("scroll", () => {
+    if (shown === null || wiring.preview.scrollTop <= 0) {
+      return;
+    }
+    const currentPreview = previews.getOrCreate(shown.docId, shown.epoch);
+    if (currentPreview.layout.pendingChapters.length > 0) {
+      flushPendingChapters(currentPreview.container, currentPreview.layout, false);
+    }
+  }, { passive: true });
 
   function scheduleQueuedResponse(): void {
     if (queuedResponses.length === 0 || queuedResponseTimer !== 0) {
@@ -480,9 +696,23 @@ export function wireRenderWorker(
       pending.frame = requestAnimationFrame(() => {
         pending.timer = window.setTimeout(flushAppend, 0);
       });
-    } else {
-      pending.timer = window.setTimeout(flushAppend, 0);
+      return;
     }
+    const { scheduler } = globalThis as typeof globalThis & {
+      scheduler?: {
+        postTask(callback: () => void, options: { priority: "user-visible" }): Promise<void>;
+      };
+    };
+    if (pending.requestFill && scheduler !== undefined) {
+      // Yield to user-blocking input without starving behind frame work or timer clamps.
+      void scheduler.postTask(() => {
+        if (pendingAppend === pending) {
+          flushAppend();
+        }
+      }, { priority: "user-visible" });
+      return;
+    }
+    pending.timer = window.setTimeout(flushAppend, 0);
   };
 
   const applyAccepted = (
@@ -504,11 +734,6 @@ export function wireRenderWorker(
         showStatus: () => undefined,
         showError: () => undefined,
       };
-    const trace = performance.getEntriesByName("preview-trace-collect", "mark").length > 0
-      ? { sanitizeMs: 0, domMs: 0, blocks: [] as ApplyTraceBlock[] }
-      : undefined;
-    applyTrace = trace;
-    const traceStart = trace === undefined ? 0 : performance.now();
     const applied = applyRenderResult(
       response,
       documentPreview.shifts,
@@ -516,20 +741,14 @@ export function wireRenderWorker(
       documentPreview.elements,
       documentPreview.layout,
       { milliseconds: APPEND_TASK_BUDGET_MS, now },
+      display,
     );
     performance.mark("preview-apply-end");
-    applyTrace = undefined;
-    if (trace !== undefined) {
-      const traceEnd = performance.now();
-      if (traceEnd - traceStart >= 50) {
-        performance.measure("preview-trace-slow-apply", {
-          start: traceStart,
-          end: traceEnd,
-          detail: trace,
-        });
-      }
-    }
     if (applied.accepted && response.ok) {
+      if (pendingComplete !== null &&
+        (display || pendingComplete.docId === response.docId)) {
+        cancelPendingComplete();
+      }
       documentPreview.version = response.version;
       if (display) {
         previews.display(documentPreview);
@@ -539,12 +758,51 @@ export function wireRenderWorker(
           version: response.version,
         };
       }
+      if (applied.deferredRenderComplete) {
+        const completedPreview = documentPreview;
+        const completedDocId = response.docId;
+        const completedEpoch = response.epoch;
+        const completedVersion = response.version;
+        const completion = { docId: completedDocId, frame: 0, timer: 0 };
+        pendingComplete = completion;
+        // Let Blink commit layout and content-visibility locks across two
+        // frames for the final flushed sections before signaling renderComplete.
+        completion.frame = requestAnimationFrame(() => {
+          if (pendingComplete !== completion) {
+            return;
+          }
+          completion.frame = requestAnimationFrame(() => {
+            if (pendingComplete !== completion) {
+              return;
+            }
+            completion.frame = 0;
+            completion.timer = window.setTimeout(() => {
+              if (pendingComplete !== completion) {
+                return;
+              }
+              pendingComplete = null;
+              if (completedPreview.epoch !== completedEpoch ||
+                completedPreview.version !== completedVersion) {
+                return;
+              }
+              completedPreview.container.dataset["renderComplete"] = "true";
+              if (shown !== null &&
+                shown.docId === completedDocId &&
+                shown.epoch === completedEpoch &&
+                shown.version === completedVersion) {
+                previews.display(completedPreview);
+              }
+            }, 0);
+          });
+        });
+      }
       if (requestFill && response.mode === "append" &&
         applied.appliedBlockCount === response.blocks.length) {
         requestNextFill(
           renderWorker,
           response,
           documentPreview.elements.size <= DEFERRED_FILL_BLOCK_LIMIT,
+          !response.complete && applied.flushedChapters,
         );
       }
     }
@@ -589,7 +847,7 @@ export function wireRenderWorker(
       timer: 0,
     };
     pendingAppend = nextPending;
-    deferAppend(nextPending, false);
+    deferAppend(nextPending, applied.flushedChapters);
   };
 
   function handleResponse(response: RenderResponse): void {
@@ -632,7 +890,13 @@ export function wireRenderWorker(
         timer: 0,
       };
       pendingAppend = pending;
-      deferAppend(pending, response.blocks.length > APPEND_FRAME_BLOCK_THRESHOLD);
+      const documentPreview = previews.getOrCreate(response.docId, response.epoch);
+      deferAppend(
+        pending,
+        applied.flushedChapters ||
+          (documentPreview.elements.size <= DEFERRED_FILL_BLOCK_LIMIT &&
+            response.blocks.length > APPEND_FRAME_BLOCK_THRESHOLD),
+      );
       return;
     }
     const applied = applyAccepted(response, true);

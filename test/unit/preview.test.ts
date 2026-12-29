@@ -19,6 +19,7 @@ interface WiringOptions {
   preview?: HTMLElement;
   version?: { docId: string; epoch: number; version: number };
   rewriteHtml?: (html: string) => string;
+  rewriteFragment?: (fragment: DocumentFragment) => void;
   now?: () => number;
 }
 
@@ -42,6 +43,9 @@ function wiring(options: WiringOptions = {}) {
     currentVersion: () => options.version ?? { docId: "doc", epoch: 1, version: 1 },
     onResync,
     rewriteHtml,
+    ...(options.rewriteFragment !== undefined
+      ? { rewriteFragment: options.rewriteFragment }
+      : {}),
     now: options.now ?? (() => 0),
   });
   return { worker, preview, showStatus, showError, onResync, rewriteHtml, documents };
@@ -325,22 +329,177 @@ describe("preview render flow", () => {
       complete: false,
     });
 
-    expect(blocks(preview).map((block) => block.dataset["blockId"]))
-      .toEqual(["new-1"]);
+    expect(documentPreview.elements.has("new-1")).toBe(true);
+    expect(documentPreview.elements.has("new-2")).toBe(false);
     expect(worker.postMessage).not.toHaveBeenCalled();
     vi.runOnlyPendingTimers();
-    expect(blocks(preview).map((block) => block.dataset["blockId"]))
-      .toEqual(["new-1", "new-2"]);
+    expect(documentPreview.elements.has("new-2")).toBe(true);
+    expect(documentPreview.elements.has("new-3")).toBe(false);
     expect(worker.postMessage).not.toHaveBeenCalled();
     vi.runOnlyPendingTimers();
-    expect(blocks(preview).map((block) => block.dataset["blockId"]))
-      .toEqual(["new-1", "new-2", "new-3"]);
-    expect(frames).toHaveLength(1);
-    expect(worker.postMessage).not.toHaveBeenCalled();
-    frames[0]?.(16);
+    expect(documentPreview.elements.has("new-3")).toBe(true);
+    expect(frames).toHaveLength(0);
     expect(worker.postMessage).toHaveBeenCalledExactlyOnceWith({
       op: "fill-ready", docId: "doc", epoch: 1, version: 1, token: 5,
     });
+    // Completing the fill attaches the deferred section to the preview DOM.
+    send(worker, {
+      id: 1,
+      docId: "doc",
+      epoch: 1,
+      version: 1,
+      ok: true,
+      mode: "append",
+      blocks: [],
+      fillToken: 5,
+      complete: true,
+    });
+    expect(blocks(preview).map((block) => block.dataset["blockId"]))
+      .toEqual(["new-1", "new-2", "new-3"]);
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("AC-PERF-10: yields split fill slices through scheduler tasks when available", () => {
+    const tasks: Array<() => void> = [];
+    const postTask = vi.fn((callback: () => void) => {
+      tasks.push(callback);
+      return Promise.resolve();
+    });
+    vi.stubGlobal("scheduler", { postTask });
+    let currentTime = 0;
+    const { worker, preview, documents } = wiring({
+      now: () => currentTime,
+      rewriteHtml: (html) => {
+        currentTime += 4;
+        return html;
+      },
+    });
+    const documentPreview = documents.getOrCreate("doc", 1);
+    const existing = document.createElement("div");
+    for (let index = 0; index < 513; index += 1) {
+      documentPreview.elements.set(`existing-${String(index)}`, existing);
+    }
+    send(worker, {
+      id: 1,
+      docId: "doc",
+      epoch: 1,
+      version: 1,
+      ok: true,
+      mode: "append",
+      blocks: [
+        { id: "new-1", startLine: 513, endLine: 514, html: "<p>one</p>" },
+        { id: "new-2", startLine: 514, endLine: 515, html: "<p>two</p>" },
+      ],
+      fillToken: 6,
+      complete: true,
+    });
+
+    expect(documentPreview.elements.has("new-1")).toBe(true);
+    expect(documentPreview.elements.has("new-2")).toBe(false);
+    expect(postTask).toHaveBeenCalledOnce();
+    expect(postTask).toHaveBeenCalledWith(expect.any(Function), { priority: "user-visible" });
+    tasks.shift()?.();
+    expect(blocks(preview).map((block) => block.dataset["blockId"]))
+      .toEqual(["new-1", "new-2"]);
+    expect(worker.postMessage).toHaveBeenCalledExactlyOnceWith({
+      op: "fill-ready", docId: "doc", epoch: 1, version: 1, token: 6,
+    });
+    vi.unstubAllGlobals();
+  });
+
+  it("AC-PERF-09 AC-SEC-16: uses the fragment sanitizer path and flushes deferred chapters", () => {
+    vi.useFakeTimers();
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      frames.push(callback);
+      return frames.length;
+    });
+    vi.stubGlobal("cancelAnimationFrame", () => undefined);
+    const rewriteFragment = vi.fn((fragment: DocumentFragment) => {
+      fragment.querySelector("img")?.setAttribute("src", "doc-asset://1/grant/pic.png");
+    });
+    const { worker, preview, documents } = wiring({
+      now: () => 0,
+      rewriteFragment,
+    });
+    const documentPreview = documents.getOrCreate("doc", 1);
+    const existing = document.createElement("div");
+    for (let index = 0; index < 3_001; index += 1) {
+      documentPreview.elements.set(`existing-${String(index)}`, existing);
+    }
+    const batch = Array.from({ length: 2_000 }, (_, index) => ({
+      id: `chap-${String(index)}`,
+      startLine: 3_001 + index,
+      endLine: 3_002 + index,
+      html: index === 0
+        ? '<h1 data-line="3001">Heading</h1>\n'
+        : index === 1
+          ? '<p data-line="3002"><img src="pic.png" onerror="bad()"></p>\n'
+          : index < 16
+            ? `<p data-line="${String(3_001 + index)}"><code>code</code></p>\n`
+            : `<p data-line="${String(3_001 + index)}">plain</p>\n`,
+    }));
+
+    send(worker, {
+      id: 1,
+      docId: "doc",
+      epoch: 1,
+      version: 1,
+      ok: true,
+      mode: "append",
+      blocks: batch,
+      fillToken: 7,
+      complete: false,
+    });
+
+    // A completed deep chapter stays detached until scroll, patch, or completion.
+    expect(blocks(preview)).toHaveLength(0);
+    expect(documentPreview.layout.pendingChapters).toHaveLength(1);
+    expect(rewriteFragment).toHaveBeenCalledOnce();
+
+    preview.scrollTop = 100;
+    preview.dispatchEvent(new Event("scroll"));
+    expect(blocks(preview)).toHaveLength(2_000);
+    expect(documentPreview.layout.pendingChapters).toHaveLength(0);
+
+    send(worker, {
+      id: 1,
+      docId: "doc",
+      epoch: 1,
+      version: 1,
+      ok: true,
+      mode: "append",
+      blocks: [{ id: "chap-tail", startLine: 5_001, endLine: 5_002, html: "<p>tail</p>\n" }],
+      fillToken: 8,
+      complete: true,
+    });
+
+    expect(preview.querySelectorAll(".preview-chapter")).toHaveLength(2);
+    expect(blocks(preview)).toHaveLength(2_001);
+    expect(documentPreview.layout.pendingChapters).toHaveLength(0);
+    expect(preview.dataset["renderComplete"]).toBe("false");
+    frames.splice(0).forEach((frame) => frame(16));
+    expect(preview.dataset["renderComplete"]).toBe("false");
+    frames.splice(0).forEach((frame) => frame(32));
+    vi.runOnlyPendingTimers();
+    expect(preview.dataset["renderComplete"]).toBe("true");
+    expect(preview.querySelector("img")?.getAttribute("src")).toBe("doc-asset://1/grant/pic.png");
+    expect(preview.querySelector("img")?.getAttribute("onerror")).toBeNull();
+
+    // Removing the last block in the trailing chapter cleans up its empty wrappers.
+    send(worker, {
+      id: 2,
+      docId: "doc",
+      epoch: 1,
+      version: 1,
+      ok: true,
+      mode: "patch",
+      blocks: [],
+      removed: ["chap-tail"],
+      complete: true,
+    });
+    expect(preview.querySelectorAll(".preview-chapter")).toHaveLength(1);
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
@@ -896,10 +1055,10 @@ describe("preview render flow", () => {
     expect(sections.map((section) => section.querySelectorAll(".preview-block").length))
       .toEqual([100, 1]);
     expect(sections.map((section) => section.querySelectorAll(".preview-page").length))
-      .toEqual([5, 1]);
+      .toEqual([25, 1]);
     expect([...sections[0]?.querySelectorAll(".preview-page") ?? []]
       .map((page) => page.querySelectorAll(".preview-block").length))
-      .toEqual(Array.from({ length: 5 }, () => 20));
+      .toEqual(Array.from({ length: 25 }, () => 4));
   });
 
   it("AC-R1-07: ignores a render result from an older document epoch", () => {
