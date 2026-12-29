@@ -11,6 +11,8 @@ export interface ViewControllerOptions {
   readonly divider: HTMLElement;
   readonly editorScroll?: HTMLElement;
   readonly enterFullScreen?: () => Promise<void>;
+  readonly focusEditor?: () => void;
+  readonly isEditorFocused?: () => boolean;
   readonly leaveFullScreen?: () => Promise<void>;
   readonly onFullScreenChange?: (listener: (fullScreen: boolean) => void) => () => void;
   readonly preview?: HTMLElement;
@@ -73,6 +75,7 @@ export class ViewController {
   private mode: ViewMode = "split";
   private editorScrollTop = 0;
   private previewScrollTop = 0;
+  private restoreEditorFocus = false;
   private restoreGeneration = 0;
   private resizeTimer: number | null = null;
   private readonly enterFullScreen: () => Promise<void>;
@@ -97,6 +100,12 @@ export class ViewController {
     window.addEventListener("pointermove", this.drag);
     window.addEventListener("pointerup", this.endDrag);
     window.addEventListener("resize", this.resize);
+    for (const pane of [options.editorScroll, options.preview]) {
+      if (pane === undefined) continue;
+      pane.addEventListener("keydown", this.cancelScrollRestore, true);
+      pane.addEventListener("wheel", this.cancelScrollRestore, { passive: true });
+      pane.addEventListener("pointerdown", this.cancelScrollRestore, { passive: true });
+    }
     if (options.onFullScreenChange !== undefined) {
       // OS full-screen exits (green button, menu, shortcut) must also drop focus mode.
       options.onFullScreenChange(this.nativeFullScreenChanged);
@@ -111,10 +120,21 @@ export class ViewController {
   }
 
   setMode(mode: ViewMode): void {
+    const previousMode = this.mode;
+    if (previousMode !== "preview" && mode === "preview") {
+      this.restoreEditorFocus = this.options.isEditorFocused?.() === true;
+    }
     this.captureScroll();
     this.mode = mode;
     this.options.workspace.dataset["viewMode"] = mode;
     this.restoreScroll();
+    if (previousMode === "preview" && mode !== "preview" && this.restoreEditorFocus) {
+      this.restoreEditorFocus = false;
+      const active = document.activeElement;
+      if (active === null || active === document.body) {
+        this.options.focusEditor?.();
+      }
+    }
     const generation = ++this.restoreGeneration;
     requestAnimationFrame(() => {
       if (generation !== this.restoreGeneration) return;
@@ -202,6 +222,10 @@ export class ViewController {
   private readonly finishResize = (): void => {
     this.resizeTimer = null;
     if (this.mode === "split") this.refreshPaneWidths();
+  };
+
+  private readonly cancelScrollRestore = (): void => {
+    this.restoreGeneration += 1;
   };
 
   private updateShare(clientX: number): void {

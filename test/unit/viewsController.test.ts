@@ -250,6 +250,92 @@ describe("view controller", () => {
     expect(editorScroll.scrollTop).toBe(0);
   });
 
+  it("AC-R2-01: cancels pending scroll restoration on user input", () => {
+    const { divider, workspace } = fixture();
+    const editorScroll = document.createElement("div");
+    const preview = document.querySelector<HTMLElement>("#preview");
+    if (preview === null) throw new Error("Missing preview fixture");
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+      frames.push(callback);
+      return frames.length;
+    });
+    editorScroll.scrollTop = 120;
+    preview.scrollTop = 80;
+    const controller = new ViewController({ divider, editorScroll, preview, workspace });
+
+    controller.setMode("split");
+    const afterSplit = frames.length - 1;
+    editorScroll.scrollTop = 0;
+    editorScroll.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Home" }));
+    frames[afterSplit]?.(16);
+    expect(editorScroll.scrollTop).toBe(0);
+
+    controller.setMode("split");
+    const afterSecondSplit = frames.length - 1;
+    preview.scrollTop = 10;
+    preview.dispatchEvent(new Event("wheel"));
+    frames[afterSecondSplit]?.(32);
+    expect(preview.scrollTop).toBe(10);
+
+    controller.setMode("split");
+    const afterThirdSplit = frames.length - 1;
+    editorScroll.scrollTop = 25;
+    editorScroll.dispatchEvent(new Event("pointerdown"));
+    frames[afterThirdSplit]?.(48);
+    expect(editorScroll.scrollTop).toBe(25);
+  });
+
+  it("AC-R2-01: restores editor focus after preview only when no other control took focus", () => {
+    const { divider, workspace } = fixture();
+    const otherControl = document.createElement("input");
+    document.body.append(otherControl);
+    let editorFocused = true;
+    const focusEditor = vi.fn();
+    const controller = new ViewController({
+      divider,
+      focusEditor,
+      isEditorFocused: () => editorFocused,
+      workspace,
+    });
+
+    // Focused editor returning from preview restores focus when activeElement is body.
+    controller.setMode("preview");
+    editorFocused = false;
+    controller.setMode("split");
+    expect(focusEditor).toHaveBeenCalledTimes(1);
+
+    // Restores focus also when activeElement is null.
+    editorFocused = true;
+    controller.setMode("preview");
+    editorFocused = false;
+    const activeDescriptor = Object.getOwnPropertyDescriptor(Document.prototype, "activeElement");
+    Object.defineProperty(document, "activeElement", { configurable: true, get: () => null });
+    try {
+      controller.setMode("editor");
+    } finally {
+      if (activeDescriptor === undefined) Reflect.deleteProperty(document, "activeElement");
+      else Object.defineProperty(document, "activeElement", activeDescriptor);
+    }
+    expect(focusEditor).toHaveBeenCalledTimes(2);
+
+    // Another focused control keeps focus when returning from preview.
+    editorFocused = true;
+    controller.setMode("preview");
+    editorFocused = false;
+    otherControl.focus();
+    controller.setMode("split");
+    expect(focusEditor).toHaveBeenCalledTimes(2);
+    expect(document.activeElement).toBe(otherControl);
+
+    // Unfocused editor before preview is not focused on return.
+    otherControl.blur();
+    editorFocused = false;
+    controller.setMode("preview");
+    controller.setMode("split");
+    expect(focusEditor).toHaveBeenCalledTimes(2);
+  });
+
   it("AC-R2-04: focus mode preserves the selected view mode", async () => {
     const { divider, workspace } = fixture();
     const enterFullScreen = vi.fn(async () => undefined);

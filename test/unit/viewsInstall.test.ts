@@ -61,6 +61,59 @@ it("AC-R2-01: exposes mode changes only as command handlers", () => {
   expect(workspace.dataset["viewMode"]).toBe("split");
 });
 
+it("AC-R2-01: restores editor contentDOM focus without scrolling after preview mode", () => {
+  const workspace = document.querySelector<HTMLElement>("#workspace");
+  const preview = document.querySelector<HTMLElement>("#preview");
+  const editor = document.querySelector<HTMLElement>("#editor");
+  if (workspace === null || preview === null || editor === null) {
+    throw new Error("Missing view fixture");
+  }
+  const focus = vi.fn();
+  const fakeEditor = {
+    contentDOM: { focus },
+    hasFocus: true,
+    scrollDOM: editor,
+  };
+  const hooks = viewsFeature.create({
+    editor: fakeEditor,
+    preview,
+    showStatus: vi.fn(),
+    workspace,
+  } as unknown as Parameters<typeof viewsFeature.create>[0]);
+
+  hooks.commands?.["view.preview"]?.();
+  fakeEditor.hasFocus = false;
+  hooks.commands?.["view.split"]?.();
+
+  expect(focus).toHaveBeenCalledOnce();
+  expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+});
+
+it("AC-R2-01: tolerates missing contentDOM when restoring focus after preview mode", () => {
+  const workspace = document.querySelector<HTMLElement>("#workspace");
+  const preview = document.querySelector<HTMLElement>("#preview");
+  const editor = document.querySelector<HTMLElement>("#editor");
+  if (workspace === null || preview === null || editor === null) {
+    throw new Error("Missing view fixture");
+  }
+  const fakeEditor = {
+    hasFocus: true,
+    scrollDOM: editor,
+  };
+  const hooks = viewsFeature.create({
+    editor: fakeEditor,
+    preview,
+    showStatus: vi.fn(),
+    workspace,
+  } as unknown as Parameters<typeof viewsFeature.create>[0]);
+
+  hooks.commands?.["view.preview"]?.();
+  fakeEditor.hasFocus = false;
+  hooks.commands?.["view.split"]?.();
+
+  expect(workspace.dataset["viewMode"]).toBe("split");
+});
+
 it("does not expose commands when the view controller cannot start", () => {
   document.querySelector("#divider")?.remove();
 

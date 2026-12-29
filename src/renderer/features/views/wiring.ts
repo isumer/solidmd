@@ -30,6 +30,10 @@ export const viewsFeature: FeatureRegistration = {
     const controller = new ViewController({
       divider,
       editorScroll: context.editor.scrollDOM,
+      focusEditor: () => {
+        context.editor.contentDOM?.focus({ preventScroll: true });
+      },
+      isEditorFocused: () => context.editor.hasFocus === true,
       ...nativeOptions,
       preview: context.preview,
       skipInitialMeasurement: true,
