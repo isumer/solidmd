@@ -385,3 +385,56 @@ test("sanitises active and document-level raw HTML", {
     await closeEditor(application, page);
   }
 });
+
+async function expectEditableFallbackAfterStartupFailure(
+  stubHandler: (application: ElectronApplication) => Promise<void>,
+  expectedStatus: string,
+): Promise<void> {
+  const { application, page } = await launchEditor();
+  try {
+    await expect(page.getByTestId("tab")).toHaveCount(1);
+    await stubHandler(application);
+    await page.reload();
+
+    await expect(page.getByTestId("status")).toContainText(expectedStatus);
+    const tab = page.getByTestId("tab");
+    await expect(tab).toHaveCount(1);
+    await expect(tab).toContainText("Untitled");
+
+    const editor = page.getByTestId("editor").locator(".cm-content");
+    await editor.click();
+    await page.keyboard.type("# Fallback ready");
+    await expect(editor).toContainText("# Fallback ready");
+    await expect(page.getByTestId("preview").locator("h1")).toHaveText("Fallback ready");
+    await expect(page.getByTestId("tab-dirty")).toBeVisible();
+  } finally {
+    await closeEditor(application, page);
+  }
+}
+
+test("keeps an editable untitled tab when open-requests ready returns an error", async () => {
+  await expectEditableFallbackAfterStartupFailure(async (application) => {
+    await application.evaluate(({ ipcMain }) => {
+      ipcMain.removeHandler("file:open-requests-ready");
+      ipcMain.handle("file:open-requests-ready", () => ({
+        ok: false,
+        error: {
+          code: "UNKNOWN",
+          messageKey: "file.unknown",
+          params: { file: "startup", reason: "simulated ready error" },
+          retryable: false,
+        },
+      }));
+    });
+  }, "simulated ready error");
+});
+
+test("keeps an editable untitled tab when session restore rejects", async () => {
+  await expectEditableFallbackAfterStartupFailure(async (application) => {
+    await application.evaluate(({ ipcMain }) => {
+      ipcMain.removeHandler("session:load");
+      ipcMain.handle("session:load", () =>
+        Promise.reject(new Error("simulated session failure")));
+    });
+  }, "simulated session failure");
+});

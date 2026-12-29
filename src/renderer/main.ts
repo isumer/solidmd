@@ -2,6 +2,7 @@
 import { Text, type EditorState } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 
+import type { OpenRequestReady } from "../shared/ipc/file";
 import type { Result } from "../shared/ipc/result";
 import { parseHexColor, relativeLuminance } from "../shared/settings/appearance";
 import { formatMessage } from "./core/messages";
@@ -39,7 +40,7 @@ import {
   watchSystemTheme,
   type ResolvedTheme,
 } from "./features/background/background";
-import { beginStartup } from "./features/background/startup";
+import { beginStartup, completeStartup } from "./features/background/startup";
 import {
   installFeatureRegistrations,
   rewriteFeatureHtmlWith,
@@ -613,6 +614,37 @@ function nextMacrotask(): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, 0));
 }
 
+function ensureFallbackDocument(): void {
+  startupOpenCompleted = true;
+  if (registry.size === 0) {
+    activateDocument(createUntitled());
+  }
+}
+
+async function applyStartupReady(ready: OpenRequestReady): Promise<void> {
+  windowId = ready.windowId;
+  documentState.productName = ready.productName;
+  updateTitle();
+  if (startupOpenPromise === null) {
+    // Yield one macrotask so any open-request event queued alongside the ready reply lands first.
+    await nextMacrotask();
+  }
+  if (startupOpenPromise !== null) {
+    await startupOpenPromise;
+    startupOpenCompleted = true;
+    await nextMacrotask();
+  } else {
+    startupOpenCompleted = true;
+  }
+  const recovered = await lifecycle.recover();
+  if (!recovered) {
+    await lifecycle.restoreSession();
+  }
+  if (ready.notice) {
+    showStatus(ready.notice);
+  }
+}
+
 async function initialize(): Promise<void> {
   for (const action of ["cancel", "discard", "save"] as const) {
     const button = closePrompt.querySelector<HTMLButtonElement>(
@@ -640,39 +672,12 @@ async function initialize(): Promise<void> {
     showError: showUnexpectedError,
   });
   startupSettled = readyRequest;
-  try {
-    const ready = valueOrStatus(await readyRequest);
-    if (ready) {
-      windowId = ready.windowId;
-      documentState.productName = ready.productName;
-      updateTitle();
-      if (startupOpenPromise === null) {
-        // Yield one macrotask so any open-request event queued alongside the ready reply lands first.
-        await nextMacrotask();
-      }
-      if (startupOpenPromise !== null) {
-        await startupOpenPromise;
-        startupOpenCompleted = true;
-        await nextMacrotask();
-      } else {
-        startupOpenCompleted = true;
-      }
-      const recovered = await lifecycle.recover();
-      if (!recovered) {
-        await lifecycle.restoreSession();
-      }
-      if (registry.size === 0) {
-        const untitled = createUntitled();
-        activateDocument(untitled);
-        updateTitle();
-      }
-      if (ready.notice) {
-        showStatus(ready.notice);
-      }
-    }
-  } catch (error) {
-    showStatus(error instanceof Error ? error.message : String(error));
-  }
+  await completeStartup({
+    requestOpenRequests: readyRequest.then((result) => valueOrStatus(result)),
+    onReady: applyStartupReady,
+    ensureFallbackDocument,
+    showError: showUnexpectedError,
+  });
 }
 
 void initialize().catch(showUnexpectedError);
