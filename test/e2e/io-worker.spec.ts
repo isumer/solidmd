@@ -146,10 +146,22 @@ test("an argv file is editable within the cold-start budget", {
           const blocking = "blockingDuration" in entry && typeof entry.blockingDuration === "number"
             ? entry.blockingDuration
             : 0;
+          const scripts = "scripts" in entry && Array.isArray(entry.scripts)
+            ? entry.scripts.map((script: unknown) => {
+                if (typeof script !== "object" || script === null) return null;
+                const record = script as Record<string, unknown>;
+                return {
+                  fn: record["sourceFunctionName"],
+                  dur: Math.round(Number(record["duration"] ?? 0)),
+                  invoker: record["invoker"],
+                };
+              })
+            : [];
           loafs.push({
             start: Math.round(entry.startTime),
             duration: Number(entry.duration.toFixed(1)),
             blocking: Number(blocking.toFixed(1)),
+            scripts,
           });
         };
         const observer = new PerformanceObserver((list) => {
