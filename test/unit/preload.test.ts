@@ -172,6 +172,7 @@ describe("preload bridge", () => {
         "saveDocument",
         "saveSettings",
         "sendChanges",
+        "toggleFullScreen",
       ]
     `);
     expect(api).not.toHaveProperty("openPath");
@@ -188,8 +189,10 @@ describe("preload bridge", () => {
     await api.respondSessionClose({ allow: true, documents: [], id: 1 });
     await api.contributeMenu({
       fileMenuTitle: "File",
+      viewMenuTitle: "View",
       items: [{ id: "file-open", title: "Open", accelerator: "CmdOrCtrl+O" }],
     });
+    await api.toggleFullScreen();
     electron.invoke.mockResolvedValueOnce({
       ok: true,
       value: { grant: "workspace-root", name: "notes" },
@@ -208,8 +211,10 @@ describe("preload bridge", () => {
       ["session:close-result", { allow: true, documents: [], id: 1 }],
       ["menu:contribute", {
         fileMenuTitle: "File",
+        viewMenuTitle: "View",
         items: [{ id: "file-open", title: "Open", accelerator: "CmdOrCtrl+O" }],
       }],
+      ["window:toggle-full-screen", {}],
       ["workspace:choose-root", {}],
       ["workspace:open-file", { path: "notes/daily.md" }],
     ]);

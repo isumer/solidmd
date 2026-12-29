@@ -75,6 +75,7 @@ interface Api {
     Result<WorkspaceFileActionResponse>
   >;
   onWorkspaceChange(listener: (change: WorkspaceChangeMessage) => void): () => void;
+  toggleFullScreen(): Promise<Result<void>>;
 }
 
 declare global {

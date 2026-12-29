@@ -526,6 +526,7 @@ describe("main process", () => {
       "menu:contribute",
       "workspace:choose-root",
       "workspace:open-file",
+      "window:toggle-full-screen",
       "session:load",
       "session:close-result",
       "settings:read",

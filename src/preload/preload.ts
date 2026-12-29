@@ -51,6 +51,7 @@ import type {
   WorkspaceFileActionResponse,
   WorkspacePathRequest,
 } from "../shared/ipc/workspace";
+import type { WINDOW_CHANNELS as SharedWindowChannels } from "../shared/ipc/window";
 
 const FILE_CHANNELS = {
   openFile: "file:open",
@@ -88,6 +89,9 @@ const WORKSPACE_CHANNELS = {
   openFile: "workspace:open-file",
   renameFile: "workspace:rename-file",
 } as const satisfies typeof SharedWorkspaceChannels;
+const WINDOW_CHANNELS = {
+  toggleFullScreen: "window:toggle-full-screen",
+} as const satisfies typeof SharedWindowChannels;
 
 interface RendererPort {
   onmessage: ((event: { data: unknown }) => void) | null;
@@ -358,6 +362,7 @@ interface Api {
     Result<WorkspaceFileActionResponse>
   >;
   onWorkspaceChange(listener: (change: WorkspaceChangeMessage) => void): () => void;
+  toggleFullScreen(): Promise<Result<void>>;
 }
 
 function workspaceChange(value: unknown): WorkspaceChangeMessage | null {
@@ -519,6 +524,10 @@ const api: Api = {
   contributeMenu: (request) => ipcRenderer.invoke(
     MENU_CHANNELS.contribute,
     request,
+  ) as Promise<Result<void>>,
+  toggleFullScreen: () => ipcRenderer.invoke(
+    WINDOW_CHANNELS.toggleFullScreen,
+    {},
   ) as Promise<Result<void>>,
   onOpenRequest: (listener) => {
     const handler = (
