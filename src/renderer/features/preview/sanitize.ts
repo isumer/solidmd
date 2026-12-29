@@ -57,10 +57,6 @@ export function isSafeTextBlock(html: string): boolean {
   return SAFE_TEXT_BLOCK.test(html);
 }
 
-export function isSafeTextBlock(html: string): boolean {
-  return SAFE_TEXT_BLOCK.test(html);
-}
-
 export function sanitizeRenderedHtml(html: string): string {
   if (isSafeTextBlock(html)) {
     return html;
