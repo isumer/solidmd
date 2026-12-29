@@ -188,28 +188,74 @@ describe("atomicWrite", () => {
     expect(finalContent).toBe("second");
   });
 
-  it.skipIf(process.platform === "win32")("AC-R5-05: updates a symlink target without replacing the link", async () => {
+  if (process.platform === "linux" || process.platform === "darwin") {
+    it("AC-R5-05: updates a symlink target without replacing the link", async () => {
+      const directory = await temporaryDirectory();
+      const realTarget = path.join(directory, "real.md");
+      const linkTarget = path.join(directory, "linked.md");
+      await fs.writeFile(realTarget, "old content", "utf8");
+      await fs.symlink(realTarget, linkTarget);
+
+      await atomicWrite(linkTarget, "new content");
+
+      expect((await fs.lstat(linkTarget)).isSymbolicLink()).toBe(true);
+      await expect(fs.readFile(realTarget, "utf8")).resolves.toBe("new content");
+    });
+
+    it("AC-R5-06: preserves the target file mode", async () => {
+      const directory = await temporaryDirectory();
+      const target = path.join(directory, "document.md");
+      await fs.writeFile(target, "old content", { encoding: "utf8", mode: 0o640 });
+      await fs.chmod(target, 0o640);
+
+      await atomicWrite(target, "new content");
+
+      expect((await fs.stat(target)).mode & 0o7777).toBe(0o640);
+    });
+  }
+
+  it("writes to the resolved target and leaves the original path untouched", async () => {
     const directory = await temporaryDirectory();
-    const realTarget = path.join(directory, "real.md");
-    const linkTarget = path.join(directory, "linked.md");
-    await fs.writeFile(realTarget, "old content", "utf8");
-    await fs.symlink(realTarget, linkTarget);
+    const original = path.join(directory, "original.md");
+    const target = path.join(directory, "target.md");
+    await fs.writeFile(original, "link placeholder");
+    await fs.writeFile(target, "old content");
+    const fileSystem: AtomicWriteFs = {
+      open: (filePath, flags) => fs.open(filePath, flags),
+      rename: (oldPath, newPath) => fs.rename(oldPath, newPath),
+      unlink: (filePath) => fs.unlink(filePath),
+      realpath: async () => target,
+      stat: (filePath) => fs.stat(filePath),
+      chmod: (filePath, mode) => fs.chmod(filePath, mode),
+    };
 
-    await atomicWrite(linkTarget, "new content");
+    await atomicWrite(original, "new content", fileSystem);
 
-    expect((await fs.lstat(linkTarget)).isSymbolicLink()).toBe(true);
-    await expect(fs.readFile(realTarget, "utf8")).resolves.toBe("new content");
+    await expect(fs.readFile(target, "utf8")).resolves.toBe("new content");
+    await expect(fs.readFile(original, "utf8")).resolves.toBe("link placeholder");
   });
 
-  it.skipIf(process.platform === "win32")("AC-R5-06: preserves the target file mode", async () => {
+  it("writes and renames on Windows without reading or copying POSIX modes", async () => {
     const directory = await temporaryDirectory();
     const target = path.join(directory, "document.md");
-    await fs.writeFile(target, "old content", { encoding: "utf8", mode: 0o640 });
-    await fs.chmod(target, 0o640);
+    await fs.writeFile(target, "old content");
+    const fileSystem: AtomicWriteFs = {
+      open: (filePath, flags) => fs.open(filePath, flags),
+      rename: (oldPath, newPath) => fs.rename(oldPath, newPath),
+      unlink: (filePath) => fs.unlink(filePath),
+      realpath: (filePath) => fs.realpath(filePath),
+      async stat() {
+        throw new Error("Windows must not inspect POSIX mode");
+      },
+      async chmod() {
+        throw new Error("Windows must not copy POSIX mode");
+      },
+    };
 
-    await atomicWrite(target, "new content");
+    await atomicWrite(target, "replacement", fileSystem, "win32");
 
-    expect((await fs.stat(target)).mode & 0o7777).toBe(0o640);
+    await expect(fs.readFile(target, "utf8")).resolves.toBe("replacement");
+    expect(await fs.readdir(directory)).toEqual(["document.md"]);
   });
 
   it("AC-R5-07: retries transient Windows rename failures with backoff", async () => {
