@@ -18,7 +18,11 @@ import {
   recordShiftTable,
   resetLayout,
 } from "./previewDocuments";
-import { sanitizeRenderedHtml } from "./sanitize";
+import {
+  isSafeTextBlock,
+  sanitizeRenderedFragment,
+  sanitizeRenderedHtml,
+} from "./sanitize";
 
 export { PreviewDocuments } from "./previewDocuments";
 export { blockLine } from "./previewDocuments";
@@ -37,10 +41,12 @@ interface RenderWorkerWiring {
   currentVersion(): ReplicatedVersion;
   onResync(response: RenderResync): void;
   rewriteHtml(html: string): string;
+  rewriteFragment?(fragment: DocumentFragment): void;
   now?: () => number;
 }
 
 const BLOCK_CLASS = "preview-block";
+const IMG_TAG = /<img\b/i;
 // Blocks are packed into pages and pages into sections so content-visibility
 // skips whole regions without one containment decision per block: the cost of
 // re-checking containing elements grows with their count, so a flat list of
@@ -70,16 +76,29 @@ const DEFERRED_FILL_BLOCK_LIMIT = 512;
 // Patches insert into and remove from existing pages, so later pages can be
 // uneven: content-visibility needs a bounded page size, not an even one.
 
+function attachPendingSection(
+  preview: HTMLElement,
+  layout: BlockLayout,
+): void {
+  if (layout.section !== null && layout.section.parentElement !== preview) {
+    preview.append(layout.section);
+  }
+}
+
 function placeBlock(
   element: HTMLDivElement,
   wiring: RenderWorkerWiring,
   layout: BlockLayout,
+  deferSectionAttach = false,
 ): void {
   if (layout.page === null || layout.blocksInPage >= PAGE_BLOCK_LIMIT) {
     if (layout.section === null || layout.pagesInSection >= SECTION_PAGE_LIMIT) {
+      attachPendingSection(wiring.preview, layout);
       const section = document.createElement("div");
       section.className = "preview-section";
-      wiring.preview.append(section);
+      if (!deferSectionAttach) {
+        wiring.preview.append(section);
+      }
       layout.section = section;
       layout.pagesInSection = 0;
     }
@@ -92,6 +111,10 @@ function placeBlock(
   }
   (layout.page as HTMLDivElement).append(element);
   layout.blocksInPage += 1;
+  if (layout.pagesInSection >= SECTION_PAGE_LIMIT &&
+    layout.blocksInPage >= PAGE_BLOCK_LIMIT) {
+    attachPendingSection(wiring.preview, layout);
+  }
 }
 
 function createBlock(
@@ -140,17 +163,43 @@ function updateBlock(
   if (measurePhases) {
     performance.mark("preview-sanitize-start");
   }
-  const sanitized = sanitizeRenderedHtml(block.html);
-  if (measurePhases) {
-    performance.mark("preview-sanitize-end");
-    performance.mark("preview-rewrite-start");
+  if (wiring.rewriteFragment !== undefined) {
+    if (isSafeTextBlock(block.html)) {
+      if (measurePhases) {
+        performance.mark("preview-sanitize-end");
+        performance.mark("preview-rewrite-start");
+        performance.mark("preview-rewrite-end");
+        performance.mark("preview-dom-start");
+      }
+      updateBlockHtml(element, block.html);
+    } else {
+      const fragment = sanitizeRenderedFragment(block.html);
+      if (measurePhases) {
+        performance.mark("preview-sanitize-end");
+        performance.mark("preview-rewrite-start");
+      }
+      if (IMG_TAG.test(block.html)) {
+        wiring.rewriteFragment(fragment);
+      }
+      if (measurePhases) {
+        performance.mark("preview-rewrite-end");
+        performance.mark("preview-dom-start");
+      }
+      element.replaceChildren(fragment);
+    }
+  } else {
+    const sanitized = sanitizeRenderedHtml(block.html);
+    if (measurePhases) {
+      performance.mark("preview-sanitize-end");
+      performance.mark("preview-rewrite-start");
+    }
+    const rewritten = wiring.rewriteHtml(sanitized);
+    if (measurePhases) {
+      performance.mark("preview-rewrite-end");
+      performance.mark("preview-dom-start");
+    }
+    updateBlockHtml(element, rewritten);
   }
-  const rewritten = wiring.rewriteHtml(sanitized);
-  if (measurePhases) {
-    performance.mark("preview-rewrite-end");
-    performance.mark("preview-dom-start");
-  }
-  updateBlockHtml(element, rewritten);
   if (measurePhases) {
     performance.mark("preview-dom-end");
   }
@@ -164,6 +213,7 @@ function appendBlocks(
   elements: BlockElements,
   layout: BlockLayout,
   budget?: { milliseconds: number; now: () => number },
+  deferSectionAttach = false,
 ): number {
   const start = performance.now();
   const taskStartedAt = budget?.now() ?? 0;
@@ -171,7 +221,7 @@ function appendBlocks(
   for (const block of blocks) {
     const element = createBlock(block, version, shifts, wiring);
     elements.set(block.id, element);
-    placeBlock(element, wiring, layout);
+    placeBlock(element, wiring, layout, deferSectionAttach);
     appendedBlockCount += 1;
     if (budget !== undefined &&
       budget.now() - taskStartedAt >= budget.milliseconds) {
@@ -323,8 +373,10 @@ function applyBlocks(
       elements,
       layout,
       appendBudget,
+      elements.size > DEFERRED_FILL_BLOCK_LIMIT,
     );
   } else {
+    attachPendingSection(wiring.preview, layout);
     for (const shift of result.lineShifts ?? []) {
       shifts.push({ ...shift, version: result.version });
     }
@@ -340,6 +392,9 @@ function applyBlocks(
   }
   const appliedCompleteResult = result.mode === "patch" ||
     appliedBlockCount === result.blocks.length;
+  if (result.complete && appliedCompleteResult) {
+    attachPendingSection(wiring.preview, layout);
+  }
   wiring.preview.dataset["renderComplete"] = String(
     result.complete && appliedCompleteResult,
   );
@@ -458,16 +513,16 @@ export function wireRenderWorker(
     }
     const { scheduler } = globalThis as typeof globalThis & {
       scheduler?: {
-        postTask(callback: () => void, options: { priority: "background" }): Promise<void>;
+        postTask(callback: () => void, options: { priority: "user-visible" }): Promise<void>;
       };
     };
     if (pending.requestFill && scheduler !== undefined) {
-      // Yield to user input without paying nested timer clamps between fill slices.
+      // Yield to user-blocking input without starving behind frame work or timer clamps.
       void scheduler.postTask(() => {
         if (pendingAppend === pending) {
           flushAppend();
         }
-      }, { priority: "background" });
+      }, { priority: "user-visible" });
       return;
     }
     pending.timer = window.setTimeout(flushAppend, 0);
@@ -604,7 +659,12 @@ export function wireRenderWorker(
         timer: 0,
       };
       pendingAppend = pending;
-      deferAppend(pending, response.blocks.length > APPEND_FRAME_BLOCK_THRESHOLD);
+      const documentPreview = previews.getOrCreate(response.docId, response.epoch);
+      deferAppend(
+        pending,
+        documentPreview.elements.size <= DEFERRED_FILL_BLOCK_LIMIT &&
+          response.blocks.length > APPEND_FRAME_BLOCK_THRESHOLD,
+      );
       return;
     }
     const applied = applyAccepted(response, true);

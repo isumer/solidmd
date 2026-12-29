@@ -2,7 +2,11 @@
 
 import { describe, expect, it } from "vitest";
 
-import { sanitizeRenderedHtml } from "../../src/renderer/features/preview/sanitize";
+import {
+  isSafeTextBlock,
+  sanitizeRenderedFragment,
+  sanitizeRenderedHtml,
+} from "../../src/renderer/features/preview/sanitize";
 
 describe("sanitizeRenderedHtml", () => {
   it("AC-PERF-08: keeps a generated plain-text block byte-identical", () => {
@@ -70,5 +74,24 @@ describe("sanitizeRenderedHtml", () => {
     const result = sanitizeRenderedHtml('<img src="images/pic.png">');
 
     expect(result).toBe('<img src="images/pic.png">');
+  });
+
+  it("AC-SEC-04 AC-SEC-16: sanitises fragments with the same policy", () => {
+    expect(isSafeTextBlock('<p data-line="2">Plain text</p>\n')).toBe(true);
+    expect(isSafeTextBlock('<p data-line="2"><b>Rich</b></p>\n')).toBe(false);
+
+    const fragment = sanitizeRenderedFragment(
+      '<p data-line="1"><script>bad()</script>' +
+        '<img src="doc-asset://1/grant/pic.png" srcset="doc-asset://1/grant/pic.png 2x" onerror="bad()">' +
+        '<a href="doc-asset://1/grant/secret.md">Link</a></p>',
+    );
+    const host = document.createElement("div");
+    host.append(fragment);
+
+    expect(host.querySelector("script")).toBeNull();
+    expect(host.querySelector("img")?.getAttribute("src")).toBe("doc-asset://1/grant/pic.png");
+    expect(host.querySelector("img")?.getAttribute("srcset")).toBe("doc-asset://1/grant/pic.png 2x");
+    expect(host.querySelector("img")?.getAttribute("onerror")).toBeNull();
+    expect(host.querySelector("a")?.getAttribute("href")).toBeNull();
   });
 });

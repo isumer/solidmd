@@ -19,6 +19,7 @@ interface WiringOptions {
   preview?: HTMLElement;
   version?: { docId: string; epoch: number; version: number };
   rewriteHtml?: (html: string) => string;
+  rewriteFragment?: (fragment: DocumentFragment) => void;
   now?: () => number;
 }
 
@@ -42,6 +43,9 @@ function wiring(options: WiringOptions = {}) {
     currentVersion: () => options.version ?? { docId: "doc", epoch: 1, version: 1 },
     onResync,
     rewriteHtml,
+    ...(options.rewriteFragment !== undefined
+      ? { rewriteFragment: options.rewriteFragment }
+      : {}),
     now: options.now ?? (() => 0),
   });
   return { worker, preview, showStatus, showError, onResync, rewriteHtml, documents };
@@ -325,25 +329,38 @@ describe("preview render flow", () => {
       complete: false,
     });
 
-    expect(blocks(preview).map((block) => block.dataset["blockId"]))
-      .toEqual(["new-1"]);
+    expect(documentPreview.elements.has("new-1")).toBe(true);
+    expect(documentPreview.elements.has("new-2")).toBe(false);
     expect(worker.postMessage).not.toHaveBeenCalled();
     vi.runOnlyPendingTimers();
-    expect(blocks(preview).map((block) => block.dataset["blockId"]))
-      .toEqual(["new-1", "new-2"]);
+    expect(documentPreview.elements.has("new-2")).toBe(true);
+    expect(documentPreview.elements.has("new-3")).toBe(false);
     expect(worker.postMessage).not.toHaveBeenCalled();
     vi.runOnlyPendingTimers();
-    expect(blocks(preview).map((block) => block.dataset["blockId"]))
-      .toEqual(["new-1", "new-2", "new-3"]);
+    expect(documentPreview.elements.has("new-3")).toBe(true);
     expect(frames).toHaveLength(0);
     expect(worker.postMessage).toHaveBeenCalledExactlyOnceWith({
       op: "fill-ready", docId: "doc", epoch: 1, version: 1, token: 5,
     });
+    // Completing the fill attaches the deferred section to the preview DOM.
+    send(worker, {
+      id: 1,
+      docId: "doc",
+      epoch: 1,
+      version: 1,
+      ok: true,
+      mode: "append",
+      blocks: [],
+      fillToken: 5,
+      complete: true,
+    });
+    expect(blocks(preview).map((block) => block.dataset["blockId"]))
+      .toEqual(["new-1", "new-2", "new-3"]);
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
-  it("AC-PERF-10: yields split fill slices through background scheduler tasks when available", () => {
+  it("AC-PERF-10: yields split fill slices through scheduler tasks when available", () => {
     const tasks: Array<() => void> = [];
     const postTask = vi.fn((callback: () => void) => {
       tasks.push(callback);
@@ -375,12 +392,13 @@ describe("preview render flow", () => {
         { id: "new-2", startLine: 514, endLine: 515, html: "<p>two</p>" },
       ],
       fillToken: 6,
-      complete: false,
+      complete: true,
     });
 
-    expect(blocks(preview).map((block) => block.dataset["blockId"])).toEqual(["new-1"]);
+    expect(documentPreview.elements.has("new-1")).toBe(true);
+    expect(documentPreview.elements.has("new-2")).toBe(false);
     expect(postTask).toHaveBeenCalledOnce();
-    expect(postTask).toHaveBeenCalledWith(expect.any(Function), { priority: "background" });
+    expect(postTask).toHaveBeenCalledWith(expect.any(Function), { priority: "user-visible" });
     tasks.shift()?.();
     expect(blocks(preview).map((block) => block.dataset["blockId"]))
       .toEqual(["new-1", "new-2"]);
@@ -388,6 +406,45 @@ describe("preview render flow", () => {
       op: "fill-ready", docId: "doc", epoch: 1, version: 1, token: 6,
     });
     vi.unstubAllGlobals();
+  });
+
+  it("AC-PERF-09 AC-SEC-16: uses the fragment sanitizer path and flushes full deferred sections", () => {
+    const rewriteFragment = vi.fn((fragment: DocumentFragment) => {
+      fragment.querySelector("img")?.setAttribute("src", "doc-asset://1/grant/pic.png");
+    });
+    const { worker, preview, documents } = wiring({ rewriteFragment });
+    const documentPreview = documents.getOrCreate("doc", 1);
+    const existing = document.createElement("div");
+    for (let index = 0; index < 513; index += 1) {
+      documentPreview.elements.set(`existing-${String(index)}`, existing);
+    }
+    const batch = Array.from({ length: 100 }, (_, index) => ({
+      id: `sec-${String(index)}`,
+      startLine: 513 + index,
+      endLine: 514 + index,
+      html: index === 0
+        ? '<h1 data-line="513">Heading</h1>\n'
+        : index === 1
+          ? '<p data-line="514"><img src="pic.png" onerror="bad()"></p>\n'
+          : `<p data-line="${String(513 + index)}"><code>code</code></p>\n`,
+    }));
+
+    send(worker, {
+      id: 1,
+      docId: "doc",
+      epoch: 1,
+      version: 1,
+      ok: true,
+      mode: "append",
+      blocks: batch,
+      fillToken: 7,
+      complete: false,
+    });
+
+    expect(blocks(preview)).toHaveLength(100);
+    expect(rewriteFragment).toHaveBeenCalledOnce();
+    expect(preview.querySelector("img")?.getAttribute("src")).toBe("doc-asset://1/grant/pic.png");
+    expect(preview.querySelector("img")?.getAttribute("onerror")).toBeNull();
   });
 
   it("AC-PERF-09: keeps an eight-block fill batch off the frame-paced path", () => {

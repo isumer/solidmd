@@ -39,6 +39,7 @@ import {
   installFeatures,
   rewriteFeatureHtml,
 } from "./features/registry";
+import { rewriteAssetFragment } from "./features/preview/rewriteAssets";
 import renderWorkerUrl from "./workers/render/render.worker.ts?worker&url";
 import {
   attachDocument,
@@ -127,6 +128,10 @@ const renderController = new RenderController({
   preview,
   restartMessage: formatMessage("preview.workerRestarted", {}),
   rewriteHtml: (html) => rewriteFeatureHtml(html, {
+    windowId,
+    grant: activeDocument?.grant ?? null,
+  }),
+  rewriteFragment: (fragment) => rewriteAssetFragment(fragment, {
     windowId,
     grant: activeDocument?.grant ?? null,
   }),
