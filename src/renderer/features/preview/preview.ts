@@ -187,6 +187,9 @@ function initBlockElement(
   recordShiftTable(element, wiring.preview, shifts);
 }
 
+// Temporary AC-PERF-10 probe, enabled only for the observed open test.
+let applyPhases: { sanitizeMs: number; domMs: number } | undefined;
+
 function createBlock(
   block: RenderBlock,
   version: number,
@@ -228,6 +231,7 @@ function updateBlock(
   element.dataset["line"] = String(block.startLine);
   element.dataset["version"] = String(version);
   recordShiftTable(element, wiring.preview, shifts);
+  const phases = applyPhases;
   const measurePhases = measureNextPreviewBlock;
   measureNextPreviewBlock = false;
   if (measurePhases) {
@@ -241,9 +245,17 @@ function updateBlock(
         performance.mark("preview-rewrite-end");
         performance.mark("preview-dom-start");
       }
+      const domStart = phases === undefined ? 0 : performance.now();
       updateBlockHtml(element, block.html);
+      if (phases !== undefined) {
+        phases.domMs += performance.now() - domStart;
+      }
     } else {
+      const sanitizeStart = phases === undefined ? 0 : performance.now();
       const fragment = sanitizeRenderedFragment(block.html);
+      if (phases !== undefined) {
+        phases.sanitizeMs += performance.now() - sanitizeStart;
+      }
       if (measurePhases) {
         performance.mark("preview-sanitize-end");
         performance.mark("preview-rewrite-start");
@@ -255,10 +267,18 @@ function updateBlock(
         performance.mark("preview-rewrite-end");
         performance.mark("preview-dom-start");
       }
+      const domStart = phases === undefined ? 0 : performance.now();
       element.replaceChildren(fragment);
+      if (phases !== undefined) {
+        phases.domMs += performance.now() - domStart;
+      }
     }
   } else {
+    const sanitizeStart = phases === undefined ? 0 : performance.now();
     const sanitized = sanitizeRenderedHtml(block.html);
+    if (phases !== undefined) {
+      phases.sanitizeMs += performance.now() - sanitizeStart;
+    }
     if (measurePhases) {
       performance.mark("preview-sanitize-end");
       performance.mark("preview-rewrite-start");
@@ -268,7 +288,11 @@ function updateBlock(
       performance.mark("preview-rewrite-end");
       performance.mark("preview-dom-start");
     }
+    const domStart = phases === undefined ? 0 : performance.now();
     updateBlockHtml(element, rewritten);
+    if (phases !== undefined) {
+      phases.domMs += performance.now() - domStart;
+    }
   }
   if (measurePhases) {
     performance.mark("preview-dom-end");
@@ -296,6 +320,7 @@ function appendBlocks(
 ): AppendOutcome {
   const start = performance.now();
   const taskStartedAt = budget?.now() ?? 0;
+  const phases = applyPhases;
   let appendedBlockCount = 0;
   let flushedChapters = false;
   if (wiring.rewriteFragment !== undefined && !measureNextPreviewBlock &&
@@ -315,12 +340,17 @@ function appendBlocks(
           }
         }
       }
+      // The batch timer includes wrapper extraction and any fragment rewrite.
+      const sanitizeStart = phases === undefined ? 0 : performance.now();
       const prebuilt = batchHtmls.length >= 2
         ? sanitizeRenderedBlockBatch(
           batchHtmls,
           hasImages ? wiring.rewriteFragment : undefined,
         )
         : null;
+      if (phases !== undefined && batchHtmls.length >= 2) {
+        phases.sanitizeMs += performance.now() - sanitizeStart;
+      }
       let prebuiltCursor = 0;
       for (let index = offset; index < sliceEnd; index += 1) {
         const block = blocks[index] as RenderBlock;
@@ -333,7 +363,12 @@ function appendBlocks(
           element = createBlock(block, version, shifts, wiring);
         }
         elements.set(block.id, element);
-        if (placeBlock(element, wiring, layout, deferChapterAttach)) {
+        const domStart = phases === undefined ? 0 : performance.now();
+        const flushed = placeBlock(element, wiring, layout, deferChapterAttach);
+        if (phases !== undefined) {
+          phases.domMs += performance.now() - domStart;
+        }
+        if (flushed) {
           flushedChapters = true;
         }
         appendedBlockCount += 1;
@@ -347,7 +382,12 @@ function appendBlocks(
     for (const block of blocks) {
       const element = createBlock(block, version, shifts, wiring);
       elements.set(block.id, element);
-      if (placeBlock(element, wiring, layout, deferChapterAttach)) {
+      const domStart = phases === undefined ? 0 : performance.now();
+      const flushed = placeBlock(element, wiring, layout, deferChapterAttach);
+      if (phases !== undefined) {
+        phases.domMs += performance.now() - domStart;
+      }
+      if (flushed) {
         flushedChapters = true;
       }
       appendedBlockCount += 1;
@@ -652,6 +692,10 @@ export function wireRenderWorker(
   let pendingComplete: { docId: string; frame: number; timer: number } | null = null;
   const queuedResponses: RenderResponse[] = [];
   let queuedResponseTimer = 0;
+  let measureApplyPhases = false;
+  wiring.preview.addEventListener("preview-apply-probe", () => {
+    measureApplyPhases = true;
+  }, { once: true });
 
   function cancelPendingComplete(): void {
     if (pendingComplete === null) {
@@ -722,7 +766,7 @@ export function wireRenderWorker(
   ): AppliedRenderResult => {
     performance.clearMarks("preview-apply-start");
     performance.clearMarks("preview-apply-end");
-    performance.mark("preview-apply-start");
+    const applyStart = performance.mark("preview-apply-start").startTime;
     const documentPreview = previews.getOrCreate(response.docId, response.epoch);
     // A response for a document that is not shown must not touch the status
     // line or the error banner the shown document owns.
@@ -734,16 +778,34 @@ export function wireRenderWorker(
         showStatus: () => undefined,
         showError: () => undefined,
       };
-    const applied = applyRenderResult(
-      response,
-      documentPreview.shifts,
-      documentWiring,
-      documentPreview.elements,
-      documentPreview.layout,
-      { milliseconds: APPEND_TASK_BUDGET_MS, now },
-      display,
-    );
-    performance.mark("preview-apply-end");
+    const phases = measureApplyPhases ? { sanitizeMs: 0, domMs: 0 } : undefined;
+    applyPhases = phases;
+    let applied: AppliedRenderResult;
+    try {
+      applied = applyRenderResult(
+        response,
+        documentPreview.shifts,
+        documentWiring,
+        documentPreview.elements,
+        documentPreview.layout,
+        { milliseconds: APPEND_TASK_BUDGET_MS, now },
+        display,
+      );
+    } finally {
+      applyPhases = undefined;
+    }
+    const applyEnd = performance.mark("preview-apply-end").startTime;
+    if (phases !== undefined) {
+      performance.measure("preview-apply-phases", {
+        start: applyStart,
+        end: applyEnd,
+        detail: {
+          blocks: applied.appliedBlockCount,
+          mode: response.ok ? response.mode : "error",
+          ...phases,
+        },
+      });
+    }
     if (applied.accepted && response.ok) {
       if (pendingComplete !== null &&
         (display || pendingComplete.docId === response.docId)) {

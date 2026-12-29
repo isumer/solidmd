@@ -484,6 +484,9 @@ test("AC-PERF-10: opening a 20 MB document keeps every main-thread task under 10
   const { application, page } = await launchEditor();
   try {
     await startLongTaskProbe(page);
+    if (process.platform === "darwin") {
+      await page.getByTestId("preview").dispatchEvent("preview-apply-probe");
+    }
     await expect(page.getByTestId("editor").locator(".cm-content")).toBeVisible();
     await openLargeThroughMenu(application, page, large20);
     await expect(page.getByTestId("editor").locator(".cm-content")).toContainText(
@@ -503,6 +506,14 @@ test("AC-PERF-10: opening a 20 MB document keeps every main-thread task under 10
         longtasks: scope.__longTaskProbe?.longtasks ?? [],
         marks: scope.__longTaskProbe?.marks ?? [],
         frames: scope.__longTaskProbe?.frames ?? [],
+        applies: performance.getEntriesByName("preview-apply-phases", "measure")
+          .map((entry) => ({
+            start: entry.startTime,
+            duration: entry.duration,
+            detail: (entry as PerformanceMeasure).detail as {
+              blocks: number; mode: string; sanitizeMs: number; domMs: number;
+            },
+          })),
         blocks: document.querySelectorAll("#preview .preview-block").length,
       };
     });
@@ -514,7 +525,15 @@ test("AC-PERF-10: opening a 20 MB document keeps every main-thread task under 10
       `max=${Math.max(...afterOpen.map((entry) => entry.duration), 0).toFixed(1)} ms ` +
       `blocks=${String(probe.blocks)}`,
     );
-    console.log(`AC-PERF-10 open attribution: ${diagnostics}`);
+    const largest = afterOpen.reduce<(typeof afterOpen)[number] | undefined>(
+      (current, task) => current === undefined || task.duration > current.duration ? task : current,
+      undefined,
+    );
+    const overlappingApplies = largest === undefined ? [] : probe.applies.filter((apply) =>
+      apply.start < largest.start + largest.duration &&
+      apply.start + apply.duration > largest.start);
+    console.log(`AC-PERF-10 open attribution: ${diagnostics} ` +
+      `applySlices=${JSON.stringify(overlappingApplies)}`);
     expect(probe.blocks).toBeGreaterThan(1);
     expect(
       afterOpen.filter((entry) => entry.duration >= 100),
