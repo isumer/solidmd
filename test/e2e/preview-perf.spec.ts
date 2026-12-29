@@ -767,87 +767,26 @@ test("AC-PERF-08: one keystroke patches only the changed block under 8 ms p95", 
   }
 });
 
-interface SlowFrameMeta {
-  frameIndex: number;
-  startMs: number;
-  endMs: number;
-  durationMs: number;
-  scrollStepIndex: number;
-  scrollTop: number;
-}
-
-interface VisibilitySample {
-  atMs: number;
-  skipped: boolean;
-  className: string;
-}
-
-interface ScrollProbeResult {
+interface ScrollProbe {
   active: boolean;
   done: boolean;
   frames: number[];
   longtasks: number[];
   loafs: LongAnimationFrame[];
   scrollSteps: number[];
-  lastScrollTop: number;
-  slowFrameMeta: SlowFrameMeta[];
-  visibilityTotal: number;
-  visibilityRevealed: number;
-  visibilitySkipped: number;
-  visibilitySamples: VisibilitySample[];
-}
-
-interface ScrollProbe extends ScrollProbeResult {
-  cleanup?: () => void;
 }
 
 async function startScrollProbe(page: Page): Promise<void> {
   await page.evaluate(() => {
-    const probe: ScrollProbe = {
+    const probe = {
       active: true,
       done: false,
-      frames: [],
-      longtasks: [],
-      loafs: [],
-      scrollSteps: [],
-      lastScrollTop: 0,
-      slowFrameMeta: [],
-      visibilityTotal: 0,
-      visibilityRevealed: 0,
-      visibilitySkipped: 0,
-      visibilitySamples: [],
+      frames: [] as number[],
+      longtasks: [] as number[],
+      loafs: [] as LongAnimationFrame[],
+      scrollSteps: [] as number[],
     };
     (window as unknown as { __scrollProbe?: ScrollProbe }).__scrollProbe = probe;
-    const preview = document.querySelector<HTMLElement>("#preview");
-    const onVisibility = (event: Event): void => {
-      if (!probe.active) {
-        return;
-      }
-      const skipped = (event as Event & { skipped?: boolean }).skipped === true;
-      probe.visibilityTotal += 1;
-      if (skipped) {
-        probe.visibilitySkipped += 1;
-      } else {
-        probe.visibilityRevealed += 1;
-      }
-      if (probe.visibilitySamples.length < 512) {
-        const target = event.target;
-        probe.visibilitySamples.push({
-          atMs: performance.now(),
-          skipped,
-          className: target instanceof HTMLElement ? target.className : "",
-        });
-      }
-    };
-    preview?.addEventListener("contentvisibilityautostatechange", onVisibility, {
-      capture: true,
-      passive: true,
-    });
-    probe.cleanup = () => {
-      preview?.removeEventListener("contentvisibilityautostatechange", onVisibility, {
-        capture: true,
-      });
-    };
     new PerformanceObserver((list) => {
       for (const entry of list.getEntries()) {
         probe.longtasks.push(entry.duration);
@@ -875,19 +814,7 @@ async function startScrollProbe(page: Page): Promise<void> {
     let previous = 0;
     const tick = (time: number): void => {
       if (previous > 0) {
-        const duration = time - previous;
-        const frameIndex = probe.frames.length;
-        probe.frames.push(duration);
-        if (duration > 32) {
-          probe.slowFrameMeta.push({
-            frameIndex,
-            startMs: previous,
-            endMs: time,
-            durationMs: duration,
-            scrollStepIndex: probe.scrollSteps.length,
-            scrollTop: probe.lastScrollTop,
-          });
-        }
+        probe.frames.push(time - previous);
       }
       previous = time;
       if (probe.active) {
@@ -898,7 +825,7 @@ async function startScrollProbe(page: Page): Promise<void> {
   });
 }
 
-async function flingPreview(page: Page): Promise<ScrollProbeResult> {
+async function flingPreview(page: Page): Promise<ScrollProbe> {
   // Drive the fling entirely inside the renderer so protocol round-trips do not
   // show up as missed frames.
   await page.evaluate(() => {
@@ -915,9 +842,7 @@ async function flingPreview(page: Page): Promise<ScrollProbeResult> {
         return;
       }
       const stepStarted = performance.now();
-      const nextScrollTop = preview.scrollTop + 400;
-      preview.scrollTop = nextScrollTop;
-      probe.lastScrollTop = nextScrollTop;
+      preview.scrollTop += 400;
       probe.scrollSteps.push(performance.now() - stepStarted);
       requestAnimationFrame(step);
     };
@@ -935,21 +860,8 @@ async function flingPreview(page: Page): Promise<ScrollProbeResult> {
       throw new Error("Scroll probe missing");
     }
     probe.active = false;
-    probe.cleanup?.();
-    return {
-      active: probe.active,
-      done: probe.done,
-      frames: probe.frames,
-      longtasks: probe.longtasks,
-      loafs: probe.loafs,
-      scrollSteps: probe.scrollSteps,
-      lastScrollTop: probe.lastScrollTop,
-      slowFrameMeta: probe.slowFrameMeta,
-      visibilityTotal: probe.visibilityTotal,
-      visibilityRevealed: probe.visibilityRevealed,
-      visibilitySkipped: probe.visibilitySkipped,
-      visibilitySamples: probe.visibilitySamples,
-    };
+    return { active: probe.active, done: probe.done, frames: probe.frames,
+      longtasks: probe.longtasks, loafs: probe.loafs, scrollSteps: probe.scrollSteps };
   });
 }
 
@@ -969,22 +881,6 @@ async function expectSmoothScroll(page: Page, label: string): Promise<void> {
     `${label} LoAF attribution: ` +
     `${frameDiagnostics({ start: 0, duration: Number.MAX_SAFE_INTEGER }, probe.loafs) || "none"}`,
   );
-  if (probe.slowFrameMeta.length > 0 || probe.visibilityTotal > 0) {
-    const slowSummary = probe.slowFrameMeta.map((meta) => {
-      const nearby = probe.visibilitySamples
-        .filter((sample) => sample.atMs >= meta.startMs - 20 && sample.atMs <= meta.endMs + 20)
-        .map((sample) =>
-          `${sample.className || "unknown"}:${sample.skipped ? "skip" : "show"}@${sample.atMs.toFixed(1)}`);
-      return `f#${String(meta.frameIndex)} ${meta.startMs.toFixed(1)}-${meta.endMs.toFixed(1)}ms ` +
-        `(${meta.durationMs.toFixed(1)}ms step=${String(meta.scrollStepIndex)} ` +
-        `y=${String(meta.scrollTop)} vis=[${nearby.join(", ")}])`;
-    }).join("; ");
-    console.log(
-      `${label} slow/visibility: visTotal=${String(probe.visibilityTotal)} ` +
-      `revealed=${String(probe.visibilityRevealed)} skipped=${String(probe.visibilitySkipped)} ` +
-      `slow=[${slowSummary || "none"}]`,
-    );
-  }
   expect(slowFrames).toEqual([]);
   expect(probe.longtasks).toEqual([]);
 }
