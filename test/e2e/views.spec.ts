@@ -601,10 +601,10 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
               t: relNow(),
             });
           };
-          return Reflect.apply(nativeSetTimeout, window, [wrapped, timeout]) as number;
+          return Reflect.apply(nativeSetTimeout, window, [wrapped, timeout]);
         }
-        return Reflect.apply(nativeSetTimeout, window, [handler, timeout, ...args]) as number;
-      }) as typeof window.setTimeout;
+        return Reflect.apply(nativeSetTimeout, window, [handler, timeout, ...args]);
+      }) as unknown as typeof window.setTimeout;
     }, clock);
     const mainOrigin = clock.mainOrigin;
     const [measurements] = await Promise.all([
