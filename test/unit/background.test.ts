@@ -6,7 +6,7 @@ import {
   resolveSystemTheme,
   watchSystemTheme,
 } from "../../src/renderer/features/background/background";
-import { beginStartup } from "../../src/renderer/features/background/startup";
+import { beginStartup, completeStartup } from "../../src/renderer/features/background/startup";
 
 function createMockElements() {
   const editorHost = document.createElement("div");
@@ -219,5 +219,87 @@ describe("settings startup", () => {
     await Promise.resolve();
     expect(calls).toEqual(["document", "open-requests", "settings"]);
     expect(showError).toHaveBeenCalledWith(new Error("settings read failed"));
+  });
+
+  it("ensures a fallback document when open-requests ready returns an error result", async () => {
+    const calls: string[] = [];
+    const showError = vi.fn();
+
+    await completeStartup({
+      requestOpenRequests: Promise.resolve(undefined),
+      onReady: () => {
+        calls.push("ready");
+        return Promise.resolve();
+      },
+      ensureFallbackDocument: () => {
+        calls.push("fallback");
+      },
+      showError,
+    });
+
+    expect(calls).toEqual(["fallback"]);
+    expect(showError).not.toHaveBeenCalled();
+  });
+
+  it("shows the error and ensures a fallback document when open-requests ready rejects", async () => {
+    const calls: string[] = [];
+    const showError = vi.fn();
+    const failure = new Error("open-requests failed");
+
+    await completeStartup({
+      requestOpenRequests: Promise.reject(failure),
+      onReady: () => {
+        calls.push("ready");
+        return Promise.resolve();
+      },
+      ensureFallbackDocument: () => {
+        calls.push("fallback");
+      },
+      showError,
+    });
+
+    expect(calls).toEqual(["fallback"]);
+    expect(showError).toHaveBeenCalledWith(failure);
+  });
+
+  it("shows the error and ensures a fallback document when draft or session restore rejects", async () => {
+    const calls: string[] = [];
+    const showError = vi.fn();
+    const failure = new Error("restore failed");
+
+    await completeStartup({
+      requestOpenRequests: Promise.resolve({ windowId: 1 }),
+      onReady: () => {
+        calls.push("ready");
+        return Promise.reject(failure);
+      },
+      ensureFallbackDocument: () => {
+        calls.push("fallback");
+      },
+      showError,
+    });
+
+    expect(calls).toEqual(["ready", "fallback"]);
+    expect(showError).toHaveBeenCalledWith(failure);
+  });
+
+  it("runs fallback check after a ready startup succeeds", async () => {
+    const calls: string[] = [];
+    const showError = vi.fn();
+
+    await completeStartup({
+      requestOpenRequests: Promise.resolve({ windowId: 1 }),
+      onReady: () => {
+        calls.push("ready");
+        return Promise.resolve();
+      },
+      ensureFallbackDocument: () => {
+        calls.push("fallback");
+      },
+      showError,
+    });
+
+    expect(calls).toEqual(["ready", "fallback"]);
+    expect(showError).not.toHaveBeenCalled();
   });
 });

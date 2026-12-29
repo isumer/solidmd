@@ -528,6 +528,7 @@ describe("main process", () => {
       "workspace:list-children",
       "workspace:open-file",
       "window:toggle-full-screen",
+      "window:set-full-screen",
       "session:load",
       "session:close-result",
       "settings:read",
@@ -650,6 +651,7 @@ describe("main process", () => {
         secure: true,
         supportFetchAPI: true,
         allowServiceWorkers: false,
+        codeCache: true,
       },
     }, {
       scheme: "doc-asset",
@@ -906,6 +908,46 @@ describe("main process", () => {
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('"event":"io-worker-exit"'));
   });
 
+  it("attaches the io-worker port on dom-ready without duplicating on did-finish-load", async () => {
+    await loadMain();
+    await readyApplication();
+    const window = electron.BrowserWindowMock.instances[0];
+    const worker = electron.UtilityProcessMock.instances[0];
+    await vi.waitFor(() => expect(worker?.pid).toBeDefined());
+
+    window?.webHandlers.get("dom-ready")?.();
+    await vi.waitFor(() => expect(window?.webContents.postMessage)
+      .toHaveBeenCalledWith("io:port", null, [expect.anything()]));
+    expect(window?.webContents.postMessage).toHaveBeenCalledTimes(1);
+
+    window?.webHandlers.get("did-finish-load")?.();
+    await Promise.resolve();
+    expect(window?.webContents.postMessage).toHaveBeenCalledTimes(1);
+
+    window?.webHandlers.get("did-finish-load")?.();
+    await vi.waitFor(() => expect(window?.webContents.postMessage).toHaveBeenCalledTimes(2));
+  });
+
+  it("skips startup open preparation when the initial window is already destroyed", async () => {
+    fileSystem.stat.mockResolvedValue({ isFile: () => true });
+    process.argv = ["electron", "document.md"];
+    await loadMain();
+    const destroyBeforeReady = vi.spyOn(
+      electron.BrowserWindowMock.prototype,
+      "isDestroyed",
+    ).mockReturnValue(true);
+
+    try {
+      await readyApplication();
+      const worker = electron.UtilityProcessMock.instances[0];
+      expect(worker?.posts ?? []).not.toContainEqual(expect.objectContaining({
+        message: expect.objectContaining({ type: "registerGrant" }),
+      }));
+    } finally {
+      destroyBeforeReady.mockRestore();
+    }
+  });
+
   it("closes without waiting for a renderer that has not become ready", async () => {
     await loadMain();
     await readyApplication();
@@ -1058,5 +1100,33 @@ describe("main process", () => {
       // plain macOS close, not the cancelled quit.
       expect(electron.app.quit).not.toHaveBeenCalled();
     });
+  });
+
+  it("AC-R2-04: forwards native full-screen transitions only to the trusted renderer", async () => {
+    await loadMain();
+    await readyApplication();
+    const window = electron.BrowserWindowMock.instances[0];
+    if (!window) {
+      throw new Error("missing application window");
+    }
+
+    window.windowHandlers.get("enter-full-screen")?.();
+    window.windowHandlers.get("leave-full-screen")?.();
+    expect(window.webContents.send).toHaveBeenCalledWith(
+      "window:full-screen-changed",
+      { fullScreen: true },
+    );
+    expect(window.webContents.send).toHaveBeenCalledWith(
+      "window:full-screen-changed",
+      { fullScreen: false },
+    );
+
+    const calls = window.webContents.send.mock.calls.length;
+    window.mainFrame.url = "https://example.com";
+    window.windowHandlers.get("leave-full-screen")?.();
+    window.mainFrame.url = "app://bundle/index.html";
+    window.destroyed = true;
+    window.windowHandlers.get("enter-full-screen")?.();
+    expect(window.webContents.send).toHaveBeenCalledTimes(calls);
   });
 });

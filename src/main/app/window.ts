@@ -6,7 +6,9 @@ import {
   registerTrustedWindow,
   unregisterTrustedWindow,
 } from "../ipc/handle";
+import { WINDOW_CHANNELS } from "../../shared/ipc/window";
 import { APP_ENTRY_URL } from "./appProtocol";
+import { markMainStartup } from "./startupTimings";
 
 let mainWindow: BrowserWindow | null = null;
 
@@ -90,15 +92,42 @@ export function createWindow(
     dependencies.logProcessEvent,
     dependencies.openExternalBackstop,
   );
-  window.webContents.on("did-finish-load", () => {
+  let domReadyAttached = false;
+  const attachPort = (): void => {
     void dependencies.attachIoPort(window).catch((error) => {
       dependencies.logProcessEvent("io-port", error);
     });
+  };
+  window.webContents.on("dom-ready", () => {
+    markMainStartup("webDomReady");
+    domReadyAttached = true;
+    attachPort();
+  });
+  window.webContents.on("did-finish-load", () => {
+    markMainStartup("webDidFinishLoad");
+    if (domReadyAttached) {
+      domReadyAttached = false;
+      return;
+    }
+    attachPort();
   });
   window.once("ready-to-show", () => {
+    markMainStartup("windowReadyToShow");
     if (!window.isDestroyed()) {
       window.show();
     }
+  });
+  const sendFullScreenChanged = (fullScreen: boolean): void => {
+    if (window.isDestroyed() || window.webContents.mainFrame.url !== APP_ENTRY_URL) {
+      return;
+    }
+    window.webContents.send(WINDOW_CHANNELS.fullScreenChanged, { fullScreen });
+  };
+  window.on("enter-full-screen", () => {
+    sendFullScreenChanged(true);
+  });
+  window.on("leave-full-screen", () => {
+    sendFullScreenChanged(false);
   });
   let closeAllowed = false;
   window.on("close", (event) => {
@@ -128,6 +157,8 @@ export function createWindow(
       mainWindow = null;
     }
   });
+  markMainStartup("loadUrlStart");
   void window.loadURL(APP_ENTRY_URL);
+  markMainStartup("loadUrlCalled");
   return window;
 }

@@ -28,6 +28,7 @@ import {
   registerApplicationEvents,
   registerOpenRequestIpcHandler,
 } from "./app/startup";
+import { markMainStartup } from "./app/startupTimings";
 import { CloseRequestBroker } from "./app/closeRequests";
 import { applyMenuContribution } from "./app/menu";
 import { createContributionPump } from "./app/menuContribution";
@@ -53,6 +54,8 @@ import {
 } from "./update/updateCheck";
 import { SESSION_CHANNELS } from "../shared/ipc/session";
 import type { Settings } from "../shared/settings/settings";
+
+markMainStartup("mainEntry");
 
 const rendererDirectory = path.join(__dirname, "../renderer");
 // Electron accepts this registration only once, so both schemes go in one call.

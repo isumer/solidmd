@@ -13,6 +13,7 @@ import { handle } from "../ipc/handle";
 import type { DocumentGrantService } from "../services/documentGrants";
 import { isFile } from "../services/fileDialogs";
 import { createMenu } from "./menu";
+import { markMainStartup } from "./startupTimings";
 import { getMainWindow } from "./window";
 
 export interface DataDirectoryInput {
@@ -91,17 +92,24 @@ export async function detectDataDirectory(input: {
   });
 }
 
-interface OpenRequestDependencies {
-  deliver(filePath: string): Promise<void>;
-  isFile(filePath: string): Promise<boolean>;
+interface PreparedOpenRequest {
+  windowId: number;
+  reference: DocumentReference;
 }
 
-export class OpenRequests {
+interface OpenRequestDependencies<Prepared = PreparedOpenRequest> {
+  deliver(filePath: string, prepared?: Prepared): Promise<void>;
+  isFile(filePath: string): Promise<boolean>;
+  prepare?(filePath: string): Promise<Prepared | undefined>;
+}
+
+export class OpenRequests<Prepared = PreparedOpenRequest> {
   private readonly pending: string[] = [];
+  private readonly prepared = new Map<string, Promise<Prepared | undefined>>();
   private operation = Promise.resolve();
   private rendererReady = false;
 
-  constructor(private readonly dependencies: OpenRequestDependencies) {}
+  constructor(private readonly dependencies: OpenRequestDependencies<Prepared>) {}
 
   enqueueArguments(arguments_: readonly string[], cwd: string): Promise<void> {
     return this.enqueue(async () => {
@@ -128,6 +136,20 @@ export class OpenRequests {
     });
   }
 
+  preparePending(): Promise<void> {
+    return this.enqueue(async () => {
+      const prepare = this.dependencies.prepare;
+      if (this.rendererReady || !prepare) {
+        return;
+      }
+      for (const filePath of this.pending) {
+        if (!this.prepared.has(filePath)) {
+          this.prepared.set(filePath, prepare(filePath).catch(() => undefined));
+        }
+      }
+    });
+  }
+
   setRendererReady(): Promise<void> {
     return this.enqueue(async () => {
       this.rendererReady = true;
@@ -149,7 +171,12 @@ export class OpenRequests {
     while (this.rendererReady && this.pending.length > 0) {
       const filePath = this.pending.shift();
       if (filePath) {
-        await this.dependencies.deliver(filePath);
+        const preparedTask = this.prepared.get(filePath);
+        this.prepared.delete(filePath);
+        const prepared = preparedTask ? await preparedTask : undefined;
+        await (prepared !== undefined
+          ? this.dependencies.deliver(filePath, prepared)
+          : this.dependencies.deliver(filePath));
       }
     }
   }
@@ -157,16 +184,33 @@ export class OpenRequests {
 
 let startupNotice: string | null = null;
 
+async function prepareOpenRequest(
+  fileService: DocumentGrantService,
+  filePath: string,
+): Promise<PreparedOpenRequest | undefined> {
+  const mainWindow = getMainWindow();
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return undefined;
+  }
+  return {
+    windowId: mainWindow.id,
+    reference: await fileService.openPath(mainWindow.id, filePath),
+  };
+}
+
 async function deliverOpenRequest(
   fileService: DocumentGrantService,
   filePath: string,
+  prepared?: PreparedOpenRequest,
 ): Promise<void> {
   const mainWindow = getMainWindow();
   if (!mainWindow || mainWindow.isDestroyed()) {
     return;
   }
   try {
-    const opened = await fileService.openPath(mainWindow.id, filePath);
+    const opened = prepared?.windowId === mainWindow.id
+      ? prepared.reference
+      : await fileService.openPath(mainWindow.id, filePath);
     mainWindow.webContents.send(FILE_CHANNELS.openRequest, {
       ok: true,
       value: opened,
@@ -181,8 +225,9 @@ async function deliverOpenRequest(
 
 export function createOpenRequests(fileService: DocumentGrantService): OpenRequests {
   return new OpenRequests({
-    deliver: async (filePath) => deliverOpenRequest(fileService, filePath),
+    deliver: async (filePath, prepared) => deliverOpenRequest(fileService, filePath, prepared),
     isFile,
+    prepare: async (filePath) => prepareOpenRequest(fileService, filePath),
   });
 }
 
@@ -272,11 +317,13 @@ export async function initializeApplication(
   applicationReady: () => void,
   checkForUpdates: () => void,
 ): Promise<void> {
+  markMainStartup("initStart");
   const dataDirectory = await detectDataDirectory({
     executablePath: process.execPath,
     defaultUserData: app.getPath("userData"),
     ...(process.env.APPIMAGE ? { appImagePath: process.env.APPIMAGE } : {}),
   });
+  markMainStartup("dataDirDone");
   startupNotice = dataDirectory.notice ?? null;
   app.setPath("userData", dataDirectory.path);
   // Chromium keeps its lock files in userData, so locking first would write to the
@@ -285,19 +332,22 @@ export async function initializeApplication(
     app.quit();
     return;
   }
+  markMainStartup("lockAcquired");
   const startupRequests = openRequests.enqueueArguments(
     userFileArguments(process.argv),
     process.cwd(),
   );
   await app.whenReady();
+  markMainStartup("whenReady");
   applicationReady();
-  // The renderer loads in its own process, so the window starts first and the
-  // menu is built while it loads. OpenRequests runs its operations in order,
-  // so argv files still reach the renderer before its ready call is handled.
-  // The menu is installed in this same task, before any renderer contribution
-  // can arrive.
-  startIoWorker();
+  markMainStartup("appReadyDone");
+  // Open the window before spawning the worker so window startup does not contend for CPU.
   createApplicationWindow();
+  markMainStartup("windowCreated");
+  startIoWorker();
+  markMainStartup("ioWorkerStarted");
   createMenu(checkForUpdates);
+  markMainStartup("menuCreated");
   await startupRequests;
+  await openRequests.preparePending();
 }

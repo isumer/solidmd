@@ -2,6 +2,7 @@
 import { Text, type EditorState } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 
+import type { OpenRequestReady } from "../shared/ipc/file";
 import type { Result } from "../shared/ipc/result";
 import { parseHexColor, relativeLuminance } from "../shared/settings/appearance";
 import { formatMessage } from "./core/messages";
@@ -25,7 +26,13 @@ import {
   setEditorDarkTheme,
   type EditorCallbacks,
 } from "./editor/editor";
-import type { InstalledFeatures } from "./editor/featureWiring";
+import type {
+  FeatureContext,
+  FeatureHooks,
+  FeatureRegistration,
+  InstalledFeatures,
+} from "./editor/featureWiring";
+import { markerMergeExtension } from "./editor/markerMergeState";
 import {
   applyBackgrounds,
   resetToThemeDefaults,
@@ -33,12 +40,13 @@ import {
   watchSystemTheme,
   type ResolvedTheme,
 } from "./features/background/background";
-import { beginStartup } from "./features/background/startup";
+import { beginStartup, completeStartup } from "./features/background/startup";
 import {
-  featureEditorExtensions,
-  installFeatures,
-  rewriteFeatureHtml,
-} from "./features/registry";
+  installFeatureRegistrations,
+  rewriteFeatureHtmlWith,
+} from "./features/installer";
+import { previewFeature } from "./features/preview/wiring";
+import { viewsFeature } from "./features/views/wiring";
 import renderWorkerUrl from "./workers/render/render.worker.ts?worker&url";
 import {
   attachDocument,
@@ -122,11 +130,154 @@ function syncDirty(document: DocumentRecord): void {
   updateTitle();
 }
 
+const coreRegistrations: readonly FeatureRegistration[] = [
+  previewFeature,
+  viewsFeature,
+];
+const featureEditorExtensions = [markerMergeExtension];
+let renderStarted = false;
+
+interface DeferredFeature {
+  load(): Promise<FeatureHooks | null>;
+  readonly hooks: FeatureHooks | null;
+}
+
+function createDeferredFeature(
+  loadRegistration: () => Promise<FeatureRegistration>,
+  context: FeatureContext,
+): DeferredFeature {
+  let hooks: FeatureHooks | null = null;
+  let pending: Promise<FeatureHooks | null> | null = null;
+  const load = (): Promise<FeatureHooks | null> => {
+    if (hooks !== null) {
+      return Promise.resolve(hooks);
+    }
+    if (pending === null) {
+      pending = loadRegistration()
+        .then((registration) => {
+          const created = registration.create(context);
+          created.start?.();
+          hooks = created;
+          return created;
+        })
+        .catch((error: unknown) => {
+          pending = null;
+          throw error;
+        });
+    }
+    return pending;
+  };
+  return {
+    load,
+    get hooks() {
+      return hooks;
+    },
+  };
+}
+
+function wireWorkspaceTrigger(workspaceLoader: DeferredFeature): void {
+  const openButton = document.querySelector<HTMLButtonElement>("#workspace-open");
+  openButton?.addEventListener("click", (event) => {
+    if (workspaceLoader.hooks !== null) {
+      return;
+    }
+    event.stopImmediatePropagation();
+    void workspaceLoader.load()
+      .then(() => openButton.click())
+      .catch(showUnexpectedError);
+  }, true);
+}
+
+function replayMergeDocument(
+  merge: DeferredFeature,
+  context: FeatureContext,
+  document: DocumentRecord,
+  source: string,
+): void {
+  void merge.load().then((hooks) => {
+    if (hooks !== null && context.hasDocument(document.id)) {
+      hooks.documentCreated?.(document, source);
+      if (context.isActive(document)) {
+        hooks.documentActivated?.(document);
+      }
+    }
+  }).catch(showUnexpectedError);
+}
+
+function installRendererFeatures(context: FeatureContext): InstalledFeatures {
+  const core = installFeatureRegistrations(coreRegistrations, context);
+  const compare = createDeferredFeature(
+    () => import("./features/compare/wiring").then((module) => module.compareFeature),
+    context,
+  );
+  const merge = createDeferredFeature(
+    () => import("./features/merge/wiring").then((module) => module.mergeFeature),
+    context,
+  );
+  const workspaceLoader = createDeferredFeature(
+    () => import("./features/workspace/workspaceSidebar").then((module) => module.workspaceFeature),
+    context,
+  );
+  const deferredList = [compare, merge, workspaceLoader] as const;
+  const deferredCommands: Readonly<Record<string, DeferredFeature>> = {
+    "file.compareOpen": compare,
+    "file.mergeOpen": merge,
+  };
+  wireWorkspaceTrigger(workspaceLoader);
+
+  return {
+    start: () => {
+      core.start();
+    },
+    documentActivated: (document) => {
+      core.documentActivated(document);
+      for (const deferred of deferredList) deferred.hooks?.documentActivated?.(document);
+    },
+    documentCreated: (document, source) => {
+      core.documentCreated(document, source);
+      for (const deferred of deferredList) deferred.hooks?.documentCreated?.(document, source);
+      if (merge.hooks === null && source.includes("<<<<<<<")) {
+        replayMergeDocument(merge, context, document, source);
+      }
+    },
+    documentRemoved: (documentId) => {
+      core.documentRemoved(documentId);
+      for (const deferred of deferredList) deferred.hooks?.documentRemoved?.(documentId);
+    },
+    documentStateChanged: (documentId, state) => {
+      core.documentStateChanged(documentId, state);
+      for (const deferred of deferredList) deferred.hooks?.documentStateChanged?.(documentId, state);
+    },
+    runCommand: (commandId) => {
+      const deferred = deferredCommands[commandId];
+      if (deferred === undefined) {
+        core.runCommand(commandId);
+        return;
+      }
+      if (deferred.hooks !== null) {
+        deferred.hooks.commands?.[commandId]?.();
+        return;
+      }
+      void deferred.load()
+        .then((hooks) => hooks?.commands?.[commandId]?.())
+        .catch(showUnexpectedError);
+    },
+  };
+}
+
+function ensureRenderStarted(): void {
+  if (renderStarted) {
+    return;
+  }
+  renderStarted = true;
+  renderController.start();
+}
+
 const renderController = new RenderController({
   current: () => activeDocument,
   preview,
   restartMessage: formatMessage("preview.workerRestarted", {}),
-  rewriteHtml: (html) => rewriteFeatureHtml(html, {
+  rewriteHtml: (html) => rewriteFeatureHtmlWith(coreRegistrations, html, {
     windowId,
     grant: activeDocument?.grant ?? null,
   }),
@@ -183,7 +334,7 @@ const callbacks: EditorCallbacks = {
 };
 
 editor = createEditor(editorHost, documentState, callbacks);
-installedFeatures = installFeatures({
+installedFeatures = installRendererFeatures({
   documents: () => registry.all(),
   editorHost,
   preview,
@@ -255,6 +406,7 @@ function activateDocument(document: DocumentRecord): void {
   updateTitle();
   tabStrip.render();
   showPreviewError();
+  ensureRenderStarted();
   renderController.activate(document);
   installedFeatures.documentActivated(document);
   editor.focus();
@@ -418,7 +570,19 @@ documentCommands = new DocumentCommands({
   },
 });
 
-onOpenRequest((request) => lifecycle.handleOpenRequest(request));
+let startupOpenPromise: Promise<void> | null = null;
+let startupOpenCompleted = false;
+
+onOpenRequest((request) => {
+  if (!startupOpenCompleted && request.ok) {
+    const opening = lifecycle.openReference(request.value).catch(showUnexpectedError);
+    startupOpenPromise = startupOpenPromise
+      ? startupOpenPromise.then(() => opening)
+      : opening;
+    return;
+  }
+  lifecycle.handleOpenRequest(request);
+});
 onSessionCloseRequest((request) => {
   void lifecycle.handleSessionClose(request).catch(showUnexpectedError);
 });
@@ -446,6 +610,41 @@ async function loadBackgroundSettings(): Promise<void> {
   watchSystemTheme(applyTheme);
 }
 
+function nextMacrotask(): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, 0));
+}
+
+function ensureFallbackDocument(): void {
+  startupOpenCompleted = true;
+  if (registry.size === 0) {
+    activateDocument(createUntitled());
+  }
+}
+
+async function applyStartupReady(ready: OpenRequestReady): Promise<void> {
+  windowId = ready.windowId;
+  documentState.productName = ready.productName;
+  updateTitle();
+  if (startupOpenPromise === null) {
+    // Yield one macrotask so any open-request event queued alongside the ready reply lands first.
+    await nextMacrotask();
+  }
+  if (startupOpenPromise !== null) {
+    await startupOpenPromise;
+    startupOpenCompleted = true;
+    await nextMacrotask();
+  } else {
+    startupOpenCompleted = true;
+  }
+  const recovered = await lifecycle.recover();
+  if (!recovered) {
+    await lifecycle.restoreSession();
+  }
+  if (ready.notice) {
+    showStatus(ready.notice);
+  }
+}
+
 async function initialize(): Promise<void> {
   for (const action of ["cancel", "discard", "save"] as const) {
     const button = closePrompt.querySelector<HTMLButtonElement>(
@@ -455,35 +654,30 @@ async function initialize(): Promise<void> {
       button.textContent = formatMessage(`close.${action}`, {});
     }
   }
-  renderController.start();
   installedFeatures.start();
+  let startupSettled: Promise<unknown> = Promise.resolve();
   const readyRequest = beginStartup({
-    openInitialDocument: () => {
-      const untitled = createUntitled();
-      activateDocument(untitled);
-      updateTitle();
-    },
+    openInitialDocument: () => undefined,
     requestOpenRequests: readyForOpenRequests,
-    loadSettings: loadBackgroundSettings,
+    loadSettings: async () => {
+      await startupSettled.catch(() => undefined);
+      if (startupOpenPromise === null) {
+        await nextMacrotask();
+      }
+      if (startupOpenPromise !== null) {
+        await startupOpenPromise;
+      }
+      await loadBackgroundSettings();
+    },
     showError: showUnexpectedError,
   });
-  try {
-    const ready = valueOrStatus(await readyRequest);
-    if (ready) {
-      windowId = ready.windowId;
-      documentState.productName = ready.productName;
-      updateTitle();
-      const recovered = await lifecycle.recover();
-      if (!recovered) {
-        await lifecycle.restoreSession();
-      }
-      if (ready.notice) {
-        showStatus(ready.notice);
-      }
-    }
-  } catch (error) {
-    showStatus(error instanceof Error ? error.message : String(error));
-  }
+  startupSettled = readyRequest;
+  await completeStartup({
+    requestOpenRequests: readyRequest.then((result) => valueOrStatus(result)),
+    onReady: applyStartupReady,
+    ensureFallbackDocument,
+    showError: showUnexpectedError,
+  });
 }
 
 void initialize().catch(showUnexpectedError);

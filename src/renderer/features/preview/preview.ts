@@ -18,7 +18,7 @@ import {
   recordShiftTable,
   resetLayout,
 } from "./previewDocuments";
-import { sanitizeRenderedHtml } from "./sanitize";
+import { isSafeTextBlock, sanitizeRenderedHtml } from "./sanitize";
 
 export { PreviewDocuments } from "./previewDocuments";
 export { blockLine } from "./previewDocuments";
@@ -59,6 +59,18 @@ const PREVIEW_PHASE_MARKS = [
 ] as const;
 let appendMeasureCount = 0;
 let measureNextPreviewBlock = false;
+interface ApplyTraceBlock {
+  id: string;
+  line: number;
+  htmlCodeUnits: number;
+  fastPath: boolean;
+}
+
+let applyTrace: {
+  sanitizeMs: number;
+  domMs: number;
+  blocks: ApplyTraceBlock[];
+} | undefined;
 // Worker fills have at most eight blocks; only the larger initial batch is
 // frame-paced.
 const APPEND_FRAME_BLOCK_THRESHOLD = 8;
@@ -75,6 +87,8 @@ function placeBlock(
   wiring: RenderWorkerWiring,
   layout: BlockLayout,
 ): void {
+  const trace = applyTrace;
+  const domStart = trace === undefined ? 0 : performance.now();
   if (layout.page === null || layout.blocksInPage >= PAGE_BLOCK_LIMIT) {
     if (layout.section === null || layout.pagesInSection >= SECTION_PAGE_LIMIT) {
       const section = document.createElement("div");
@@ -92,6 +106,7 @@ function placeBlock(
   }
   (layout.page as HTMLDivElement).append(element);
   layout.blocksInPage += 1;
+  if (trace !== undefined) trace.domMs += performance.now() - domStart;
 }
 
 function createBlock(
@@ -140,7 +155,10 @@ function updateBlock(
   if (measurePhases) {
     performance.mark("preview-sanitize-start");
   }
+  const trace = applyTrace;
+  const sanitizeStart = trace === undefined ? 0 : performance.now();
   const sanitized = sanitizeRenderedHtml(block.html);
+  if (trace !== undefined) trace.sanitizeMs += performance.now() - sanitizeStart;
   if (measurePhases) {
     performance.mark("preview-sanitize-end");
     performance.mark("preview-rewrite-start");
@@ -150,7 +168,17 @@ function updateBlock(
     performance.mark("preview-rewrite-end");
     performance.mark("preview-dom-start");
   }
+  const domStart = trace === undefined ? 0 : performance.now();
   updateBlockHtml(element, rewritten);
+  if (trace !== undefined) {
+    trace.domMs += performance.now() - domStart;
+    trace.blocks.push({
+      id: block.id,
+      line: block.startLine,
+      htmlCodeUnits: block.html.length,
+      fastPath: isSafeTextBlock(block.html),
+    });
+  }
   if (measurePhases) {
     performance.mark("preview-dom-end");
   }
@@ -476,6 +504,11 @@ export function wireRenderWorker(
         showStatus: () => undefined,
         showError: () => undefined,
       };
+    const trace = performance.getEntriesByName("preview-trace-collect", "mark").length > 0
+      ? { sanitizeMs: 0, domMs: 0, blocks: [] as ApplyTraceBlock[] }
+      : undefined;
+    applyTrace = trace;
+    const traceStart = trace === undefined ? 0 : performance.now();
     const applied = applyRenderResult(
       response,
       documentPreview.shifts,
@@ -485,6 +518,17 @@ export function wireRenderWorker(
       { milliseconds: APPEND_TASK_BUDGET_MS, now },
     );
     performance.mark("preview-apply-end");
+    applyTrace = undefined;
+    if (trace !== undefined) {
+      const traceEnd = performance.now();
+      if (traceEnd - traceStart >= 50) {
+        performance.measure("preview-trace-slow-apply", {
+          start: traceStart,
+          end: traceEnd,
+          detail: trace,
+        });
+      }
+    }
     if (applied.accepted && response.ok) {
       documentPreview.version = response.version;
       if (display) {
