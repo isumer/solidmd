@@ -1,3 +1,4 @@
+import os from "node:os";
 import path from "node:path";
 
 import { expect, test } from "@playwright/test";
@@ -33,7 +34,9 @@ async function previewPosition(
           continue;
         }
         if (child.classList.contains("preview-block")) return child;
-        if (child.matches(".preview-chapter, .preview-section, .preview-page")) {
+        if (child.matches(
+          ".preview-document, .preview-chapter, .preview-section, .preview-page",
+        )) {
           const block = findVisibleBlock(child);
           if (block !== null) return block;
         }
@@ -58,7 +61,9 @@ async function positionDuringResizeSettle(
             continue;
           }
           if (child.classList.contains("preview-block")) return child;
-          if (child.matches(".preview-chapter, .preview-section, .preview-page")) {
+          if (child.matches(
+            ".preview-document, .preview-chapter, .preview-section, .preview-page",
+          )) {
             const block = findVisibleBlock(child);
             if (block !== null) return block;
           }
@@ -109,6 +114,9 @@ async function measureInputAfterTransition(
   page: import("@playwright/test").Page,
   transition: string,
 ): Promise<void> {
+  const collectPhases = process.platform === "darwin";
+  const loadBefore = collectPhases ? os.loadavg() : null;
+  const phases = [];
   const editor = page.getByTestId("editor").locator(".cm-content");
   const heading = page.getByTestId("preview").locator("h1").first();
   await editor.click();
@@ -125,13 +133,30 @@ async function measureInputAfterTransition(
     await page.evaluate(() => performance.clearMeasures("preview-latency"));
     await page.keyboard.type(String.fromCharCode(97 + (index % 26)));
     await expect.poll(() => heading.textContent(), { timeout: 10_000 }).not.toBe(before);
-    const durations = await page.evaluate(() =>
-      performance.getEntriesByName("preview-latency", "measure").map((entry) => entry.duration));
-    samples.push(durations.at(-1) ?? Infinity);
+    const readback = await page.evaluate((collect) => {
+      const entry = performance.getEntriesByName("preview-latency", "measure").at(-1);
+      if (!entry) return { duration: null, marks: [] };
+      const end = entry.startTime + entry.duration;
+      const marks = collect
+        ? ["preview-scheduled", "preview-dispatch", "preview-response",
+          "preview-apply-start", "preview-apply-end"].flatMap((name) => {
+          const mark = performance.getEntriesByName(name, "mark").at(-1);
+          return mark && mark.startTime >= entry.startTime && mark.startTime <= end
+            ? [[name, mark.startTime - entry.startTime]]
+            : [];
+        })
+        : [];
+      return { duration: entry.duration, marks };
+    }, collectPhases);
+    samples.push(readback.duration ?? Infinity);
+    if (collectPhases) phases.push(readback);
   }
   samples.sort((left, right) => left - right);
   const p95 = samples[Math.ceil(samples.length * 0.95) - 1] ?? Infinity;
   console.log(`${transition} input distribution: p95 ${p95.toFixed(2)} ms`);
+  if (collectPhases) {
+    console.log(`${transition} phases: ${JSON.stringify({ loadBefore, loadAfter: os.loadavg(), samples: phases })}`);
+  }
   expect(p95).toBeLessThan(100);
 }
 
@@ -273,6 +298,8 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
     }).toBe("true");
     await preview.evaluate((element) => { element.scrollTop = element.scrollHeight / 2; });
     const topBlock = await previewPosition(preview);
+    expect(topBlock.blockId).not.toBe("");
+    expect(topBlock.line).not.toBe("");
     const [measurements] = await Promise.all([
       page.evaluate(async () => {
         const frames: number[] = [];
