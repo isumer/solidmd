@@ -1,4 +1,5 @@
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { promises as fs } from "node:fs";
+import { mkdtemp, readFile, readdir, rm, writeFile, type FileHandle } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
@@ -211,39 +212,65 @@ describe("self-update installation", () => {
     expect(fetch).toHaveBeenCalledOnce();
   });
 
-  it("AC-R9-09: atomically replaces an AppImage only when quitting", async () => {
+  if (process.platform === "linux") {
+    it("AC-R9-09: Linux atomically replaces an AppImage only when quitting", async () => {
+      const directory = await temporaryDirectory();
+      const destination = path.join(directory, "SolidMD.AppImage");
+      const stagedPath = path.join(directory, ".SolidMD.update");
+      await writeFile(destination, "old version");
+      await writeFile(stagedPath, "new version");
+      const launch = vi.fn();
+
+      await applyStagedUpdate({
+        destination,
+        filePath: stagedPath,
+        kind: "appimage",
+      }, false, launch);
+
+      await expect(readFile(destination, "utf8")).resolves.toBe("new version");
+      expect(launch).not.toHaveBeenCalled();
+    });
+
+    it("AC-R9-09: Linux restarts the new AppImage after replacement", async () => {
+      const directory = await temporaryDirectory();
+      const destination = path.join(directory, "SolidMD.AppImage");
+      const stagedPath = path.join(directory, ".SolidMD.update");
+      await writeFile(destination, "old version");
+      await writeFile(stagedPath, "new version");
+      const launch = vi.fn();
+
+      await applyStagedUpdate({
+        destination,
+        filePath: stagedPath,
+        kind: "appimage",
+      }, true, launch);
+
+      expect(launch).toHaveBeenCalledWith(destination, []);
+    });
+  }
+
+  it("AC-R9-09: replaces and restarts an AppImage with directory sync at the filesystem boundary", async () => {
     const directory = await temporaryDirectory();
     const destination = path.join(directory, "SolidMD.AppImage");
     const stagedPath = path.join(directory, ".SolidMD.update");
     await writeFile(destination, "old version");
     await writeFile(stagedPath, "new version");
+    const sync = vi.fn(async () => undefined);
+    const close = vi.fn(async () => undefined);
+    const open = vi.spyOn(fs, "open").mockResolvedValue({ sync, close } as unknown as FileHandle);
     const launch = vi.fn();
 
-    await applyStagedUpdate({
-      destination,
-      filePath: stagedPath,
-      kind: "appimage",
-    }, false, launch);
+    try {
+      await applyStagedUpdate({ destination, filePath: stagedPath, kind: "appimage" }, true, launch);
 
-    await expect(readFile(destination, "utf8")).resolves.toBe("new version");
-    expect(launch).not.toHaveBeenCalled();
-  });
-
-  it("AC-R9-09: restarts the new AppImage after replacement", async () => {
-    const directory = await temporaryDirectory();
-    const destination = path.join(directory, "SolidMD.AppImage");
-    const stagedPath = path.join(directory, ".SolidMD.update");
-    await writeFile(destination, "old version");
-    await writeFile(stagedPath, "new version");
-    const launch = vi.fn();
-
-    await applyStagedUpdate({
-      destination,
-      filePath: stagedPath,
-      kind: "appimage",
-    }, true, launch);
-
-    expect(launch).toHaveBeenCalledWith(destination, []);
+      await expect(readFile(destination, "utf8")).resolves.toBe("new version");
+      expect(open).toHaveBeenCalledWith(directory, "r");
+      expect(sync).toHaveBeenCalledOnce();
+      expect(close).toHaveBeenCalledOnce();
+      expect(launch).toHaveBeenCalledWith(destination, []);
+    } finally {
+      open.mockRestore();
+    }
   });
 
   it("AC-R9-09: runs the installer silently and restarts only when requested", async () => {
