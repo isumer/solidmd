@@ -143,6 +143,8 @@ test("an argv file is editable within the cold-start budget", {
   const launchTimings: LaunchEditorTimings = {};
   let launchReturnedAt: number | undefined;
   let fixtureTextObservedAt: number | undefined;
+  let clickProbeSetupMs: number | undefined;
+  let editorClickRequestedAt: number | undefined;
   let editorClickedAt: number | undefined;
   let documentEndPressedAt: number | undefined;
   let typedAt: number | undefined;
@@ -155,9 +157,30 @@ test("an argv file is editable within the cold-start budget", {
   try {
     launched = await launchEditor(fixturePath, { timings: launchTimings });
     launchReturnedAt = performance.now();
+    if (process.platform === "darwin") {
+      const setupStarted = performance.now();
+      await launched.page.evaluate(() => {
+        const samples: Array<{ type: string; eventMs: number; handledMs: number }> = [];
+        Object.assign(window, { __solidmdClickSamples: samples });
+        for (const type of ["pointerdown", "click"]) {
+          document.addEventListener(type, (event) => {
+            if (!(event.target instanceof Element) || !event.target.closest(".cm-content")) {
+              return;
+            }
+            samples.push({
+              type,
+              eventMs: event.timeStamp,
+              handledMs: performance.now(),
+            });
+          }, { capture: true, passive: true, once: true });
+        }
+      }).catch(() => undefined);
+      clickProbeSetupMs = performance.now() - setupStarted;
+    }
     const editor = launched.page.getByTestId("editor").locator(".cm-content");
     await expect(editor).toContainText("Sample document");
     fixtureTextObservedAt = performance.now();
+    editorClickRequestedAt = performance.now();
     await editor.click();
     editorClickedAt = performance.now();
     await launched.page.keyboard.press("Control+End");
@@ -183,12 +206,26 @@ test("an argv file is editable within the cold-start budget", {
       + `argvTitleDoneMs=${formatOffsetMs(launchTimings.argvTitleDoneAt, startedAt)} `
       + `launchReturnedMs=${formatOffsetMs(launchReturnedAt, startedAt)} `
       + `fixtureTextObservedMs=${formatOffsetMs(fixtureTextObservedAt, startedAt)} `
+      + `clickProbeSetupMs=${formatMs(clickProbeSetupMs)} `
+      + `clickRequestedMs=${formatOffsetMs(editorClickRequestedAt, startedAt)} `
       + `clickMs=${formatOffsetMs(editorClickedAt, startedAt)} `
       + `keyMs=${formatOffsetMs(documentEndPressedAt, startedAt)} `
       + `typeMs=${formatOffsetMs(typedAt, startedAt)} `
       + `writtenTextObservedMs=${formatOffsetMs(writtenTextObservedAt, startedAt)}`,
     );
     if (launched) {
+      if (process.platform === "darwin") {
+        try {
+          const click = await launched.page.evaluate(() => ({
+            timeOrigin: performance.timeOrigin,
+            samples: (window as Window & { __solidmdClickSamples?: unknown })
+              .__solidmdClickSamples ?? [],
+          }));
+          console.log(`[AC-PERF-03-CLICK] rendererOriginDeltaMs=${formatMs(click.timeOrigin - startedEpochMs)} samples=${JSON.stringify(click.samples)}`);
+        } catch {
+          // The page may already have closed.
+        }
+      }
       try {
         const mainTimings = await launched.application.evaluate(() =>
           (globalThis as typeof globalThis & {
