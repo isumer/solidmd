@@ -19,7 +19,9 @@ import {
   resetLayout,
 } from "./previewDocuments";
 import {
+  canBatchSanitize,
   isSafeTextBlock,
+  sanitizeRenderedBlockBatch,
   sanitizeRenderedFragment,
   sanitizeRenderedHtml,
 } from "./sanitize";
@@ -53,9 +55,10 @@ const IMG_TAG = /<img\b/i;
 // one wrapper per block makes scrolling slower as the document gets larger.
 const PAGE_BLOCK_LIMIT = 20;
 const SECTION_PAGE_LIMIT = 5;
-// Batch off-screen section attachments so large fills do not trigger one
-// layout/containment pass per 100 blocks as the document grows.
-const PENDING_SECTION_FLUSH_LIMIT = 20;
+// Sanitise up to 16 eligible blocks per DOMPurify document so large fills avoid
+// allocating tens of thousands of throwaway HTML documents while keeping each
+// main-thread slice bounded.
+const SANITIZE_BATCH_SIZE = 16;
 const APPEND_TASK_BUDGET_MS = 4;
 const APPEND_MEASURE_INTERVAL = 64;
 const PREVIEW_PHASE_MARKS = [
@@ -116,9 +119,6 @@ function placeBlock(
     if (layout.section === null || layout.pagesInSection >= SECTION_PAGE_LIMIT) {
       if (deferSectionAttach) {
         queueDetachedSection(wiring.preview, layout);
-        if (layout.pendingSections.length >= PENDING_SECTION_FLUSH_LIMIT) {
-          flushed = flushPendingSections(wiring.preview, layout, false);
-        }
       } else {
         flushed = flushPendingSections(wiring.preview, layout, true);
       }
@@ -143,14 +143,25 @@ function placeBlock(
     layout.blocksInPage >= PAGE_BLOCK_LIMIT) {
     if (deferSectionAttach) {
       queueDetachedSection(wiring.preview, layout);
-      if (layout.pendingSections.length >= PENDING_SECTION_FLUSH_LIMIT) {
-        flushed = flushPendingSections(wiring.preview, layout, false) || flushed;
-      }
     } else {
       flushed = flushPendingSections(wiring.preview, layout, true) || flushed;
     }
   }
   return flushed;
+}
+
+function initBlockElement(
+  element: HTMLDivElement,
+  block: RenderBlock,
+  version: number,
+  shifts: readonly LineShiftRecord[],
+  wiring: RenderWorkerWiring,
+): void {
+  element.className = BLOCK_CLASS;
+  element.dataset["blockId"] = block.id;
+  element.dataset["line"] = String(block.startLine);
+  element.dataset["version"] = String(version);
+  recordShiftTable(element, wiring.preview, shifts);
 }
 
 function createBlock(
@@ -264,16 +275,63 @@ function appendBlocks(
   const taskStartedAt = budget?.now() ?? 0;
   let appendedBlockCount = 0;
   let flushedSections = false;
-  for (const block of blocks) {
-    const element = createBlock(block, version, shifts, wiring);
-    elements.set(block.id, element);
-    if (placeBlock(element, wiring, layout, deferSectionAttach)) {
-      flushedSections = true;
+  if (wiring.rewriteFragment !== undefined && !measureNextPreviewBlock &&
+    blocks.length >= 2) {
+    for (let offset = 0; offset < blocks.length; offset += SANITIZE_BATCH_SIZE) {
+      const sliceEnd = Math.min(blocks.length, offset + SANITIZE_BATCH_SIZE);
+      const batchIndices: number[] = [];
+      const batchHtmls: string[] = [];
+      let hasImages = false;
+      for (let index = offset; index < sliceEnd; index += 1) {
+        const block = blocks[index] as RenderBlock;
+        if (!isSafeTextBlock(block.html) && canBatchSanitize(block.html)) {
+          batchIndices.push(index);
+          batchHtmls.push(block.html);
+          if (!hasImages && IMG_TAG.test(block.html)) {
+            hasImages = true;
+          }
+        }
+      }
+      const prebuilt = batchHtmls.length >= 2
+        ? sanitizeRenderedBlockBatch(
+          batchHtmls,
+          hasImages ? wiring.rewriteFragment : undefined,
+        )
+        : null;
+      let prebuiltCursor = 0;
+      for (let index = offset; index < sliceEnd; index += 1) {
+        const block = blocks[index] as RenderBlock;
+        let element: HTMLDivElement;
+        if (prebuilt !== null && batchIndices[prebuiltCursor] === index) {
+          element = prebuilt[prebuiltCursor] as HTMLDivElement;
+          prebuiltCursor += 1;
+          initBlockElement(element, block, version, shifts, wiring);
+        } else {
+          element = createBlock(block, version, shifts, wiring);
+        }
+        elements.set(block.id, element);
+        if (placeBlock(element, wiring, layout, deferSectionAttach)) {
+          flushedSections = true;
+        }
+        appendedBlockCount += 1;
+      }
+      if (budget !== undefined &&
+        budget.now() - taskStartedAt >= budget.milliseconds) {
+        break;
+      }
     }
-    appendedBlockCount += 1;
-    if (budget !== undefined &&
-      budget.now() - taskStartedAt >= budget.milliseconds) {
-      break;
+  } else {
+    for (const block of blocks) {
+      const element = createBlock(block, version, shifts, wiring);
+      elements.set(block.id, element);
+      if (placeBlock(element, wiring, layout, deferSectionAttach)) {
+        flushedSections = true;
+      }
+      appendedBlockCount += 1;
+      if (budget !== undefined &&
+        budget.now() - taskStartedAt >= budget.milliseconds) {
+        break;
+      }
     }
   }
   if (appendMeasureCount === 0) {
@@ -450,9 +508,12 @@ function applyBlocks(
   }
   const deferredRenderComplete = result.complete && appliedCompleteResult &&
     deferFinalRenderComplete && flushedFinalSections;
-  wiring.preview.dataset["renderComplete"] = String(
+  const nextRenderComplete = String(
     result.complete && appliedCompleteResult && !deferredRenderComplete,
   );
+  if (wiring.preview.dataset["renderComplete"] !== nextRenderComplete) {
+    wiring.preview.dataset["renderComplete"] = nextRenderComplete;
+  }
   return { ...outcome, deferredRenderComplete };
 }
 
@@ -567,6 +628,16 @@ export function wireRenderWorker(
     window.clearTimeout(pendingComplete.timer);
     pendingComplete = null;
   }
+
+  wiring.preview.addEventListener("scroll", () => {
+    if (shown === null || wiring.preview.scrollTop <= 0) {
+      return;
+    }
+    const currentPreview = previews.getOrCreate(shown.docId, shown.epoch);
+    if (currentPreview.layout.pendingSections.length > 0) {
+      flushPendingSections(currentPreview.container, currentPreview.layout, false);
+    }
+  }, { passive: true });
 
   function scheduleQueuedResponse(): void {
     if (queuedResponses.length === 0 || queuedResponseTimer !== 0) {

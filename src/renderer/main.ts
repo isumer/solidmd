@@ -99,8 +99,13 @@ function showPreviewStatus(message = ""): void {
 }
 
 function showPreviewError(message = ""): void {
-  previewError.textContent = message;
-  previewError.hidden = message === "";
+  const hidden = message === "";
+  if (previewError.textContent !== message) {
+    previewError.textContent = message;
+  }
+  if (previewError.hidden !== hidden) {
+    previewError.hidden = hidden;
+  }
 }
 
 function updateTitle(): void {
