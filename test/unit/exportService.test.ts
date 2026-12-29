@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const electron = vi.hoisted(() => ({
-  fromId: vi.fn(() => null),
+  fromId: vi.fn((): unknown => null),
   showSaveDialog: vi.fn(),
   // Stubs so src/main/export/pdf (imported by the service module) evaluates
   // without a real Electron; its functions are never called here.
@@ -114,6 +114,25 @@ describe("export service", () => {
       format: "html", html: "", suggestedName: "note.html",
     })).rejects.toMatchObject({ code: "DENIED" });
     expect(io.writeExport).not.toHaveBeenCalled();
+  });
+
+  it("AC-R6-01: attaches the save dialog to the owning window when available", async () => {
+    const io = worker();
+    const ownerWindow = { id: 4 };
+    electron.fromId.mockReturnValueOnce(ownerWindow);
+    electron.showSaveDialog.mockResolvedValueOnce({ canceled: true });
+    const service = new ExportService(new GrantTable(), io as unknown as IoWorkerSupervisor);
+
+    await service.export(4, { format: "html", html: "<p>Owned</p>", suggestedName: "note.html" });
+
+    expect(electron.showSaveDialog).toHaveBeenCalledWith(
+      ownerWindow,
+      expect.objectContaining({
+        defaultPath: "note.html",
+        filters: [{ name: "HTML", extensions: ["html"] }],
+      }),
+    );
+    expect(io.registerGrant).not.toHaveBeenCalled();
   });
 
   it("AC-R6-01: a failed atomic write still revokes the export grant", async () => {

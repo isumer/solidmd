@@ -142,6 +142,41 @@ describe("io-worker control boundary", () => {
     });
   });
 
+  it("AC-R6-01: reports a filesystem failure when writing an export target", async () => {
+    const { parent } = createHandler();
+    const missingParentExport = path.join(temporaryDirectory, "missing-dir", "export.html");
+    parent.send({
+      type: "registerGrant",
+      id: "register-export-missing",
+      windowId: 1,
+      handle: "export-missing",
+      path: missingParentExport,
+      mustExist: false,
+    });
+    await expect.poll(() => parent.replies.length).toBe(1);
+
+    parent.send({
+      type: "writeExport",
+      id: "write-export-missing",
+      windowId: 1,
+      grant: "export-missing",
+      bytes: new Uint8Array([60, 112, 62]),
+    });
+    await expect.poll(() => parent.replies.length).toBe(2);
+
+    expect(parent.replies[1]).toMatchObject({
+      id: "write-export-missing",
+      result: {
+        ok: false,
+        error: {
+          code: "NOT_FOUND",
+          messageKey: "file.notFound",
+          params: { file: "export.html" },
+        },
+      },
+    });
+  });
+
   it("AC-R4-08: reads and writes the session file in the io-worker", async () => {
     const { parent } = createHandler();
     const sessionPath = path.join(temporaryDirectory, "session.json");

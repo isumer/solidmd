@@ -46,10 +46,19 @@ describe("export IPC contract", () => {
     const hostile = new Proxy({}, {
       getOwnPropertyDescriptor() { throw new Error("hostile"); },
     });
+    const hostileKeys = new Proxy({}, {
+      getOwnPropertyDescriptor(_target, property) {
+        return property === "format"
+          ? { value: "html", configurable: true, enumerable: true }
+          : undefined;
+      },
+      ownKeys() { throw new Error("hostile keys"); },
+    });
     for (const invalid of [
       null,
       [],
       hostile,
+      hostileKeys,
       { format: "html", html: 1, suggestedName: "note.html" },
       {
         format: "html",

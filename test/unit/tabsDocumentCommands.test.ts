@@ -179,11 +179,14 @@ describe("document commands", () => {
     });
     await Promise.resolve();
 
+    menuListener?.("file-export-html");
+    menuListener?.("file-export-pdf");
     menuListener?.("file-save");
 
     await vi.waitFor(() => {
       expect(onError).toHaveBeenCalledWith(new Error("save stopped"));
     });
+    expect(onError).toHaveBeenCalledTimes(1);
     editor.destroy();
   });
 });

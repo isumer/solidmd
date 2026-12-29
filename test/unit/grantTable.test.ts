@@ -66,6 +66,17 @@ describe("document grants", () => {
     expect(grants.resolve(1, exportGrant).ok).toBe(false);
   });
 
+  it("AC-R6-01: revoking a window's last export grant removes its table entry", () => {
+    const grants = new GrantTable();
+    const exportGrant = grants.issue(9, "/documents/note.html", "export");
+
+    grants.revokeExport(9, exportGrant);
+    grants.revokeExport(99, "missing");
+
+    expect(grants.resolve(9, exportGrant).ok).toBe(false);
+    expect(grants.entries(9)).toEqual([]);
+  });
+
   it("AC-R5-17: lists only one window's live grants for restart replay", () => {
     const grants = new GrantTable();
     const first = grants.issue(1, "/documents/first.md", "document");
