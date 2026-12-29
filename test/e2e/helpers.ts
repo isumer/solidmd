@@ -48,12 +48,23 @@ function prewarmElectronBinary(): void {
 }
 prewarmElectronBinary();
 
+export interface LaunchEditorTimings {
+  profileReadyAt?: number;
+  electronLaunchedAt?: number;
+  firstWindowAt?: number;
+  argvTitleStartAt?: number;
+  argvTitleDoneAt?: number;
+  observeColdStart?: boolean;
+}
+
 export interface LaunchEditorOptions {
   // Runs after the first window exists and before the argv document is applied.
   // userDataDir is the profile launchEditor created and must remove on failure.
   onPage?: (editor: LaunchedEditor) => void;
   // Test-only override; the real bound is ARGV_TITLE_TIMEOUT_MS.
   titleTimeoutMs?: number;
+  // Optional host monotonic timestamps collected during launch.
+  timings?: LaunchEditorTimings;
 }
 
 // Bound by the 15_000 ms test timeout (the 2_000 ms expect timeout is separate):
@@ -86,21 +97,113 @@ async function waitForArgvDocument(
   page: Page,
   filePath: string,
   timeout: number,
+  observeColdStart = false,
 ): Promise<void> {
   const waitStarted = Date.now();
   const name = path.basename(filePath);
   // expect.poll backs off to 1 s between reads, so a startup measured
   // through it gains up to a second the app never spent. The title is
   // checked inside the page every 10 ms instead.
-  await page
-    .waitForFunction((expected) => document.title.includes(expected), name, {
+  const wait = observeColdStart
+    ? page.waitForFunction((expected) => {
+      interface ColdStartProbe {
+        firstPollAt: number;
+        titleTransitions: Array<{ at: number; title: string }>;
+        cmMountedAt?: number;
+        cmFixtureTextAt?: number;
+        titleMatchedAt?: number;
+        clickSamples: Array<{ type: string; eventMs: number; handledMs: number }>;
+        observerAttached?: boolean;
+        disconnectObserver?: () => void;
+        clickListenersAttached?: boolean;
+      }
+      const root = window as Window & { __solidmdColdStartProbe?: ColdStartProbe };
+      const now = performance.now();
+      let probe = root.__solidmdColdStartProbe;
+      if (!probe) {
+        probe = {
+          firstPollAt: now,
+          titleTransitions: [{ at: now, title: document.title }],
+          clickSamples: [],
+        };
+        root.__solidmdColdStartProbe = probe;
+      } else {
+        const last = probe.titleTransitions[probe.titleTransitions.length - 1];
+        if (!last || last.title !== document.title) {
+          probe.titleTransitions.push({ at: now, title: document.title });
+        }
+      }
+      if (!probe.observerAttached) {
+        const titleElement = document.querySelector("title");
+        if (titleElement) {
+          probe.observerAttached = true;
+          const activeProbe = probe;
+          const observer = new MutationObserver(() => {
+            const current = document.title;
+            const previous = activeProbe.titleTransitions[activeProbe.titleTransitions.length - 1];
+            if (!previous || previous.title !== current) {
+              activeProbe.titleTransitions.push({ at: performance.now(), title: current });
+            }
+          });
+          observer.observe(titleElement, {
+            childList: true,
+            characterData: true,
+            subtree: true,
+          });
+          activeProbe.disconnectObserver = () => {
+            observer.disconnect();
+          };
+        }
+      }
+      if (probe.cmMountedAt === undefined || probe.cmFixtureTextAt === undefined) {
+        const content = document.querySelector('[data-testid="editor"] .cm-content');
+        if (content) {
+          if (probe.cmMountedAt === undefined) {
+            probe.cmMountedAt = now;
+          }
+          if (
+            probe.cmFixtureTextAt === undefined &&
+            (content.textContent ?? "").includes("Sample document")
+          ) {
+            probe.cmFixtureTextAt = now;
+          }
+        }
+      }
+      const matched = document.title.includes(expected);
+      if (matched) {
+        probe.titleMatchedAt = now;
+        probe.disconnectObserver?.();
+        delete probe.disconnectObserver;
+        if (!probe.clickListenersAttached) {
+          probe.clickListenersAttached = true;
+          const samples = probe.clickSamples;
+          for (const type of ["pointerdown", "click"]) {
+            document.addEventListener(type, (event) => {
+              if (!(event.target instanceof Element) || !event.target.closest(".cm-content")) {
+                return;
+              }
+              samples.push({
+                type,
+                eventMs: event.timeStamp,
+                handledMs: performance.now(),
+              });
+            }, { capture: true, passive: true, once: true });
+          }
+        }
+      }
+      return matched;
+    }, name, {
       polling: ARGV_TITLE_POLL_MS,
       timeout,
     })
-    .catch(async (error: unknown) => {
-      const title = await page.title().catch(() => "<closed>");
-      throw new Error(`argv document did not open: ${name} (title "${title}")`, { cause: error });
+    : page.waitForFunction((expected) => document.title.includes(expected), name, {
+      polling: ARGV_TITLE_POLL_MS,
+      timeout,
     });
+  await wait.catch(async (error: unknown) => {
+    const title = await page.title().catch(() => "<closed>");
+    throw new Error(`argv document did not open: ${name} (title "${title}")`, { cause: error });
+  });
   console.log(
     `argv title wait: ${String(Date.now() - waitStarted)} ms (${name})`,
   );
@@ -130,9 +233,13 @@ export async function launchEditor(
   const userDataDir = typeof optionsOrUserDataDir === "string"
     ? optionsOrUserDataDir
     : undefined;
+  const timings = options.timings;
   // A unique profile per launch keeps session.json and Chromium state out of
   // other tests; a second launch for session restore passes the same path.
   const profileDirectory = userDataDir ?? await createUserDataDirectory();
+  if (timings) {
+    timings.profileReadyAt = performance.now();
+  }
   let application: ElectronApplication;
   try {
     application = await electron.launch({
@@ -144,12 +251,18 @@ export async function launchEditor(
       cwd: repositoryRoot,
       env: launchEnvironment(),
     });
+    if (timings) {
+      timings.electronLaunchedAt = performance.now();
+    }
   } catch (error) {
     await removeProfileDirectory(profileDirectory);
     throw error;
   }
   try {
     const page = await application.firstWindow();
+    if (timings) {
+      timings.firstWindowAt = performance.now();
+    }
     const configuredCpuThrottle = process.env["MDEDITOR_CPU_THROTTLE"];
     if (configuredCpuThrottle !== undefined) {
       await applyCpuThrottle(page, configuredCpuThrottle);
@@ -157,11 +270,18 @@ export async function launchEditor(
     // Runs before the argv document is applied, so startup traffic is observable.
     options.onPage?.({ application, page, userDataDir: profileDirectory });
     if (filePath) {
+      if (timings) {
+        timings.argvTitleStartAt = performance.now();
+      }
       await waitForArgvDocument(
         page,
         filePath,
         options.titleTimeoutMs ?? ARGV_TITLE_TIMEOUT_MS,
+        timings?.observeColdStart === true,
       );
+      if (timings) {
+        timings.argvTitleDoneAt = performance.now();
+      }
     }
     return { application, page, userDataDir: profileDirectory };
   } catch (error) {
