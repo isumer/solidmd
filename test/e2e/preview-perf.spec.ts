@@ -767,41 +767,24 @@ test("AC-PERF-08: one keystroke patches only the changed block under 8 ms p95", 
   }
 });
 
-interface ScrollFrameSample {
-  done: boolean;
-  dt: number;
-  heap: number;
-  idx: number;
-  lastStepMs: number;
-  scrollTop: number;
-  stepIdx: number;
-  t: number;
-}
-
 interface ScrollProbe {
   active: boolean;
   done: boolean;
-  frameDetails: ScrollFrameSample[];
   frames: number[];
-  lastScrollTop: number;
   longtasks: number[];
   loafs: LongAnimationFrame[];
   scrollSteps: number[];
-  summary: string;
 }
 
 async function startScrollProbe(page: Page): Promise<void> {
   await page.evaluate(() => {
-    const probe: ScrollProbe = {
+    const probe = {
       active: true,
       done: false,
-      frameDetails: [],
-      frames: [],
-      lastScrollTop: 0,
-      longtasks: [],
-      loafs: [],
-      scrollSteps: [],
-      summary: "",
+      frames: [] as number[],
+      longtasks: [] as number[],
+      loafs: [] as LongAnimationFrame[],
+      scrollSteps: [] as number[],
     };
     (window as unknown as { __scrollProbe?: ScrollProbe }).__scrollProbe = probe;
     new PerformanceObserver((list) => {
@@ -829,24 +812,9 @@ async function startScrollProbe(page: Page): Promise<void> {
       }
     }).observe({ type: "long-animation-frame" });
     let previous = 0;
-    const readHeap = (): number =>
-      (performance as Performance & { memory?: { usedJSHeapSize: number } })
-        .memory?.usedJSHeapSize ?? -1;
     const tick = (time: number): void => {
       if (previous > 0) {
-        const dt = time - previous;
-        const idx = probe.frames.length;
-        probe.frames.push(dt);
-        probe.frameDetails.push({
-          done: probe.done,
-          dt,
-          heap: readHeap(),
-          idx,
-          lastStepMs: probe.scrollSteps.at(-1) ?? 0,
-          scrollTop: probe.lastScrollTop,
-          stepIdx: probe.scrollSteps.length,
-          t: time,
-        });
+        probe.frames.push(time - previous);
       }
       previous = time;
       if (probe.active) {
@@ -874,9 +842,7 @@ async function flingPreview(page: Page): Promise<ScrollProbe> {
         return;
       }
       const stepStarted = performance.now();
-      const target = preview.scrollTop + 400;
-      preview.scrollTop = target;
-      probe.lastScrollTop = target;
+      preview.scrollTop += 400;
       probe.scrollSteps.push(performance.now() - stepStarted);
       requestAnimationFrame(step);
     };
@@ -890,63 +856,12 @@ async function flingPreview(page: Page): Promise<ScrollProbe> {
   return page.evaluate(() => {
     const probe = (window as unknown as { __scrollProbe?: ScrollProbe })
       .__scrollProbe;
-    const preview = document.querySelector<HTMLElement>("#preview");
-    if (!probe || !preview) {
+    if (!probe) {
       throw new Error("Scroll probe missing");
     }
     probe.active = false;
-    const chapters = [...preview.querySelectorAll<HTMLElement>(".preview-chapter")];
-    const sections = [...preview.querySelectorAll<HTMLElement>(".preview-section")];
-    const pages = preview.querySelectorAll(".preview-page").length;
-    const chapterTops = chapters.slice(0, 6).map((el) => Math.round(el.offsetTop));
-    const sectionTops = sections.slice(0, 30).map((el) => Math.round(el.offsetTop));
-    const indexForTop = (tops: number[], y: number): number => {
-      let found = 0;
-      for (let i = 0; i < tops.length; i += 1) {
-        const top = tops[i];
-        if (top !== undefined && top <= y) found = i;
-        else break;
-      }
-      return found;
-    };
-    const firstT = probe.frameDetails[0]?.t ?? 0;
-    const lastT = probe.frameDetails.at(-1)?.t ?? 0;
-    const marks = performance.getEntriesByType("mark")
-      .filter((entry) => entry.startTime >= firstT - 50 && entry.startTime <= lastT + 50)
-      .slice(0, 12)
-      .map((entry) => `${entry.name}@${(entry.startTime - firstT).toFixed(1)}`);
-    const topSlow = [...probe.frameDetails]
-      .filter((entry) => entry.dt > 20)
-      .sort((a, b) => b.dt - a.dt)
-      .slice(0, 8)
-      .map((entry) => {
-        const prev = entry.idx > 0 ? probe.frameDetails[entry.idx - 1] : undefined;
-        const heapDeltaKb = prev !== undefined && prev.heap >= 0 && entry.heap >= 0
-          ? Math.round((entry.heap - prev.heap) / 1024)
-          : null;
-        const ch = indexForTop(chapterTops, entry.scrollTop + preview.clientHeight);
-        const sec = indexForTop(sectionTops, entry.scrollTop + preview.clientHeight);
-        return `f#${String(entry.idx)}=${entry.dt.toFixed(1)}ms(` +
-          `${entry.done ? "post" : "fling"},step=${String(entry.stepIdx)},` +
-          `y=${String(Math.round(entry.scrollTop))},stepMs=${entry.lastStepMs.toFixed(2)},` +
-          `ch=${String(ch)},sec=${String(sec)},heapKB=${String(heapDeltaKb)})`;
-      });
-    probe.summary =
-      `dom=(ch=${String(chapters.length)},sec=${String(sections.length)},pg=${String(pages)},` +
-      `scrollH=${String(preview.scrollHeight)},clientH=${String(preview.clientHeight)},` +
-      `ch0Top=${String(chapterTops[0] ?? -1)},ch1Top=${String(chapterTops[1] ?? -1)}) ` +
-      `frames>20ms=[${topSlow.join("; ")}] marks=[${marks.join(", ")}]`;
-    return {
-      active: probe.active,
-      done: probe.done,
-      frameDetails: probe.frameDetails,
-      frames: probe.frames,
-      lastScrollTop: probe.lastScrollTop,
-      longtasks: probe.longtasks,
-      loafs: probe.loafs,
-      scrollSteps: probe.scrollSteps,
-      summary: probe.summary,
-    };
+    return { active: probe.active, done: probe.done, frames: probe.frames,
+      longtasks: probe.longtasks, loafs: probe.loafs, scrollSteps: probe.scrollSteps };
   });
 }
 
@@ -962,7 +877,6 @@ async function expectSmoothScroll(page: Page, label: string): Promise<void> {
     `longtaskDurations=[${distribution(probe.longtasks)}] ` +
     `maxScrollStep=${Math.max(...probe.scrollSteps, 0).toFixed(1)}ms`,
   );
-  console.log(`${label} frame attribution: ${probe.summary}`);
   console.log(
     `${label} LoAF attribution: ` +
     `${frameDiagnostics({ start: 0, duration: Number.MAX_SAFE_INTEGER }, probe.loafs) || "none"}`,

@@ -507,6 +507,10 @@ body.focus-mode #workspace[data-divider-custom="true"] #divider {
   contain-intrinsic-size: auto 240000px;
 }
 
+.preview-chapter[data-chapter-tier="deferred"] {
+  contain-intrinsic-size: auto 2400000px;
+}
+
 #preview pre {
   overflow: auto;
   padding: 12px;
