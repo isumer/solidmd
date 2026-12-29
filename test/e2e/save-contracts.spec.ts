@@ -55,11 +55,16 @@ test("Save As writes the chosen path and later Save uses it", {
     expect(await fs.readFile(originalPath, "utf8")).toBe(originalText);
 
     const secondEdit = "\n\nsaved after adopting the path";
+    console.log("[save-diagnostic] second-edit-start");
     await appendEditorText(page, secondEdit);
+    console.log("[save-diagnostic] second-edit-complete");
     await clickMenuItem(application, "file-save");
+    console.log("[save-diagnostic] second-save-menu-complete");
 
+    console.log("[save-diagnostic] second-save-disk-wait");
     await expect.poll(() => readTextOrNull(adoptedPath))
       .toBe(originalText + firstEdit + secondEdit);
+    console.log("[save-diagnostic] second-save-disk-confirmed");
     expect(await fs.readFile(originalPath, "utf8")).toBe(originalText);
   } finally {
     await closeEditor(application, page);

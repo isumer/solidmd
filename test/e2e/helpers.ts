@@ -230,8 +230,16 @@ export async function closeEditor(
   ).catch(() => null);
   // Read the process before close: Playwright drops the connection on close.
   const child = application.process();
+  const startedAt = performance.now();
+  const phase = (name: string): void => {
+    console.log(`[close-diagnostic] ${name} ${Math.round(performance.now() - startedAt)}ms`);
+  };
+  child.once("exit", (code, signal) => phase(`process-exit code=${code} signal=${signal}`));
+  page.once("close", () => phase("page-close"));
   try {
+    phase("close-request");
     const closing = application.close();
+    void closing.then(() => phase("close-resolved"), () => phase("close-rejected"));
     const prompt = page.getByTestId("close-prompt");
     const outcome = await Promise.race([
       prompt.waitFor({ state: "visible" }).then(() => "prompt" as const).catch(
@@ -239,14 +247,20 @@ export async function closeEditor(
       ),
       closing.then(() => "closed" as const),
     ]);
+    phase(`close-race=${outcome}`);
     if (outcome === "prompt") {
+      phase("discard-request");
       await prompt.getByRole("button", { name: "Discard" }).click();
+      phase("discard-complete");
     }
     await closing;
   } finally {
     if (profileDirectory !== null) {
+      phase("wait-process-exit");
       await waitForProcessExit(child);
+      phase(`wait-process-finished exit=${child.exitCode} signal=${child.signalCode}`);
       await removeProfileDirectory(profileDirectory);
+      phase("profile-removed");
     }
   }
 }
