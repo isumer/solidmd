@@ -231,7 +231,7 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
       const baseline = await preview.evaluate(probeResizePosition, null);
       if (baseline.phase !== "baseline") throw new Error("Expected a pre-resize baseline");
       const topBlock = baseline.position;
-      const trace = await page.evaluateHandle(startResizeTrace, 512);
+      const trace = await page.evaluateHandle(startResizeTrace, 768);
       stopTrace = async () => {
         try {
           await trace.evaluate(({ stop }) => stop());
@@ -290,7 +290,11 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
       if (settled.phase !== "settle") throw new Error("Expected resize settle samples");
       const probe = await trace.evaluate(({ read }) => read());
       // Compare main timeOrigin + request with renderer timeOrigin + startedAt + elapsedMs.
-      console.log("R2 diagnostic", JSON.stringify({ settled, probe, nativeResize }));
+      const diagnostic = JSON.stringify({ baseline, settled, probe, nativeResize });
+      console.log("R2 diagnostic", diagnostic);
+      await test.info().attach("resize-anchor-diagnostic", {
+        body: diagnostic, contentType: "application/json",
+      });
       const failed = settled.changed || settled.final.blockId !== topBlock.blockId ||
         settled.final.line !== topBlock.line;
       const details = failed

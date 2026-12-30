@@ -4,9 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 
-import { expect, test } from "@playwright/test";
+import { expect, test, type JSHandle } from "@playwright/test";
 
 import { closeEditor, launchEditor, repositoryRoot } from "./helpers";
+import { startResizeTrace } from "./resizeTrace";
 
 const syncFixture = path.join(repositoryRoot, "test/fixtures/views/sync-scroll.md");
 const run = promisify(execFile);
@@ -135,28 +136,61 @@ test("AC-R3-01 AC-R3-02: final-page headings synchronize in both directions", as
 
 test("AC-R3-03: synchronized scrolling does not feed back", async () => {
   const { application, page } = await launchEditor(syncFixture);
+  let trace: JSHandle<ReturnType<typeof startResizeTrace>> | undefined;
   try {
     await expect(page.getByTestId("preview").getByRole("heading", { name: "Heading 40" }))
       .toBeAttached();
+    trace = await page.evaluateHandle(startResizeTrace, { limit: 128, watchScroll: true });
     await scrollEditorToLine(page, 110);
-    await expect.poll(() => page.getByTestId("preview").evaluate((element) => element.scrollTop))
-      .toBeGreaterThan(0);
+    let firstPositivePoll = { editor: -1, preview: -1, at: 0 };
+    await expect.poll(async () => {
+      firstPositivePoll = await page.getByTestId("preview").evaluate((element) => ({
+        editor: document.querySelector<HTMLElement>(".cm-scroller")?.scrollTop ?? -1,
+        preview: element.scrollTop,
+        at: performance.now(),
+      }));
+      return firstPositivePoll.preview;
+    }).toBeGreaterThan(0);
     const positions = await page.evaluate(() => ({
       editor: document.querySelector<HTMLElement>(".cm-scroller")?.scrollTop ?? -1,
       preview: document.querySelector<HTMLElement>("#preview")?.scrollTop ?? -1,
+      at: performance.now(),
     }));
     const stabilityStart = Date.now();
     let mismatch = false;
-    await expect.poll(async () => {
-      const current = await page.evaluate(() => ({
-        editor: document.querySelector<HTMLElement>(".cm-scroller")?.scrollTop ?? -1,
-        preview: document.querySelector<HTMLElement>("#preview")?.scrollTop ?? -1,
-      }));
-      mismatch ||= current.editor !== positions.editor || current.preview !== positions.preview;
-      return { mismatch, stable: Date.now() - stabilityStart >= 1_000 };
-    }, { intervals: [100], timeout: 2_000 }).toEqual({ mismatch: false, stable: true });
+    let firstChangedPoll: (typeof positions & { panel: string }) | undefined;
+    try {
+      await expect.poll(async () => {
+        const current = await page.evaluate(() => ({
+          editor: document.querySelector<HTMLElement>(".cm-scroller")?.scrollTop ?? -1,
+          preview: document.querySelector<HTMLElement>("#preview")?.scrollTop ?? -1,
+          at: performance.now(),
+        }));
+        const editorChanged = current.editor !== positions.editor;
+        const previewChanged = current.preview !== positions.preview;
+        if (firstChangedPoll === undefined && (editorChanged || previewChanged)) {
+          firstChangedPoll = { ...current, panel: editorChanged && previewChanged ? "both" :
+            editorChanged ? "editor" : "preview" };
+        }
+        mismatch ||= editorChanged || previewChanged;
+        return { mismatch, stable: Date.now() - stabilityStart >= 1_000 };
+      }, { intervals: [100], timeout: 2_000 }).toEqual({ mismatch: false, stable: true });
+    } finally {
+      const scrollTrace = await trace.evaluate(({ read }) => read());
+      // The 100 ms stability poll cannot identify the first event. See scrollTrace for event timing.
+      const diagnostic = JSON.stringify({ firstPositivePoll, positions, firstChangedPoll, scrollTrace });
+      console.log("R3-03 diagnostic", diagnostic);
+      await test.info().attach("sync-scroll-stability", {
+        body: diagnostic, contentType: "application/json",
+      });
+    }
   } finally {
-    await closeEditor(application, page);
+    try {
+      await trace?.evaluate(({ stop }) => stop());
+    } finally {
+      await trace?.dispose();
+      await closeEditor(application, page);
+    }
   }
 });
 

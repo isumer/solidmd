@@ -36,7 +36,7 @@ it("AC-R3-04: the feature command toggles sync scroll", () => {
   expect(localStorage.getItem("syncScroll.enabled")).toBe("false");
 });
 
-function installBidirectionalSync() {
+function installBidirectionalSync(options: { missingLine?: boolean; blockLine?: (element: HTMLElement) => number } = {}) {
   const editorScroll = document.createElement("div");
   const preview = document.createElement("div");
   const workspace = document.createElement("main");
@@ -45,7 +45,7 @@ function installBidirectionalSync() {
   page.className = "preview-page";
   const block = document.createElement("div");
   block.className = "preview-block";
-  block.dataset["line"] = "9";
+  if (!options.missingLine) block.dataset["line"] = "9";
   page.append(block);
   preview.append(page);
   workspace.append(editorScroll, preview);
@@ -75,8 +75,9 @@ function installBidirectionalSync() {
     },
     preview,
     workspace,
+    ...(options.blockLine === undefined ? {} : { previewBlockLine: options.blockLine }),
   } as unknown as Parameters<typeof syncScrollFeature.create>[0]);
-  return { editorScroll, lineBlockAt, preview };
+  return { block, editorScroll, lineBlockAt, preview };
 }
 
 function flushFrames(frames: FrameRequestCallback[], time: number): void {
@@ -101,5 +102,34 @@ it("AC-R3-01 AC-R3-02: the feature wires both scroll directions", () => {
 
   expect(preview.scrollTop).toBe(50);
   expect(lineBlockAt).toHaveBeenCalledWith(100);
+  expect(editorScroll.scrollTop).toBe(80);
+});
+
+
+it("uses the supplied preview line mapping for preview-to-editor scrolling", () => {
+  const frames: FrameRequestCallback[] = [];
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { frames.push(callback); return frames.length; });
+  const blockLine = vi.fn(() => 15);
+  const { block, editorScroll, lineBlockAt, preview } = installBidirectionalSync({ blockLine });
+  flushFrames(frames, 0);
+  preview.dispatchEvent(new MouseEvent("pointerdown"));
+  preview.scrollTop = 50;
+  preview.dispatchEvent(new Event("scroll"));
+  flushFrames(frames, 16);
+  expect(blockLine).toHaveBeenCalledWith(block);
+  expect(lineBlockAt).toHaveBeenCalledWith(160);
+  expect(editorScroll.scrollTop).toBe(80);
+});
+
+it("maps a preview block without a line to the first editor line", () => {
+  const frames: FrameRequestCallback[] = [];
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { frames.push(callback); return frames.length; });
+  const { editorScroll, lineBlockAt, preview } = installBidirectionalSync({ missingLine: true });
+  flushFrames(frames, 0);
+  preview.dispatchEvent(new MouseEvent("pointerdown"));
+  preview.scrollTop = 50;
+  preview.dispatchEvent(new Event("scroll"));
+  flushFrames(frames, 16);
+  expect(lineBlockAt).toHaveBeenCalledWith(10);
   expect(editorScroll.scrollTop).toBe(80);
 });

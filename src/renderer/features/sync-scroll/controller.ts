@@ -170,6 +170,10 @@ export class SyncScrollController {
         this.previewMaxTop,
       );
       window.recordResizeTrace?.("editor-sync-write", { epoch, line, target });
+      window.recordScrollPositionTrace?.("editor-to-preview-write", {
+        epoch, line, target, editorTop: this.options.editorScroll.scrollTop,
+        previewTop: this.options.preview.scrollTop,
+      });
       this.options.preview.scrollTop = target;
       this.previewWriteTop = this.options.preview.scrollTop;
     });
@@ -275,6 +279,10 @@ export class SyncScrollController {
     const editor = this.options.editorScroll;
     const previousTop = editor.scrollTop;
     this.options.scrollEditorToLine(line);
+    window.recordScrollPositionTrace?.("preview-to-editor-write", {
+      epoch, line, editorTop: previousTop, previewTop: this.previewTargetTop,
+      target: editor.scrollTop,
+    });
     // CodeMirror can land on a different source line while wrapping settles.
     if (editor.scrollTop !== previousTop) this.editorWriteTop = editor.scrollTop;
   }

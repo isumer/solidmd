@@ -624,6 +624,30 @@ describe("sync scroll controller", () => {
     expect(state.scrollEditorToLine).not.toHaveBeenCalled();
   });
 
+  it("delays a pending page refresh until preview scrolling settles", async () => {
+    vi.useFakeTimers();
+    const state = setup();
+    state.preview.scrollTop = 150;
+    state.preview.dispatchEvent(new Event("scroll"));
+    state.flush();
+    expect(state.scrollEditorToLine).toHaveBeenLastCalledWith(13);
+    const page = state.preview.querySelector<HTMLElement>(".preview-page");
+    if (page === null || state.pages[0] === undefined) throw new Error("Missing page fixture");
+    state.pages[0].height = 200;
+    page.dispatchEvent(new Event("contentvisibilityautostatechange", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(25);
+    state.preview.dispatchEvent(new Event("scroll"));
+    state.flush();
+    state.scrollEditorToLine.mockClear();
+    await vi.advanceTimersByTimeAsync(249);
+    state.flush();
+    expect(state.scrollEditorToLine).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    state.flush();
+    expect(state.scrollEditorToLine).toHaveBeenLastCalledWith(8);
+    state.controller.dispose();
+  });
+
   it("defers the resize refresh until continuous resizing stops", async () => {
     vi.useFakeTimers();
     const frames: FrameRequestCallback[] = [];

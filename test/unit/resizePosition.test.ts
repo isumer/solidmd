@@ -51,6 +51,15 @@ it("takes the pre-resize baseline after the setup scroll stops changing blocks",
   await expect(baseline).resolves.toEqual({
     phase: "baseline",
     position: { blockId: "block-1085", line: "7633" },
+    geometry: {
+      blockId: "block-1085",
+      line: "7633",
+      width: 490,
+      viewportTop: 0,
+      blockTop: 0,
+      scrollTop: 0,
+    },
+    sampledAt: 40,
   });
 });
 

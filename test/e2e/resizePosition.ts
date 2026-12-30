@@ -25,6 +25,8 @@ export async function probeResizePosition(element: Element, expected: PreviewPos
       blockId: block?.dataset["blockId"] ?? "",
       line: block?.dataset["line"] ?? "",
       width: bounds.width,
+      viewportTop: bounds.top,
+      blockTop: block?.getBoundingClientRect().top ?? null,
       scrollTop: element.scrollTop,
     };
   };
@@ -44,7 +46,7 @@ export async function probeResizePosition(element: Element, expected: PreviewPos
         return { phase: "baseline" as const, position: {
           blockId: current.blockId,
           line: current.line,
-        } };
+        }, geometry: current, sampledAt: performance.now() };
       }
       previous = current;
     }
@@ -68,6 +70,8 @@ export async function probeResizePosition(element: Element, expected: PreviewPos
     final: { blockId: final.blockId, line: final.line },
     initial,
     firstDeviation,
+    startedAt,
+    finalGeometry: final,
     finalWidth: final.width,
   };
 }

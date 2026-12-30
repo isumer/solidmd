@@ -336,20 +336,28 @@ export class ViewController {
     if (preview === undefined) return null;
     const block = visiblePreviewBlock(preview);
     if (block === null) return null;
-    return {
-      block,
-      offset: block.getBoundingClientRect().top - preview.getBoundingClientRect().top,
-      preview,
-    };
+    const blockTop = block.getBoundingClientRect().top;
+    const viewport = preview.getBoundingClientRect();
+    const offset = blockTop - viewport.top;
+    window.recordResizeTrace?.("anchor-capture", {
+      block: (block as HTMLElement).dataset["blockId"], anchorOffset: offset, blockTop,
+      viewportTop: viewport.top, width: viewport.width, previewTop: preview.scrollTop,
+    });
+    return { block, offset, preview };
   }
 
   private restorePreviewAnchor(anchor: PreviewAnchor | null): void {
     if (anchor === null || !anchor.block.isConnected) return;
     const blockTop = anchor.block.getBoundingClientRect().top;
     const previewTop = anchor.preview.getBoundingClientRect().top;
-    const target = anchor.preview.scrollTop + (blockTop - previewTop - anchor.offset);
+    const before = anchor.preview.scrollTop;
+    const target = before + (blockTop - previewTop - anchor.offset);
     window.recordResizeTrace?.("restore-write", {
       block: (anchor.block as HTMLElement).dataset["blockId"], target,
+    });
+    window.recordResizeTrace?.("anchor-at-restore", {
+      block: (anchor.block as HTMLElement).dataset["blockId"], target,
+      previewTop: before, blockTop, viewportTop: previewTop, anchorOffset: anchor.offset,
     });
     anchor.preview.scrollTop = target;
   }
