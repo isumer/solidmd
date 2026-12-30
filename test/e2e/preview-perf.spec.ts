@@ -770,7 +770,9 @@ test("AC-PERF-08: one keystroke patches only the changed block under 8 ms p95", 
 interface ScrollProbe {
   active: boolean;
   done: boolean;
-  frames: number[];
+  frameTimes: number[];
+  flingStart: number | null;
+  flingEnd: number | null;
   longtasks: number[];
   loafs: LongAnimationFrame[];
   scrollSteps: number[];
@@ -781,7 +783,9 @@ async function startScrollProbe(page: Page): Promise<void> {
     const probe = {
       active: true,
       done: false,
-      frames: [] as number[],
+      frameTimes: [] as number[],
+      flingStart: null,
+      flingEnd: null,
       longtasks: [] as number[],
       loafs: [] as LongAnimationFrame[],
       scrollSteps: [] as number[],
@@ -811,12 +815,8 @@ async function startScrollProbe(page: Page): Promise<void> {
         });
       }
     }).observe({ type: "long-animation-frame" });
-    let previous = 0;
     const tick = (time: number): void => {
-      if (previous > 0) {
-        probe.frames.push(time - previous);
-      }
-      previous = time;
+      probe.frameTimes.push(time);
       if (probe.active) {
         requestAnimationFrame(tick);
       }
@@ -825,7 +825,7 @@ async function startScrollProbe(page: Page): Promise<void> {
   });
 }
 
-async function flingPreview(page: Page): Promise<ScrollProbe> {
+async function flingPreview(page: Page) {
   // Drive the fling entirely inside the renderer so protocol round-trips do not
   // show up as missed frames.
   await page.evaluate(() => {
@@ -838,9 +838,11 @@ async function flingPreview(page: Page): Promise<ScrollProbe> {
     const started = performance.now();
     const step = (time: number): void => {
       if (time - started >= 1_000) {
+        probe.flingEnd = time;
         probe.done = true;
         return;
       }
+      probe.flingStart ??= time;
       const stepStarted = performance.now();
       preview.scrollTop += 400;
       probe.scrollSteps.push(performance.now() - stepStarted);
@@ -860,27 +862,64 @@ async function flingPreview(page: Page): Promise<ScrollProbe> {
       throw new Error("Scroll probe missing");
     }
     probe.active = false;
-    return { active: probe.active, done: probe.done, frames: probe.frames,
-      longtasks: probe.longtasks, loafs: probe.loafs, scrollSteps: probe.scrollSteps };
+    const lastApplyMarks = ["preview-apply-start", "preview-apply-end"].map((name) =>
+      performance.getEntriesByName(name, "mark").at(-1)?.startTime ?? null
+    );
+    return { ...probe, lastApplyMarks };
   });
+}
+
+function scrollFrameIntervals(frameTimes: readonly number[]) {
+  return frameTimes.slice(1).flatMap((end, index) => {
+    const start = frameTimes[index] as number;
+    return start > 0 ? [{ start, duration: end - start }] : [];
+  });
+}
+
+function slowScrollDiagnostics(
+  slow: readonly { start: number; duration: number }[],
+  probe: Pick<ScrollProbe, "flingStart" | "flingEnd" | "loafs"> & {
+    lastApplyMarks: readonly (number | null)[];
+  },
+): string {
+  const limit = 5;
+  const intervals = slow.slice(0, limit).map(({ start, duration }) => {
+    const end = start + duration;
+    const loafs = probe.loafs.filter((frame) =>
+      frame.start < end && frame.start + frame.duration > start
+    );
+    const details = frameDiagnostics({ start, duration }, loafs.slice(0, 2).map((frame) => ({
+      ...frame,
+      scripts: frame.scripts.slice(0, 3),
+    }))) || "none";
+    const omitted = loafs.length > 2 ? ` (+${String(loafs.length - 2)} more)` : "";
+    return `rAF=[${start.toFixed(1)},${end.toFixed(1)}] ` +
+      `duration=${duration.toFixed(1)}ms LoAF=[${details}]${omitted}`;
+  });
+  const timestamp = (value: number | null): string => value?.toFixed(1) ?? "missing";
+  return `fling=[${timestamp(probe.flingStart)},${timestamp(probe.flingEnd)}] ` +
+    `latestApply=[${probe.lastApplyMarks.map(timestamp).join(",")}] ACK=missing; ` +
+    intervals.join("; ") +
+    (slow.length > limit ? ` (+${String(slow.length - limit)} more intervals)` : "");
 }
 
 async function expectSmoothScroll(page: Page, label: string): Promise<void> {
   await startScrollProbe(page);
   const probe = await flingPreview(page);
-  const slowFrames = probe.frames.filter((duration) => duration > 32);
+  const frames = scrollFrameIntervals(probe.frameTimes);
+  const slow = frames.filter(({ duration }) => duration > 32);
+  const slowFrames = slow.map(({ duration }) => duration);
   console.log(
-    `${label}: frames=${String(probe.frames.length)} ` +
-    `maxFrame=${Math.max(...probe.frames, 0).toFixed(1)}ms ` +
+    `${label}: frames=${String(frames.length)} ` +
+    `maxFrame=${Math.max(...frames.map(({ duration }) => duration), 0).toFixed(1)}ms ` +
     `frames>32ms=${String(slowFrames.length)} ` +
     `longtasks=${String(probe.longtasks.length)} ` +
     `longtaskDurations=[${distribution(probe.longtasks)}] ` +
     `maxScrollStep=${Math.max(...probe.scrollSteps, 0).toFixed(1)}ms`,
   );
-  console.log(
-    `${label} LoAF attribution: ` +
-    `${frameDiagnostics({ start: 0, duration: Number.MAX_SAFE_INTEGER }, probe.loafs) || "none"}`,
-  );
+  if (slow.length > 0) {
+    console.log(`${label} LoAF attribution: ${slowScrollDiagnostics(slow, probe)}`);
+  }
   expect(slowFrames).toEqual([]);
   expect(probe.longtasks).toEqual([]);
 }
