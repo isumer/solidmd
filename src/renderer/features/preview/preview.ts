@@ -82,6 +82,7 @@ const APPEND_FRAME_BLOCK_THRESHOLD = 8;
 // Keep the first screens responsive, then avoid an extra task per fill once a
 // document has enough cached content for extended scrolling.
 const DEFERRED_FILL_BLOCK_LIMIT = 512;
+const LIVE_SECTION_FRAME_FALLBACK_MS = 50;
 // A section also bounds the layout work when it becomes visible: 100 blocks
 // keep each layout task short, at the cost of more containment elements.
 // Patches insert into and remove from existing pages, so later pages can be
@@ -606,6 +607,7 @@ function requestNextFill(
   response: RenderResult & { ok: true; mode: "append" },
   deferToTask: boolean,
   waitForFrame: boolean,
+  paceLiveSection: boolean,
 ): void {
   const postFillReady = (): void => {
     renderWorker.postMessage({
@@ -624,6 +626,22 @@ function requestNextFill(
   }
   if (waitForFrame) {
     requestAnimationFrame(postFillReady);
+    return;
+  }
+  if (paceLiveSection) {
+    // An active tab can still be in a window whose frames are suspended.
+    let acknowledged = false;
+    const acknowledge = (): void => {
+      if (acknowledged) {
+        return;
+      }
+      acknowledged = true;
+      cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
+      postFillReady();
+    };
+    const frame = requestAnimationFrame(acknowledge);
+    const timer = window.setTimeout(acknowledge, LIVE_SECTION_FRAME_FALLBACK_MS);
     return;
   }
   // Once enough blocks are cached for extended scrolling, avoid stalling each
@@ -735,6 +753,7 @@ export function wireRenderWorker(
         showStatus: () => undefined,
         showError: () => undefined,
       };
+    const previousSection = documentPreview.layout.section;
     const applied = applyRenderResult(
       response,
       documentPreview.shifts,
@@ -795,11 +814,17 @@ export function wireRenderWorker(
       }
       if (requestFill && response.mode === "append" &&
         applied.appliedBlockCount === response.blocks.length) {
+        // Give a newly attached visible section a frame before admitting
+        // another worker batch. Detached deep fills keep their existing pace.
+        const openedLiveSection = display &&
+          documentPreview.elements.size <= INCREMENTAL_CHAPTER_BLOCK_LIMIT &&
+          documentPreview.layout.section !== previousSection;
         requestNextFill(
           renderWorker,
           response,
           documentPreview.elements.size <= DEFERRED_FILL_BLOCK_LIMIT,
           !response.complete && applied.flushedChapters,
+          !response.complete && openedLiveSection,
         );
       }
     }

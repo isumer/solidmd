@@ -1082,6 +1082,52 @@ describe("preview render flow", () => {
     vi.unstubAllGlobals();
   });
 
+  it.each(["frame", "fallback"] as const)(
+    "acknowledges a new live fill section once when %s wins",
+    (winner) => {
+      vi.useFakeTimers();
+      const frames: FrameRequestCallback[] = [];
+      vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => frames.push(callback));
+      const { worker, preview, documents } = wiring();
+      const doc = documents.getOrCreate("doc", 1);
+      const existing = document.createElement("div");
+      for (let index = 0; index < 513; index += 1) {
+        doc.elements.set(String(index), existing);
+      }
+      const fill = (id: number): void => send(worker, {
+        id, docId: "doc", epoch: 1, version: 1, ok: true, mode: "append",
+        blocks: [{ id: `tail-${String(id)}`, startLine: id, endLine: id + 1, html: "<p>tail</p>" }],
+        fillToken: id, complete: false,
+      });
+
+      try {
+        fill(1);
+        expect(blocks(preview)).toHaveLength(1);
+        expect(worker.postMessage).not.toHaveBeenCalled();
+        expect(frames).toHaveLength(1);
+        if (winner === "frame") {
+          frames[0]?.(16);
+          vi.runOnlyPendingTimers();
+        } else {
+          vi.runOnlyPendingTimers();
+          expect(worker.postMessage).toHaveBeenCalledTimes(1);
+          frames[0]?.(16);
+        }
+        expect(worker.postMessage).toHaveBeenCalledExactlyOnceWith({
+          op: "fill-ready", docId: "doc", epoch: 1, version: 1, token: 1,
+        });
+
+        fill(2);
+        expect(blocks(preview)).toHaveLength(2);
+        expect(worker.postMessage).toHaveBeenCalledTimes(2);
+        expect(frames).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
   it("AC-PERF-09: limits each visibility section to 100 preview blocks", () => {
     const { worker, preview } = wiring();
     const renderedBlocks = Array.from({ length: 101 }, (_, index) => ({
