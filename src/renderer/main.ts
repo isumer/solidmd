@@ -3,6 +3,7 @@ import { Text, type EditorState } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 
 import type { Result } from "../shared/ipc/result";
+import { parseHexColor, relativeLuminance } from "../shared/settings/appearance";
 import { formatMessage } from "./core/messages";
 import { DraftScheduler } from "./core/draftScheduler";
 import {
@@ -21,6 +22,7 @@ import {
 import {
   createEditor,
   createEditorState,
+  setEditorDarkTheme,
   type EditorCallbacks,
 } from "./editor/editor";
 import type { InstalledFeatures } from "./editor/featureWiring";
@@ -47,6 +49,7 @@ import {
   onSessionCloseRequest,
   readyForOpenRequests,
   sendChanges,
+  toggleFullScreen,
 } from "./platform/api";
 import { DocumentClosePrompt } from "./tabs/closePrompt";
 import { DocumentCommands } from "./tabs/documentCommands";
@@ -132,6 +135,24 @@ const renderController = new RenderController({
   workerUrl: new URL(renderWorkerUrl, window.location.href),
 });
 
+let renderFrame = 0;
+let renderPending = false;
+
+function scheduleRender(): void {
+  if (renderFrame !== 0) {
+    renderPending = true;
+    return;
+  }
+  renderController.schedule();
+  renderFrame = requestAnimationFrame(() => {
+    renderFrame = 0;
+    if (renderPending) {
+      renderPending = false;
+      scheduleRender();
+    }
+  });
+}
+
 const callbacks: EditorCallbacks = {
   onDocumentChanged: () => {
     const document = activeDocument;
@@ -140,7 +161,7 @@ const callbacks: EditorCallbacks = {
       document.state = editor.state;
       document.scrollTop = editor.scrollDOM.scrollTop;
     }
-    renderController.schedule();
+    scheduleRender();
     if (document) {
       dirtyFrame.changed(document);
     }
@@ -384,6 +405,7 @@ lifecycle = new DocumentLifecycle({
 documentCommands = new DocumentCommands({
   compare: () => installedFeatures.runCommand("file.compareOpen"),
   editor,
+  featureCommand: (commandId) => installedFeatures.runCommand(commandId),
   onError: showUnexpectedError,
   onResult: (result) => {
     valueOrStatus(result);
@@ -391,6 +413,9 @@ documentCommands = new DocumentCommands({
   open: () => lifecycle.open(),
   merge: () => installedFeatures.runCommand("file.mergeOpen"),
   save: (saveAs) => lifecycle.saveActive(saveAs),
+  toggleFullScreen: async () => {
+    valueOrStatus(await toggleFullScreen());
+  },
 });
 
 onOpenRequest((request) => lifecycle.handleOpenRequest(request));
@@ -408,14 +433,14 @@ window.addEventListener("drop", (event) => {
 async function loadBackgroundSettings(): Promise<void> {
   const settingsResult = await loadSettings();
   const applyTheme = (theme: ResolvedTheme): void => {
-    if (settingsResult.ok) {
-      applyBackgrounds(
+    const editorText = settingsResult.ok
+      ? applyBackgrounds(
         { editor: settingsResult.value.editor.background, preview: settingsResult.value.preview.background },
         theme,
-      );
-    } else {
-      resetToThemeDefaults(theme);
-    }
+      )
+      : resetToThemeDefaults(theme);
+    const colour = parseHexColor(editorText);
+    setEditorDarkTheme(editor, colour !== null && relativeLuminance(colour) > 0.5);
   };
   applyTheme(resolveSystemTheme());
   watchSystemTheme(applyTheme);

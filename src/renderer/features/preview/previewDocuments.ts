@@ -93,6 +93,7 @@ function createDocumentPreview(epoch: number): DocumentPreview {
 
 export class PreviewDocuments {
   private readonly previews = new Map<string, DocumentPreview>();
+  private readonly settling = new WeakMap<DocumentPreview, { epoch: number; version: number }>();
 
   constructor(private readonly host: HTMLElement) {}
 
@@ -114,10 +115,39 @@ export class PreviewDocuments {
       this.host.firstChild !== preview.container) {
       this.host.replaceChildren(preview.container);
     }
-    const renderComplete = preview.container.dataset["renderComplete"] ?? "false";
+    const pending = this.settling.get(preview);
+    const renderComplete = pending?.epoch === preview.epoch && pending.version === preview.version
+      ? "false"
+      : preview.container.dataset["renderComplete"] ?? "false";
     if (this.host.dataset["renderComplete"] !== renderComplete) {
       this.host.dataset["renderComplete"] = renderComplete;
     }
+  }
+
+  displayAfterResponse(docId: string, preview: DocumentPreview, changed: boolean): void {
+    if (preview.container.dataset["renderComplete"] !== "true") {
+      this.settling.delete(preview);
+    } else if (changed) {
+      const current = this.settling.get(preview);
+      if (current?.epoch !== preview.epoch || current.version !== preview.version) {
+        const completion = { epoch: preview.epoch, version: preview.version };
+        this.settling.set(preview, completion);
+        requestAnimationFrame(() => {
+          if (this.settling.get(preview) !== completion) {
+            return;
+          }
+          this.settling.delete(preview);
+          if (this.previews.get(docId) === preview &&
+            preview.epoch === completion.epoch &&
+            preview.version === completion.version &&
+            this.host.firstChild === preview.container &&
+            preview.container.dataset["renderComplete"] === "true") {
+            this.host.dataset["renderComplete"] = "true";
+          }
+        });
+      }
+    }
+    this.display(preview);
   }
 
   drop(docId: string): void {

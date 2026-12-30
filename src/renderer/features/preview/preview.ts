@@ -49,51 +49,26 @@ const PAGE_BLOCK_LIMIT = 20;
 const SECTION_PAGE_LIMIT = 20;
 const APPEND_TASK_BUDGET_MS = 4;
 const APPEND_MEASURE_INTERVAL = 64;
+const PREVIEW_PHASE_MARKS = [
+  "preview-sanitize-start",
+  "preview-sanitize-end",
+  "preview-rewrite-start",
+  "preview-rewrite-end",
+  "preview-dom-start",
+  "preview-dom-end",
+] as const;
 let appendMeasureCount = 0;
+let measureNextPreviewBlock = false;
 // Larger worker fills are frame-paced only when their main-thread append must
 // continue beyond its bounded first task.
 const APPEND_FRAME_BLOCK_THRESHOLD = 8;
 // Keep the first screens responsive, then avoid an extra task per fill once a
 // document has enough cached content for extended scrolling.
 const DEFERRED_FILL_BLOCK_LIMIT = 512;
-const completionTokens = new WeakMap<HTMLElement, number>();
-const pendingCompletions = new WeakSet<HTMLElement>();
 // A section groups 400 blocks so a long document has few containment checks;
 // its pages still bound the layout work that becomes visible.
 // Patches insert into and remove from existing pages, so later pages can be
 // uneven: content-visibility needs a bounded page size, not an even one.
-
-function settleDisplayedRender(
-  host: HTMLElement,
-  complete: boolean,
-  changed: boolean,
-): void {
-  if (!complete) {
-    completionTokens.set(host, (completionTokens.get(host) ?? 0) + 1);
-    pendingCompletions.delete(host);
-    if (host.dataset["renderComplete"] !== "false") {
-      host.dataset["renderComplete"] = "false";
-    }
-    return;
-  }
-  if (pendingCompletions.has(host)) {
-    host.dataset["renderComplete"] = "false";
-    return;
-  }
-  if (!changed) {
-    return;
-  }
-  const token = (completionTokens.get(host) ?? 0) + 1;
-  completionTokens.set(host, token);
-  pendingCompletions.add(host);
-  host.dataset["renderComplete"] = "false";
-  requestAnimationFrame(() => {
-    if (completionTokens.get(host) === token) {
-      pendingCompletions.delete(host);
-      host.dataset["renderComplete"] = "true";
-    }
-  });
-}
 
 function changesPreview(response: RenderResult & { ok: true }): boolean {
   if (response.mode !== "patch") {
@@ -140,6 +115,24 @@ function createBlock(
   return element;
 }
 
+function updateSingleTextElement(element: HTMLDivElement, html: string): boolean {
+  const match = /^<(h[1-6]|p) data-line="(\d+)">([^<]*)<\/\1>\n$/.exec(html);
+  const current = element.firstElementChild;
+  if (match === null || current === null || element.childElementCount !== 1 ||
+    current.localName !== match[1] || current.getAttribute("data-line") !== match[2] ||
+    current.getAttributeNames().length !== 1 || current.childElementCount !== 0) {
+    return false;
+  }
+  current.innerHTML = match[3] ?? "";
+  return true;
+}
+
+function updateBlockHtml(element: HTMLDivElement, html: string): void {
+  if (!updateSingleTextElement(element, html)) {
+    element.innerHTML = html;
+  }
+}
+
 function updateBlock(
   element: HTMLDivElement,
   block: RenderBlock,
@@ -150,8 +143,25 @@ function updateBlock(
   element.dataset["line"] = String(block.startLine);
   element.dataset["version"] = String(version);
   recordShiftTable(element, wiring.preview, shifts);
-  const html = block.trusted ? block.html : sanitizeRenderedHtml(block.html);
-  element.innerHTML = wiring.rewriteHtml(html);
+  const measurePhases = measureNextPreviewBlock;
+  measureNextPreviewBlock = false;
+  if (measurePhases) {
+    performance.mark("preview-sanitize-start");
+  }
+  const sanitized = block.trusted ? block.html : sanitizeRenderedHtml(block.html);
+  if (measurePhases) {
+    performance.mark("preview-sanitize-end");
+    performance.mark("preview-rewrite-start");
+  }
+  const rewritten = wiring.rewriteHtml(sanitized);
+  if (measurePhases) {
+    performance.mark("preview-rewrite-end");
+    performance.mark("preview-dom-start");
+  }
+  updateBlockHtml(element, rewritten);
+  if (measurePhases) {
+    performance.mark("preview-dom-end");
+  }
 }
 
 function appendBlocks(
@@ -196,6 +206,9 @@ function replaceBlocks(
   elements.clear();
   wiring.preview.replaceChildren();
   resetLayout(layout);
+  // Record only the first block. Per-block marks would add work to large fills.
+  for (const mark of PREVIEW_PHASE_MARKS) performance.clearMarks(mark);
+  measureNextPreviewBlock = blocks.length > 0;
   return appendBlocks(blocks, version, shifts, wiring, elements, layout, budget);
 }
 
@@ -483,12 +496,7 @@ export function wireRenderWorker(
     if (applied.accepted && response.ok) {
       documentPreview.version = response.version;
       if (display) {
-        previews.display(documentPreview);
-        settleDisplayedRender(
-          wiring.preview,
-          documentPreview.container.dataset["renderComplete"] === "true",
-          changesPreview(response),
-        );
+        previews.displayAfterResponse(response.docId, documentPreview, changesPreview(response));
         shown = {
           docId: response.docId,
           epoch: response.epoch,
@@ -551,16 +559,20 @@ export function wireRenderWorker(
   function handleResponse(response: RenderResponse): void {
     const current = wiring.currentVersion();
     if ("op" in response) {
-      if (response.op === "resync" &&
-        response.docId === current.docId && response.epoch === current.epoch) {
-        wiring.onResync(response);
+      if (response.op === "resync") {
+        if (response.docId === current.docId && response.epoch === current.epoch) {
+          wiring.onResync(response);
+        }
+        wiring.scheduler.discardResult(response.id);
       }
       return;
     }
     if (response.docId !== current.docId || response.epoch !== current.epoch) {
+      wiring.scheduler.discardResult(response.id);
       return;
     }
     if (response.version > current.version) {
+      wiring.scheduler.discardResult(response.id);
       return;
     }
     if (shown !== null && shown.docId === response.docId &&
