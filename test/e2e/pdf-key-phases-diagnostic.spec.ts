@@ -76,13 +76,21 @@ const diagnostic = test.extend<{
       const instance = editor;
       try {
         if (instance) {
+          // Playwright disconnects the application client during normal close.
+          const child = instance.application.process();
+          const normalClose = info.errors.length === 0 && (!print.requested || print.closed);
           await finishPdfExport(
-            info.errors.length === 0 && (!print.requested || print.closed),
+            normalClose,
             () => closeEditor(instance.application, instance.page),
-            () => stopPdfTestProcess(instance.application.process()),
+            () => stopPdfTestProcess(child),
             async () => {
               await removeProfileDirectory(instance.userDataDir);
               await expect(fs.stat(instance.userDataDir)).rejects.toMatchObject({ code: "ENOENT" });
+              expect(child.exitCode !== null || child.signalCode !== null).toBe(true);
+              console.log("PDF ABAB cleanup", JSON.stringify({
+                title: info.title, normalClose, exitCode: child.exitCode, signal: child.signalCode,
+                profileRemoved: true,
+              }));
             },
           );
         }
