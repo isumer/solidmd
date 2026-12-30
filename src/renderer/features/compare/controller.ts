@@ -7,6 +7,7 @@ import type {
   CompareWorkerRequest,
   CompareWorkerResponse,
   HighlightMode,
+  PreparedCompareChanges,
 } from "../../../shared/workers/compare";
 import { messageParams, type DocumentRecord } from "../../core/document";
 import { formatMessage } from "../../core/messages";
@@ -14,14 +15,14 @@ import { applyChangeToRight, moveDifference } from "./state";
 import { CompareView } from "./view";
 
 interface WorkerPort {
-  onmessage: ((event: MessageEvent<CompareWorkerResponse>) => void) | null;
+  onmessage: ((event: MessageEvent<CompareWorkerResponse | PreparedCompareChanges>) => void) | null;
   onerror: ((event: ErrorEvent) => void) | null;
   postMessage(request: CompareWorkerRequest): void;
   terminate(): void;
 }
 
 export interface CompareControllerOptions {
-  applyRight?(text: string): void;
+  applyRight?(target: DocumentRecord, text: string): boolean;
   documents(): readonly DocumentRecord[];
   editor: HTMLElement;
   isActive?(document: DocumentRecord): boolean;
@@ -44,6 +45,10 @@ export class CompareController {
   private worker: WorkerPort;
   private readonly view: CompareView;
   private requestId = 0;
+  private displayedRequest: CompareWorkerRequest | null = null;
+  private pendingRequest: CompareWorkerRequest | null = null;
+  private prepared: readonly CompareState[] = [];
+  private renderedAhead: CompareState | null = null;
   private sourceReadId = 0;
   private state: CompareState | null = null;
   private pair: readonly [DocumentRecord, DocumentRecord] | null = null;
@@ -93,6 +98,10 @@ export class CompareController {
   close(): void {
     this.requestId += 1;
     this.sourceReadId += 1;
+    this.pendingRequest = null;
+    this.displayedRequest = null;
+    this.prepared = [];
+    this.renderedAhead = null;
     this.pair = null;
     this.state = null;
     this.view.hide();
@@ -100,33 +109,41 @@ export class CompareController {
     this.options.workspace.classList.remove("compare-open");
   }
 
-  private request(highlight: HighlightMode): void {
+  private request(highlight: HighlightMode, prepared?: CompareState): void {
     if (!this.pair) return;
     const request = this.requestContent();
-    this.requestId += 1;
-    this.worker.postMessage({
-      id: this.requestId,
-      left: request.left,
-      right: request.right,
-      highlight,
-    });
+    const message = { id: ++this.requestId, left: request.left, right: request.right, highlight };
+    this.pendingRequest = message;
+    this.prepared = [];
+    this.renderedAhead = prepared ?? null;
+    this.worker.postMessage(message);
+    if (prepared) this.renderResult(message, prepared);
   }
 
-  private receive(response: CompareWorkerResponse): void {
-    if (response.id !== this.requestId || !this.pair) return;
+  private receive(response: CompareWorkerResponse | PreparedCompareChanges): void {
+    const request = this.pendingRequest;
+    if (response.id !== request?.id || !this.pair) return;
+    if ("prepared" in response) {
+      if (this.displayedRequest === request) this.prepared = response.prepared;
+      return;
+    }
     if (!response.ok) {
       this.fail(response.message);
       return;
     }
-    this.state = response.state;
+    if (this.renderedAhead === null) {
+      this.renderResult(request, response.state);
+    } else if (JSON.stringify(this.renderedAhead) !== JSON.stringify(response.state)) {
+      this.fail(formatMessage("compare.workerFailed", {}));
+    }
+  }
+
+  private renderResult(message: CompareWorkerRequest, state: CompareState): void {
+    this.displayedRequest = message;
+    this.state = state;
     const request = this.requestContent();
-    this.view.show(
-      request.leftName,
-      request.rightName,
-      response.state,
-      this.source === "documents",
-    );
-    this.view.reveal(response.state.selectedChange);
+    this.view.show(request.leftName, request.rightName, state, this.source === "documents");
+    this.view.reveal(state.selectedChange);
   }
 
   private setHighlight(highlight: HighlightMode): void {
@@ -179,11 +196,35 @@ export class CompareController {
 
   private applyChange(changeIndex: number): void {
     if (!this.state || this.source !== "documents" || !this.pair) return;
+    const [left, target] = this.pair;
+    const documents = this.options.documents();
+    if (!documents.includes(left) || !documents.includes(target)) {
+      this.rejectApply();
+      return;
+    }
+    const request = this.displayedRequest;
+    const content = this.requestContent();
+    if (!request || request !== this.pendingRequest ||
+      request.left !== content.left || request.right !== content.right ||
+      request.highlight !== this.state.highlight) {
+      this.options.showStatus(formatMessage("compare.applyStale", {}));
+      if (request === this.pendingRequest) this.request(this.state.highlight);
+      return;
+    }
+    const prepared = this.prepared[changeIndex];
     const right = applyChangeToRight(this.state, changeIndex);
-    this.options.applyRight?.(right);
+    if (!this.options.applyRight?.(target, right)) {
+      this.rejectApply();
+      return;
+    }
     this.sourceText = right;
-    this.request(this.state.highlight);
+    this.request(this.state.highlight, prepared);
     this.sourceText = null;
+  }
+
+  private rejectApply(): void {
+    this.close();
+    this.options.showStatus(formatMessage("compare.applyStale", {}));
   }
 
   private requestContent(): {

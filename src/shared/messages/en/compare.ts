@@ -12,6 +12,7 @@ export const compareMessages = {
   "compare.savedFailed": "SolidMD could not read the saved file.",
   "compare.clipboard": "Compare with Clipboard",
   "compare.clipboardFailed": "SolidMD could not read the clipboard.",
+  "compare.applyStale": "The comparison changed. Select the change again.",
   "compare.apply": "Apply this change to the right file",
   "compare.previous": "Previous difference",
   "compare.next": "Next difference",

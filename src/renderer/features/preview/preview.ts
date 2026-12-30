@@ -76,8 +76,8 @@ const PREVIEW_PHASE_MARKS = [
 ] as const;
 let appendMeasureCount = 0;
 let measureNextPreviewBlock = false;
-// Worker fills have at most eight blocks; only the larger initial batch is
-// frame-paced.
+// Larger worker fills are frame-paced only when their main-thread append must
+// continue beyond its bounded first task.
 const APPEND_FRAME_BLOCK_THRESHOLD = 8;
 // Keep the first screens responsive, then avoid an extra task per fill once a
 // document has enough cached content for extended scrolling.
@@ -138,6 +138,12 @@ function appendContainer(
     parent.append(container);
   }
   return container;
+}
+
+function changesPreview(response: RenderResult & { ok: true }): boolean {
+  if (response.mode !== "patch") return response.blocks.length > 0;
+  return response.blocks.length > 0 || response.removed.length > 0 ||
+    (response.lineShifts?.length ?? 0) > 0;
 }
 
 function placeBlock(
@@ -764,7 +770,7 @@ export function wireRenderWorker(
   ): AppliedRenderResult => {
     performance.clearMarks("preview-apply-start");
     performance.clearMarks("preview-apply-end");
-    const start = performance.mark("preview-apply-start");
+    const start = performance.mark("preview-apply-start", { detail: response.id });
     const documentPreview = previews.getOrCreate(response.docId, response.epoch);
     // A response for a document that is not shown must not touch the status
     // line or the error banner the shown document owns.
@@ -806,7 +812,7 @@ export function wireRenderWorker(
         },
       });
     } else {
-      performance.mark("preview-apply-end");
+      performance.mark("preview-apply-end", { detail: response.id });
     }
     if (applied.accepted) {
       cancelPendingComplete(response.docId);
@@ -814,7 +820,7 @@ export function wireRenderWorker(
     if (applied.accepted && response.ok) {
       documentPreview.version = response.version;
       if (display) {
-        previews.display(documentPreview);
+        previews.display(documentPreview, changesPreview(response));
         shown = {
           docId: response.docId,
           epoch: response.epoch,

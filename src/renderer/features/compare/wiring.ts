@@ -6,13 +6,19 @@ import { CompareController } from "./controller";
 export const compareFeature: FeatureRegistration = {
   editorExtensions: [],
   create(context) {
+    const editor = context.editor;
     let controller: CompareController | null = null;
     const open = (): void => {
       controller ??= new CompareController({
-        applyRight: (text) => context.editor.dispatch({
-          changes: { from: 0, to: context.editor.state.doc.length, insert: text },
-          userEvent: "input.compare",
-        }),
+        applyRight: (target, text) => {
+          if (!context.isActive(target) || editor !== context.editor ||
+            editor.state.doc !== target.state.doc) return false;
+          editor.dispatch({
+            changes: { from: 0, to: editor.state.doc.length, insert: text },
+            userEvent: "input.compare",
+          });
+          return true;
+        },
         documents: context.documents,
         editor: context.editorHost,
         isActive: context.isActive,

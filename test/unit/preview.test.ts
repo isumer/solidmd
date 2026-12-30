@@ -60,6 +60,34 @@ function blocks(preview: HTMLElement): HTMLElement[] {
 }
 
 describe("preview render flow", () => {
+  it("applies the same URI policy to a full render and an incremental update", () => {
+    const version = { docId: "doc", epoch: 1, version: 1 };
+    const { worker, preview } = wiring({ version });
+    const block = {
+      id: "links", startLine: 0, endLine: 1,
+      html: '<p><a href="https://example.test/docs">Docs</a> ' +
+        '<a href="fixture-only:reference">Reference</a></p>',
+    };
+    vi.stubGlobal("requestAnimationFrame", () => 1);
+    try {
+      send(worker, { id: 1, ...version, ok: true, mode: "replace", blocks: [block], complete: true });
+      const fullHtml = blocks(preview)[0]?.innerHTML;
+      const [allowed, restricted] = preview.querySelectorAll("a");
+      expect(allowed?.getAttribute("href")).toBe("https://example.test/docs");
+      expect(restricted?.textContent).toBe("Reference");
+      expect(restricted?.hasAttribute("href")).toBe(false);
+
+      version.version = 2;
+      send(worker, {
+        id: 2, ...version, ok: true, mode: "patch", removed: [], complete: true,
+        blocks: [{ after: null, block: { ...block, trusted: true } }],
+      });
+      expect(blocks(preview)[0]?.innerHTML).toBe(fullHtml);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("AC-PERF-10: a slow clock applies one block in each task", () => {
     vi.useFakeTimers();
     const frames: FrameRequestCallback[] = [];
@@ -224,13 +252,77 @@ describe("preview render flow", () => {
     vi.runOnlyPendingTimers();
     expect(blocks(preview).map((block) => block.dataset["blockId"]))
       .toEqual(["b1", "b2", "b3"]);
-    expect(preview.dataset["renderComplete"]).toBe("true");
+    expect(preview.dataset["renderComplete"]).toBe("false");
     frames.forEach((frame) => frame(16));
+    expect(preview.dataset["renderComplete"]).toBe("true");
     vi.runOnlyPendingTimers();
     expect(worker.postMessage).not.toHaveBeenCalled();
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
+
+  it("AC-PERF-09: render completion waits for the next visual frame", () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      frames.push(callback);
+      return frames.length;
+    });
+    const { worker, preview } = wiring();
+
+    send(worker, {
+      id: 1,
+      docId: "doc",
+      epoch: 1,
+      version: 1,
+      ok: true,
+      mode: "replace",
+      blocks: [{ id: "b1", startLine: 0, endLine: 1, html: "<p>one</p>" }],
+      complete: true,
+    });
+
+    expect(preview.dataset["renderComplete"]).toBe("false");
+    expect(frames).toHaveLength(1);
+    frames[0]?.(16);
+    expect(preview.dataset["renderComplete"]).toBe("true");
+    vi.unstubAllGlobals();
+  });
+
+  it.each(["another tab", "a newer version"] as const)(
+    "does not let an older visual frame complete %s",
+    (scenario) => {
+      const frames: FrameRequestCallback[] = [];
+      vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => frames.push(callback));
+      const version = { docId: "alpha", epoch: 1, version: 1 };
+      const { worker, preview, documents } = wiring({ version });
+      const respond = (id: number): void => send(worker, {
+        id, ...version, ok: true, mode: "replace", complete: true,
+        blocks: [{ id: "block", startLine: 0, endLine: 1, html: "<p>alpha</p>" }],
+      });
+
+      try {
+        respond(1);
+        expect(preview.dataset["renderComplete"]).toBe("false");
+
+        if (scenario === "another tab") {
+          documents.getOrCreate("beta", 1);
+          expect(documents.show({ docId: "beta", epoch: 1, version: 1 })).toBe(false);
+          frames[0]?.(16);
+          expect(preview.dataset["renderComplete"]).toBe("false");
+          expect(documents.show(version)).toBe(true);
+        } else {
+          version.version = 2;
+          respond(2);
+          frames[0]?.(16);
+          expect(preview.dataset["renderComplete"]).toBe("false");
+          frames[1]?.(32);
+        }
+
+        expect(preview.dataset["renderComplete"]).toBe("true");
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
 
   it("AC-R4-01: a tab switch caches a pending first screen without displaying it", () => {
     vi.useFakeTimers();
@@ -333,7 +425,7 @@ describe("preview render flow", () => {
     vi.useRealTimers();
   });
 
-  it("AC-PERF-10: a large preview keeps the time budget and acknowledges once", () => {
+  it("AC-PERF-10: a large preview acknowledges without another frame", () => {
     vi.useFakeTimers();
     const frames: FrameRequestCallback[] = [];
     vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
@@ -1056,6 +1148,42 @@ describe("preview render flow", () => {
     measure.mockRestore();
   });
 
+  it.each(["incomplete", "empty"] as const)(
+    "keeps the next tab %s after the previous preview's completion frame",
+    (next) => {
+      const frames: FrameRequestCallback[] = [];
+      vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+        frames.push(callback);
+        return frames.length;
+      });
+      const version = { docId: "a", epoch: 1, version: 1 };
+      const { worker, preview, documents } = wiring({ version });
+      try {
+        if (next === "incomplete") {
+          const cached = documents.getOrCreate("b", 1);
+          cached.container.dataset["renderComplete"] = "false";
+        }
+        send(worker, {
+          id: 1, docId: "a", epoch: 1, version: 1, ok: true,
+          mode: "replace", complete: true,
+          blocks: [{ id: "a1", startLine: 1, endLine: 2, html: "<p>A</p>" }],
+        });
+        expect(preview.dataset["renderComplete"]).toBe("false");
+        expect(frames).toHaveLength(1);
+
+        version.docId = "b";
+        expect(documents.show(version)).toBe(false);
+        const shown = preview.firstChild;
+        frames[0]?.(16);
+
+        expect(preview.firstChild).toBe(shown);
+        expect(preview.dataset["renderComplete"]).toBe("false");
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
   it("AC-PERF-10: unchanged split completion state mutates the host once", async () => {
     vi.useFakeTimers();
     const preview = document.createElement("div");
@@ -1373,7 +1501,7 @@ describe("preview render flow", () => {
     expect(showError).toHaveBeenLastCalledWith();
   });
 
-  it("AC-R1-09: patches only the changed block and keeps other blocks' DOM nodes", () => {
+  it("AC-R1-09 AC-R1-11: patches only the changed block and keeps other blocks' DOM nodes", () => {
     const { worker, preview } = wiring();
 
     send(worker, {

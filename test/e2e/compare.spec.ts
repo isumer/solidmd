@@ -118,6 +118,7 @@ interface ChunkApplyTiming {
   readonly editorUpdate: number | null;
   readonly workerRoundTrip: number | null;
   readonly workerReplyToDom: number | null;
+  readonly route: "prepared" | "worker" | null;
   readonly domToFrame: number;
   readonly workerTrace?: CompareWorkerPhaseTrace & {
     readonly id: number;
@@ -143,13 +144,18 @@ async function measureChunkApply(compare: Locator, traceWorker: boolean): Promis
     let requestId: number | undefined;
     const post = Worker.prototype.postMessage;
     let workerTrace: CompareWorkerPhaseTrace | undefined;
+    let notifyReply: (() => void) | undefined;
+    let replyDeadline: ReturnType<typeof setTimeout> | undefined;
+    let renderCount = 0;
     const onReply = (event: MessageEvent<{
       id?: number;
       comparePhaseTrace?: CompareWorkerPhaseTrace;
+      ok?: boolean;
     }>): void => {
-      if (event.data?.id !== requestId || replyAt !== null) return;
+      if (!event.isTrusted || event.data?.id !== requestId || event.data.ok !== true || replyAt !== null) return;
       replyAt = performance.now();
       if (trace) workerTrace = event.data.comparePhaseTrace;
+      notifyReply?.();
     };
     Worker.prototype.postMessage = function (this: Worker, ...args: [unknown, ...unknown[]]): void {
       const [message] = args;
@@ -170,50 +176,77 @@ async function measureChunkApply(compare: Locator, traceWorker: boolean): Promis
     };
     arrow.addEventListener("click", onClick, { capture: true, once: true });
     let release = (): void => {};
-    const result = new Promise<ChunkApplyTiming>((resolve) => {
-      const observer = new MutationObserver(() => {
+    const result = new Promise<ChunkApplyTiming>((resolve, reject) => {
+      let domObserved = false;
+      const observer = new MutationObserver((records) => {
+        if (start !== undefined) renderCount += records.length;
+        if (domObserved) return;
         const started = start;
         if (started === undefined || overview.childElementCount !== before - 1) return;
         const domAt = performance.now();
-        observer.disconnect();
+        domObserved = true;
         frame = requestAnimationFrame(() => {
           const frameAt = performance.now();
           const handledAt = handlerAt;
           const sentAt = postedAt;
-          const receivedAt = replyAt;
           // Give the measured frame a paint opportunity before querying marks.
           frame = requestAnimationFrame(() => {
-            const marksDuringDispatch = (name: string): readonly PerformanceEntry[] =>
-              sentAt === null ? [] : performance.getEntriesByName(name, "mark")
-                .filter(({ startTime }) => startTime >= handledAt && startTime <= sentAt);
-            const updateStart = marksDuringDispatch("editor-update-start")[0]?.startTime;
-            const updateEnd = marksDuringDispatch("editor-update-end").at(-1)?.startTime;
-            resolve({
-              duration: frameAt - started,
-              inputToHandler: handledAt - started,
-              handlerToWorkerPost: sentAt === null ? null : sentAt - handledAt,
-              editorUpdate: updateStart === undefined || updateEnd === undefined
-                ? null : updateEnd - updateStart,
-              workerRoundTrip: sentAt === null || receivedAt === null ? null : receivedAt - sentAt,
-              workerReplyToDom: receivedAt === null ? null : domAt - receivedAt,
-              domToFrame: frameAt - domAt,
-              ...(workerTrace && requestId !== undefined && sentAt !== null && receivedAt !== null
-                ? { workerTrace: {
-                    ...workerTrace,
-                    id: requestId,
-                    rendererTimeOrigin: performance.timeOrigin,
-                    rendererPostAt: sentAt,
-                    rendererReceiveAt: receivedAt,
-                    rendererFrameAt: frameAt,
-                  } }
-                : {}),
-            });
+            const finish = () => {
+              const receivedAt = replyAt;
+              if (renderCount !== 1 || receivedAt === null || (trace && !workerTrace)) {
+                reject(new Error(`Expected one Compare render and its real worker response, got ${renderCount} renders`));
+                return;
+              }
+              const marksDuringDispatch = (name: string): readonly PerformanceEntry[] =>
+                sentAt === null ? [] : performance.getEntriesByName(name, "mark")
+                  .filter(({ startTime }) => startTime >= handledAt && startTime <= sentAt);
+              const updateStart = marksDuringDispatch("editor-update-start")[0]?.startTime;
+              const updateEnd = marksDuringDispatch("editor-update-end").at(-1)?.startTime;
+              resolve({
+                duration: frameAt - started,
+                inputToHandler: handledAt - started,
+                handlerToWorkerPost: sentAt === null ? null : sentAt - handledAt,
+                editorUpdate: updateStart === undefined || updateEnd === undefined
+                  ? null : updateEnd - updateStart,
+                workerRoundTrip: sentAt === null || receivedAt === null ? null : receivedAt - sentAt,
+                workerReplyToDom: receivedAt === null || receivedAt > domAt ? null : domAt - receivedAt,
+                route: receivedAt === null ? null : receivedAt > domAt ? "prepared" : "worker",
+                domToFrame: frameAt - domAt,
+                ...(workerTrace && requestId !== undefined && sentAt !== null && receivedAt !== null
+                  ? { workerTrace: {
+                      ...workerTrace,
+                      id: requestId,
+                      rendererTimeOrigin: performance.timeOrigin,
+                      rendererPostAt: sentAt,
+                      rendererReceiveAt: receivedAt,
+                      rendererFrameAt: frameAt,
+                    } }
+                  : {}),
+              });
+            };
+            if (requestId === undefined || sentAt === null) {
+              reject(new Error("Missing Compare worker request for this click"));
+              return;
+            }
+            if (replyAt !== null) {
+              finish();
+              return;
+            }
+            replyDeadline = setTimeout(() => {
+              reject(new Error("Timed out waiting for the matching Compare worker response"));
+            }, 2_000);
+            notifyReply = () => {
+              clearTimeout(replyDeadline);
+              // The controller's own message handler runs before this readback.
+              frame = requestAnimationFrame(finish);
+            };
           });
         });
       });
       observer.observe(overview, { childList: true });
       release = () => {
         observer.disconnect();
+        clearTimeout(replyDeadline);
         arrow.removeEventListener("click", onClick, true);
         if (frame !== undefined) cancelAnimationFrame(frame);
         watchedWorker?.removeEventListener("message", onReply, true);

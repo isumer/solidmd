@@ -101,6 +101,7 @@ function createDocumentPreview(epoch: number): DocumentPreview {
 }
 
 export class PreviewDocuments {
+  private pendingDisplay: { preview: DocumentPreview; version: number; frame: number } | undefined;
   private readonly previews = new Map<string, DocumentPreview>();
 
   constructor(
@@ -121,7 +122,12 @@ export class PreviewDocuments {
     return created;
   }
 
-  display(preview: DocumentPreview): void {
+  display(preview: DocumentPreview, settleAfterFrame = false): void {
+    const version = preview.version;
+    const complete = preview.container.dataset["renderComplete"] === "true";
+    if (this.pendingDisplay?.preview !== preview || this.pendingDisplay.version !== version || !complete) {
+      this.cancelDisplayFrame();
+    }
     // Keep an already shown container attached: the fill pass calls this for
     // every acknowledged batch, and re-inserting the whole preview each time
     // invalidates its subtree.
@@ -129,17 +135,41 @@ export class PreviewDocuments {
       this.host.firstChild !== preview.container) {
       this.host.replaceChildren(preview.container);
     }
-    const renderComplete = preview.container.dataset["renderComplete"] ?? "false";
-    if (this.host.dataset["renderComplete"] !== renderComplete) {
-      this.host.dataset["renderComplete"] = renderComplete;
+    if (settleAfterFrame && complete && this.pendingDisplay === undefined) {
+      const pending = { preview, version, frame: 0 };
+      this.pendingDisplay = pending;
+      pending.frame = requestAnimationFrame(() => {
+        if (this.pendingDisplay !== pending) return;
+        this.pendingDisplay = undefined;
+        if (this.host.firstChild === preview.container && preview.version === version &&
+          preview.container.dataset["renderComplete"] === "true") {
+          this.setHostComplete(true);
+        }
+      });
     }
+    this.setHostComplete(complete && this.pendingDisplay === undefined);
+  }
+
+  private cancelDisplayFrame(): void {
+    if (this.pendingDisplay === undefined) return;
+    cancelAnimationFrame(this.pendingDisplay.frame);
+    this.pendingDisplay = undefined;
+  }
+
+  private setHostComplete(complete: boolean): void {
+    const value = complete ? "true" : "false";
+    if (this.host.dataset["renderComplete"] !== value) this.host.dataset["renderComplete"] = value;
+  }
+
+  private clearDisplay(): void {
+    this.cancelDisplayFrame();
+    this.host.replaceChildren();
+    this.setHostComplete(false);
   }
 
   drop(docId: string): void {
     const preview = this.previews.get(docId);
-    if (preview?.container.isConnected) {
-      this.host.replaceChildren();
-    }
+    if (preview?.container === this.host.firstChild) this.clearDisplay();
     this.previews.delete(docId);
     this.onDiscard?.(docId);
   }
@@ -149,13 +179,13 @@ export class PreviewDocuments {
       this.onDiscard?.(docId);
     }
     this.previews.clear();
-    this.host.replaceChildren();
+    this.clearDisplay();
   }
 
   show(version: ReplicatedVersion): boolean {
     const preview = this.previews.get(version.docId);
     if (!preview || preview.epoch !== version.epoch) {
-      this.host.replaceChildren();
+      this.clearDisplay();
       return false;
     }
     this.display(preview);

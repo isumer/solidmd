@@ -16,7 +16,7 @@ export interface RenderSchedulerOptions {
   cancelFrame?: FrameCancel;
   setTimer?: TimerRequest;
   clearTimer?: TimerCancel;
-  onApplied?: (latencyMilliseconds: number) => void;
+  onApplied?: (latencyMilliseconds: number, requestId: number) => void;
 }
 
 interface ResolvedOptions {
@@ -27,7 +27,7 @@ interface ResolvedOptions {
   cancelFrame: FrameCancel;
   setTimer: TimerRequest;
   clearTimer: TimerCancel;
-  onApplied: ((latencyMilliseconds: number) => void) | undefined;
+  onApplied: ((latencyMilliseconds: number, requestId: number) => void) | undefined;
 }
 
 function resolve(options: RenderSchedulerOptions): ResolvedOptions {
@@ -95,7 +95,7 @@ export class RenderScheduler {
     apply(result);
     this.finishRequest(id);
     if (startedAt !== undefined) {
-      this.options.onApplied?.(this.options.now() - startedAt);
+      this.options.onApplied?.(this.options.now() - startedAt, id);
     }
     return true;
   }
@@ -113,15 +113,7 @@ export class RenderScheduler {
   }
 
   private schedulePending(): void {
-    if (this.options.dispatchImmediately) {
-      this.dispatch();
-      return;
-    }
-    this.frame = this.options.requestFrame(() => this.dispatch());
-    this.timer = this.options.setTimer(
-      () => this.dispatch(),
-      this.options.maximumWaitMilliseconds,
-    );
+    this.dispatch();
   }
 
   private finishRequest(id: number): void {

@@ -1,18 +1,22 @@
 // @vitest-environment jsdom
 
 import { EditorState, Text } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
 import { describe, expect, it, vi } from "vitest";
 
+import { compareFeature } from "../../src/renderer/features/compare/wiring";
 import { CompareController } from "../../src/renderer/features/compare/controller";
+import { prepareCompareChanges } from "../../src/renderer/features/compare/prepareChanges";
 import { createCompareState } from "../../src/renderer/features/compare/state";
 import type {
   CompareWorkerRequest,
   CompareWorkerResponse,
+  PreparedCompareChanges,
 } from "../../src/shared/workers/compare";
 import type { DocumentRecord } from "../../src/renderer/core/document";
 
 class FakeWorker {
-  onmessage: ((event: MessageEvent<CompareWorkerResponse>) => void) | null = null;
+  onmessage: ((event: MessageEvent<CompareWorkerResponse | PreparedCompareChanges>) => void) | null = null;
   onerror: ((event: ErrorEvent) => void) | null = null;
   readonly requests: CompareWorkerRequest[] = [];
   readonly terminate = vi.fn();
@@ -21,7 +25,7 @@ class FakeWorker {
     this.requests.push(request);
   }
 
-  respond(response: CompareWorkerResponse): void {
+  respond(response: CompareWorkerResponse | PreparedCompareChanges): void {
     this.onmessage?.(new MessageEvent("message", { data: response }));
   }
 
@@ -40,6 +44,78 @@ function record(name: string | null, text: string): DocumentRecord {
 }
 
 describe("compare controller", () => {
+  it.each(["current", "inactive", "other editor", "other document", "removed", "stale"] as const)(
+    "applies a chunk through the installed feature only for the current target (%s)",
+    (scenario) => {
+      const left = record("left.txt", "left");
+      const right = record("right.txt", "right");
+      let active = right;
+      let documents = [left, right];
+      const workspace = document.createElement("main");
+      const editorHost = document.createElement("section");
+      const preview = document.createElement("section");
+      workspace.append(editorHost, preview);
+      const originalEditor = new EditorView({ state: right.state, parent: editorHost });
+      const otherEditor = new EditorView({ state: right.state });
+      let editor = originalEditor;
+      const worker = new FakeWorker();
+      const showStatus = vi.fn();
+      const scrollIntoView = Element.prototype.scrollIntoView;
+      Element.prototype.scrollIntoView = vi.fn();
+      vi.stubGlobal("Worker", class { constructor() { return worker; } });
+      try {
+        const feature = compareFeature.create({
+          get editor() { return editor; },
+          editorHost, preview, workspace,
+          documents: () => documents,
+          hasDocument: () => true,
+          isActive: (target) => active === target,
+          openDocument: vi.fn(),
+          showStatus,
+        });
+        feature.commands?.["file.compareOpen"]?.();
+        const request = worker.requests[0]!;
+        worker.respond({
+          id: request.id, ok: true, state: createCompareState(request.left, request.right, request.highlight),
+        });
+        const apply = workspace.querySelector<HTMLButtonElement>('[data-testid="compare-apply-0"]')!;
+        const compare = workspace.querySelector<HTMLElement>(".compare-view")!;
+        expect(apply).not.toBeNull();
+        if (scenario === "inactive") active = left;
+        if (scenario === "other editor") editor = otherEditor;
+        if (scenario === "other document") {
+          originalEditor.setState(EditorState.create({ doc: "right" }));
+        }
+        if (scenario === "removed") documents = [left];
+        if (scenario === "stale") right.state = EditorState.create({ doc: "updated" });
+        apply.click();
+
+        expect(otherEditor.state.doc.toString()).toBe("right");
+        expect(originalEditor.state.doc.toString()).toBe(scenario === "current" ? "left" : "right");
+        if (scenario === "current") {
+          expect(worker.requests[1]).toMatchObject({ right: "left" });
+          expect(showStatus).not.toHaveBeenCalled();
+        } else {
+          expect(showStatus).toHaveBeenCalledWith("The comparison changed. Select the change again.");
+          expect(compare.hidden).toBe(scenario !== "stale");
+          expect(editorHost.hidden).toBe(scenario === "stale");
+          expect(preview.hidden).toBe(scenario === "stale");
+          if (scenario === "stale") expect(worker.requests[1]).toMatchObject({ right: "updated" });
+          else {
+            expect(worker.requests).toHaveLength(1);
+            worker.respond({ id: request.id, ok: true, state: createCompareState("left", "right", "words") });
+            expect(compare.hidden).toBe(true);
+          }
+        }
+      } finally {
+        originalEditor.destroy();
+        otherEditor.destroy();
+        Element.prototype.scrollIntoView = scrollIntoView;
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
   it("AC-R14-01 AC-R14-02 AC-R14-07: shows current results and handles controls", () => {
     const workspace = document.createElement("main");
     const editor = document.createElement("section");
@@ -516,17 +592,16 @@ describe("compare controller", () => {
     },
   );
 
-  it("AC-R14-05: a chunk arrow applies one change in one editor transaction", () => {
+  it.each(["prepared", "fallback", "stale", "wrong canonical", "highlight pending"] as const)("AC-R14-05: applies one chunk in one transaction (%s)", (mode) => {
     const workspace = document.createElement("main");
     const worker = new FakeWorker();
-    const applyRight = vi.fn();
+    const applyRight = vi.fn(() => true);
+    const left = record("left.txt", "left first\nsame\nleft second");
+    const right = record("right.txt", "right first\nsame\nright second");
     const controller = new CompareController({
       readSaved: vi.fn(),
       applyRight,
-      documents: () => [
-        record("left.txt", "left first\nsame\nleft second"),
-        record("right.txt", "right first\nsame\nright second"),
-      ],
+      documents: () => [left, right],
       editor: document.createElement("section"),
       isActive: (document) => document.name === "right.txt",
       preview: document.createElement("section"),
@@ -545,10 +620,38 @@ describe("compare controller", () => {
       ),
     });
 
+    const request = worker.requests[0]!;
+    if (mode !== "fallback") {
+      worker.respond({ id: mode === "stale" ? 0 : request.id, prepared: prepareCompareChanges(request) });
+    }
+    const originalMarker = workspace.querySelector(".compare-overview-marker");
+    if (mode === "highlight pending") {
+      const select = workspace.querySelector<HTMLSelectElement>(".compare-highlight")!;
+      select.value = "characters";
+      select.dispatchEvent(new Event("change"));
+      workspace.querySelector<HTMLButtonElement>('[data-testid="compare-apply-1"]')?.click();
+      expect(applyRight).not.toHaveBeenCalled();
+      expect(worker.requests[1]).toMatchObject({ highlight: "characters" });
+      return;
+    }
     workspace.querySelector<HTMLButtonElement>('[data-testid="compare-apply-1"]')?.click();
+    const markerAfterClick = workspace.querySelector(".compare-overview-marker");
+    if (mode === "prepared" || mode === "wrong canonical") expect(markerAfterClick).not.toBe(originalMarker);
+    else expect(markerAfterClick).toBe(originalMarker);
+    const next = worker.requests[1]!;
+    worker.respond({ id: next.id, ok: true, state: createCompareState(
+      next.left, mode === "wrong canonical" ? "wrong" : next.right, next.highlight,
+    ) });
+    if (mode === "wrong canonical") {
+      expect(workspace.querySelector(".compare-view")?.hasAttribute("hidden")).toBe(true);
+    }
+    if (mode === "prepared") {
+      expect(workspace.querySelector(".compare-overview-marker")).toBe(markerAfterClick);
+    }
+
 
     expect(applyRight).toHaveBeenCalledOnce();
-    expect(applyRight).toHaveBeenCalledWith("right first\nsame\nleft second");
+    expect(applyRight).toHaveBeenCalledWith(right, "right first\nsame\nleft second");
     expect(worker.requests[1]).toMatchObject({
       left: "left first\nsame\nleft second",
       right: "right first\nsame\nleft second",
