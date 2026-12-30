@@ -373,6 +373,39 @@ describe("view controller", () => {
     },
   );
 
+  it.each([false, true])("restores after late reveal width unless a new wheel owns the scroll (%s)", (wheel) => {
+    const { divider, workspace } = fixture();
+    const editorScroll = document.createElement("div");
+    const frames: FrameRequestCallback[] = [];
+    const editorMeasures: Array<() => void> = [];
+    const disconnect = vi.fn();
+    let widthChanged!: () => void;
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => frames.push(callback));
+    editorScroll.scrollTop = 29_567;
+    const controller = new ViewController({
+      divider, editorScroll, workspace,
+      afterEditorMeasure: (restore) => { editorMeasures.push(restore); },
+      watchEditorWidth: (restore) => { widthChanged = restore; return disconnect; },
+    });
+    controller.setMode("preview");
+    editorScroll.scrollTop = 0;
+    controller.setMode("split");
+    for (const frame of frames.splice(0)) frame(0);
+    for (const frame of frames.splice(0)) frame(16);
+    for (const restore of editorMeasures.splice(0)) restore();
+
+    widthChanged();
+    editorScroll.scrollTop = 29_658;
+    if (wheel) {
+      editorScroll.dispatchEvent(new WheelEvent("wheel", { deltaY: -120 }));
+      editorScroll.scrollTop = 29_400;
+      expect(disconnect).toHaveBeenCalledOnce();
+    }
+    for (const restore of editorMeasures.splice(0)) restore();
+
+    expect(editorScroll.scrollTop).toBe(wheel ? 29_400 : 29_567);
+  });
+
   it("AC-R2-01: discards a stale second-frame scroll restoration", () => {
     const { divider, workspace } = fixture();
     const editorScroll = document.createElement("div");

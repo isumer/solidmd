@@ -24,6 +24,7 @@ export interface ViewControllerOptions {
   readonly onFullScreenChange?: (listener: (fullScreen: boolean) => void) => () => void;
   readonly preview?: HTMLElement;
   readonly skipInitialMeasurement?: boolean;
+  readonly watchEditorWidth?: (changed: () => void) => () => void;
   readonly workspace: HTMLElement;
 }
 
@@ -112,6 +113,7 @@ export class ViewController {
   private previewScrollTop = 0;
   private restoreEditorFocus = false;
   private restoreGeneration = 0;
+  private stopEditorWidthWatch?: () => void;
   private resizeTimer: number | null = null;
   private readonly enterFullScreen: () => Promise<void>;
   private readonly leaveFullScreen: () => Promise<void>;
@@ -158,6 +160,7 @@ export class ViewController {
   }
 
   setMode(mode: ViewMode): void {
+    this.cancelScrollRestore();
     const previousMode = this.mode;
     if (previousMode !== "preview" && mode === "preview") {
       this.restoreEditorFocus = this.options.isEditorFocused?.() === true;
@@ -181,20 +184,24 @@ export class ViewController {
       }
     }
     const generation = ++this.restoreGeneration;
+    const revealEditor = previousMode === "preview" && mode !== "preview";
+    const restoreAfterMeasure = (): void => {
+      if (generation !== this.restoreGeneration || !this.editorStateMatches(editorState)) return;
+      this.options.afterEditorMeasure?.(() => {
+        if (generation === this.restoreGeneration) this.restoreEditorScroll(editorState);
+      });
+    };
+    if (mode === "split") this.refreshPaneWidths();
+    if (revealEditor) this.stopEditorWidthWatch = this.options.watchEditorWidth?.(restoreAfterMeasure);
     requestAnimationFrame(() => {
       if (generation !== this.restoreGeneration) return;
       this.restoreScroll(editorState);
       requestAnimationFrame(() => {
         if (generation !== this.restoreGeneration) return;
         this.restoreScroll(editorState);
-        if (previousMode === "preview" && mode !== "preview") {
-          this.options.afterEditorMeasure?.(() => {
-            if (generation === this.restoreGeneration) this.restoreEditorScroll(editorState);
-          });
-        }
+        if (revealEditor) restoreAfterMeasure();
       });
     });
-    if (mode === "split") this.refreshPaneWidths();
   }
 
   async enterFocusMode(): Promise<void> {
@@ -227,6 +234,7 @@ export class ViewController {
 
   private readonly startDrag = (event: PointerEvent): void => {
     event.preventDefault();
+    this.cancelScrollRestore();
     this.dragging = true;
     // Frozen widths would override the share; the drag must resize the panes.
     delete this.options.workspace.dataset["stablePaneWidths"];
@@ -244,6 +252,7 @@ export class ViewController {
   };
 
   private readonly resetDivider = (): void => {
+    this.cancelScrollRestore();
     this.share = DEFAULT_SHARE;
     this.applyShare();
     localStorage.setItem(STORAGE_KEY, String(this.share));
@@ -277,6 +286,8 @@ export class ViewController {
 
   private readonly cancelScrollRestore = (): void => {
     this.restoreGeneration += 1;
+    this.stopEditorWidthWatch?.();
+    this.stopEditorWidthWatch = undefined;
   };
 
   private updateShare(clientX: number): void {
