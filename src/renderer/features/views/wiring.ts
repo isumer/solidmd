@@ -29,12 +29,18 @@ export const viewsFeature: FeatureRegistration = {
       : {};
     const restoreMeasureKey = {};
     const controller = new ViewController({
-      afterEditorMeasure: (restore) => context.editor.requestMeasure({
-        key: restoreMeasureKey,
-        read: () => undefined,
-        // CodeMirror adjusts its scroll anchor after the measure write callbacks.
-        write: () => queueMicrotask(restore),
-      }),
+      afterEditorMeasure: (restore) => {
+        const { outerWidth, outerHeight } = window;
+        context.editor.requestMeasure({
+          key: restoreMeasureKey,
+          read: () => undefined,
+          // CodeMirror adjusts its scroll anchor after the measure write callbacks.
+          write: () => queueMicrotask(() => {
+            // A native resize can land after the width observer queues this measure.
+            if (window.outerWidth === outerWidth && window.outerHeight === outerHeight) restore();
+          }),
+        });
+      },
       divider,
       editorScroll: context.editor.scrollDOM,
       focusEditor: () => {
@@ -46,6 +52,24 @@ export const viewsFeature: FeatureRegistration = {
       preview: context.preview,
       saveEditorScrollBeforeHide: (scrollTop) => context.saveEditorScrollBeforeHide?.(scrollTop),
       skipInitialMeasurement: true,
+      watchEditorWidth: (changed) => {
+        const scroller = context.editor.scrollDOM;
+        const width = scroller.clientWidth;
+        if (width === 0 || typeof ResizeObserver === "undefined") return () => undefined;
+        const { outerWidth, outerHeight } = window;
+        const observer = new ResizeObserver(() => {
+          if (window.outerWidth !== outerWidth || window.outerHeight !== outerHeight) {
+            observer.disconnect();
+            return;
+          }
+          if (scroller.clientWidth === width || scroller.clientWidth === 0) return;
+          // The revealed split can receive its final width after the first measure.
+          observer.disconnect();
+          changed();
+        });
+        observer.observe(scroller);
+        return () => observer.disconnect();
+      },
       workspace: context.workspace,
     });
     const focusMode = (): void => {
