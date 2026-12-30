@@ -124,20 +124,29 @@ test("AC-R4-11: a clone updates in the same frame and keeps its cursor and scrol
     await cloneAlpha(page);
     await editor(page, 2).click();
     await page.keyboard.press(DOCUMENT_END);
-    await scroller(page, 2).evaluate((element) => { element.scrollTop = 0; });
+    await expect.poll(() => editor(page, 2).evaluate((content) => {
+      const line = Array.from(content.querySelectorAll<HTMLElement>(".cm-line")).find((item) => item.textContent?.includes("alpha bullet item five"));
+      const scroll = content.closest<HTMLElement>(".cm-scroller");
+      if (!line || !scroll || !line.textContent?.includes("alpha bullet item five")) return false;
+      const lineRect = line.getBoundingClientRect();
+      const scrollRect = scroll.getBoundingClientRect();
+      return lineRect.top >= scrollRect.top && lineRect.bottom <= scrollRect.bottom;
+    })).toBe(true);
+    await scroller(page, 2).evaluate((element) => {
+      element.scrollTop = 0;
+    });
     await editor(page, 1).click();
     await page.keyboard.press(DOCUMENT_START);
     await expect(editor(page, 1).locator(".cm-line").first()).toHaveText("# Alpha");
     await expect(editor(page, 1).locator(".cm-line").first()).toBeInViewport();
-    const peerFirstLineVisible = await editor(page, 2).evaluate((content) => {
+    await expect.poll(() => editor(page, 2).evaluate((content) => {
       const line = content.querySelector(".cm-line");
       const scroll = content.closest(".cm-scroller");
       if (line === null || scroll === null || line.textContent !== "# Alpha") return false;
       const lineRect = line.getBoundingClientRect();
       const scrollRect = scroll.getBoundingClientRect();
       return lineRect.top >= scrollRect.top && lineRect.bottom <= scrollRect.bottom;
-    });
-    expect(peerFirstLineVisible).toBe(true);
+    })).toBe(true);
     await page.evaluate(() => {
       const source = document.querySelector("#editor .cm-content");
       const peer = document.querySelector("#editor-two .cm-content");
