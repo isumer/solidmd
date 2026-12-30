@@ -80,3 +80,8 @@ runs them as information: report the numbers and do not block a merge on
 them. The 32 ms, 100 ms and 1 s budgets are not widened. If CI records a
 frame or a keystroke over budget, that is a product defect.
 
+A shared CI machine can stall any single measurement, so each end-to-end
+budget is measured up to three times. One attempt within the budget passes;
+over budget in all three is the product defect. The limits are the same in
+every attempt, and each overrun is printed in the test log.
+
