@@ -141,9 +141,7 @@ function appendContainer(
 }
 
 function changesPreview(response: RenderResult & { ok: true }): boolean {
-  if (response.mode !== "patch") {
-    return response.blocks.length > 0;
-  }
+  if (response.mode !== "patch") return response.blocks.length > 0;
   return response.blocks.length > 0 || response.removed.length > 0 ||
     (response.lineShifts?.length ?? 0) > 0;
 }
@@ -822,7 +820,7 @@ export function wireRenderWorker(
     if (applied.accepted && response.ok) {
       documentPreview.version = response.version;
       if (display) {
-        previews.displayAfterResponse(response.docId, documentPreview, changesPreview(response));
+        previews.display(documentPreview, changesPreview(response));
         shown = {
           docId: response.docId,
           epoch: response.epoch,
