@@ -27,7 +27,14 @@ export const viewsFeature: FeatureRegistration = {
           onFullScreenChange((message) => listener(message.fullScreen)),
       }
       : {};
+    const restoreMeasureKey = {};
     const controller = new ViewController({
+      afterEditorMeasure: (restore) => context.editor.requestMeasure({
+        key: restoreMeasureKey,
+        read: () => undefined,
+        // CodeMirror adjusts its scroll anchor after the measure write callbacks.
+        write: () => queueMicrotask(restore),
+      }),
       divider,
       editorScroll: context.editor.scrollDOM,
       focusEditor: () => {

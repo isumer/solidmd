@@ -287,6 +287,49 @@ describe("view controller", () => {
     },
   );
 
+  it.each(["early", "late", "wheel", "tab", "document", "selection"] as const)(
+    "AC-R2-01: restores after the editor measure unless invalidated (%s)",
+    (order) => {
+      const { divider, workspace } = fixture();
+      const editorScroll = document.createElement("div");
+      const frames: FrameRequestCallback[] = [];
+      const editorMeasures: Array<() => void> = [];
+      let state = EditorState.create({ doc: "first line\nsecond line" });
+      vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => frames.push(callback));
+      editorScroll.scrollTop = 29_567;
+      const controller = new ViewController({
+        divider, editorScroll, workspace, getEditorState: () => state,
+        afterEditorMeasure: (restore: () => void) => { editorMeasures.push(restore); },
+      });
+      controller.setMode("preview");
+      editorScroll.scrollTop = 0;
+      controller.setMode("split");
+      if (order === "early") editorScroll.scrollTop = 29_658;
+      for (const frame of frames.splice(0)) frame(0);
+      for (const frame of frames.splice(0)) frame(16);
+      if (order !== "early") editorScroll.scrollTop = 29_658;
+
+      if (order === "wheel") {
+        editorScroll.dispatchEvent(new WheelEvent("wheel", { deltaY: -120 }));
+        editorScroll.scrollTop = 29_400;
+      }
+      if (order === "tab") {
+        editorScroll.scrollTop = 175;
+        controller.editorDocumentActivated();
+      }
+      if (order === "document") {
+        state = state.update({ changes: { from: 0, insert: "new" } }).state;
+      }
+      if (order === "selection") state = state.update({ selection: { anchor: 2 } }).state;
+      for (const restore of editorMeasures) restore();
+
+      expect(editorScroll.scrollTop).toBe(
+        order === "wheel" ? 29_400 : order === "tab" ? 175 :
+          order === "selection" || order === "document" ? 29_658 : 29_567,
+      );
+    },
+  );
+
   it("AC-R2-01: discards a stale second-frame scroll restoration", () => {
     const { divider, workspace } = fixture();
     const editorScroll = document.createElement("div");

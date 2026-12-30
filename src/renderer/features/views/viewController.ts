@@ -1,4 +1,6 @@
-import type { EditorState } from "@codemirror/state";
+import type { FeatureContext } from "../../editor/featureWiring";
+
+type EditorState = FeatureContext["editor"]["state"];
 
 export type ViewMode = "split" | "editor" | "preview";
 
@@ -10,6 +12,7 @@ const SIDEBAR_WIDTH = 220;
 const RESIZE_SETTLE_MS = 500;
 
 export interface ViewControllerOptions {
+  readonly afterEditorMeasure?: (callback: () => void) => void;
   readonly divider: HTMLElement;
   readonly editorScroll?: HTMLElement;
   readonly enterFullScreen?: () => Promise<void>;
@@ -178,7 +181,13 @@ export class ViewController {
       if (generation !== this.restoreGeneration) return;
       this.restoreScroll(editorState);
       requestAnimationFrame(() => {
-        if (generation === this.restoreGeneration) this.restoreScroll(editorState);
+        if (generation !== this.restoreGeneration) return;
+        this.restoreScroll(editorState);
+        if (previousMode === "preview" && mode !== "preview") {
+          this.options.afterEditorMeasure?.(() => {
+            if (generation === this.restoreGeneration) this.restoreEditorScroll(editorState);
+          });
+        }
       });
     });
     if (mode === "split") this.refreshPaneWidths();
@@ -316,10 +325,14 @@ export class ViewController {
   }
 
   private restoreScroll(editorState: EditorState | undefined): void {
+    this.restoreEditorScroll(editorState);
+    if (this.options.preview) this.options.preview.scrollTop = this.previewScrollTop;
+  }
+
+  private restoreEditorScroll(editorState: EditorState | undefined): void {
     if (this.options.editorScroll && this.editorStateMatches(editorState)) {
       this.options.editorScroll.scrollTop = this.editorScrollTop;
     }
-    if (this.options.preview) this.options.preview.scrollTop = this.previewScrollTop;
   }
 
   private capturePreviewAnchor(): PreviewAnchor | null {

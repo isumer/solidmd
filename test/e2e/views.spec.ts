@@ -220,6 +220,15 @@ test("AC-R2-01: switching modes preserves a real editor-only wheel scroll", asyn
     await page.keyboard.press(process.platform === "darwin" ? "Meta+1" : "Control+1");
     await expect(editor).toBeVisible();
     await expect.poll(scrollTop).toBe(after);
+    await scroller.hover();
+    await page.mouse.wheel(0, -700);
+    await expect.poll(scrollTop).toBeLessThan(after - 350);
+    const afterNewInput = await scrollTop();
+    await clickMenuItem(application, "view-preview");
+    await expect(editor).toBeHidden();
+    await clickMenuItem(application, "view-split");
+    await expect(editor).toBeVisible();
+    await expect.poll(scrollTop).toBe(afterNewInput);
   } finally {
     await closeEditor(application, page);
   }
