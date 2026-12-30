@@ -308,9 +308,12 @@ function saveEditorViewState(
   document: DocumentRecord,
   view: DocumentViewId,
   source: EditorView,
+  scrollTop = view === 1 && workspace.dataset["viewMode"] === "preview"
+    ? documentViews.state(document.id, view)?.scrollTop ?? document.scrollTop
+    : source.scrollDOM.scrollTop,
 ): void {
   documentViews.saveState(document.id, view, {
-    scrollTop: source.scrollDOM.scrollTop,
+    scrollTop,
     selection: source.state.selection,
   });
 }
@@ -386,6 +389,9 @@ installedFeatures = installFeatures({
   hasDocument: (documentId) => registry.get(documentId) !== undefined,
   isActive: (document) => activeDocument === document,
   openDocument: (reference) => lifecycle.openReference(reference),
+  saveEditorScrollBeforeHide: (scrollTop) => {
+    if (activeDocument) saveEditorViewState(activeDocument, 1, editor, scrollTop);
+  },
   showStatus,
 });
 
@@ -454,17 +460,11 @@ function activateDocument(document: DocumentRecord): void {
   documentState.applyingDocument = false;
   syncDocumentState(document);
   const scrollTop = documentViews.state(document.id, 1)?.scrollTop ?? document.scrollTop;
-  editor.scrollDOM.scrollTop = scrollTop;
-  requestAnimationFrame(() => {
-    if (activeDocument === document) {
-      editor.scrollDOM.scrollTop = scrollTop;
-    }
-  });
   updateTitle();
   tabStrip.render();
   showPreviewError();
   renderController.activate(document);
-  installedFeatures.documentActivated(document);
+  installedFeatures.documentActivated(document, scrollTop);
   editor.focus();
 }
 

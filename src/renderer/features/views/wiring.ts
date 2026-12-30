@@ -44,6 +44,7 @@ export const viewsFeature: FeatureRegistration = {
       isEditorFocused: () => context.editor.hasFocus === true,
       ...nativeOptions,
       preview: context.preview,
+      saveEditorScrollBeforeHide: (scrollTop) => context.saveEditorScrollBeforeHide?.(scrollTop),
       skipInitialMeasurement: true,
       workspace: context.workspace,
     });
@@ -58,7 +59,8 @@ export const viewsFeature: FeatureRegistration = {
       focusMode();
     }, true);
     return {
-      documentActivated: () => controller.editorDocumentActivated(),
+      documentActivated: (document, scrollTop) =>
+        controller.editorDocumentActivated(scrollTop ?? document.scrollTop),
       commands: {
         "view.split": () => controller.setMode("split"),
         "view.editor": () => controller.setMode("editor"),
