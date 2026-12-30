@@ -1,14 +1,40 @@
+import { formatMessage } from "../../core/messages";
 import type { FeatureRegistration } from "../../editor/featureWiring";
+import {
+  hasWindowFullScreenApi,
+  onFullScreenChange,
+  setFullScreen,
+} from "../../platform/api";
 import { ViewController } from "./viewController";
+
+async function setNativeFullScreen(fullScreen: boolean): Promise<void> {
+  const result = await setFullScreen({ fullScreen });
+  if (!result.ok) {
+    throw new Error(formatMessage(result.error.messageKey, result.error.params));
+  }
+}
 
 export const viewsFeature: FeatureRegistration = {
   editorExtensions: [],
   create(context) {
     const divider = document.querySelector<HTMLElement>("#divider");
     if (divider === null) return {};
+    const nativeOptions = hasWindowFullScreenApi()
+      ? {
+        enterFullScreen: () => setNativeFullScreen(true),
+        leaveFullScreen: () => setNativeFullScreen(false),
+        onFullScreenChange: (listener: (fullScreen: boolean) => void) =>
+          onFullScreenChange((message) => listener(message.fullScreen)),
+      }
+      : {};
     const controller = new ViewController({
       divider,
       editorScroll: context.editor.scrollDOM,
+      focusEditor: () => {
+        context.editor.contentDOM?.focus({ preventScroll: true });
+      },
+      isEditorFocused: () => context.editor.hasFocus === true,
+      ...nativeOptions,
       preview: context.preview,
       skipInitialMeasurement: true,
       workspace: context.workspace,
