@@ -11,14 +11,17 @@ export interface ViewControllerOptions {
   readonly divider: HTMLElement;
   readonly editorScroll?: HTMLElement;
   readonly enterFullScreen?: () => Promise<void>;
+  readonly focusEditor?: () => void;
+  readonly isEditorFocused?: () => boolean;
   readonly leaveFullScreen?: () => Promise<void>;
+  readonly onFullScreenChange?: (listener: (fullScreen: boolean) => void) => () => void;
   readonly preview?: HTMLElement;
   readonly skipInitialMeasurement?: boolean;
   readonly workspace: HTMLElement;
 }
 
 interface PreviewAnchor {
-  readonly block: HTMLElement;
+  readonly block: Element;
   readonly offset: number;
   readonly preview: HTMLElement;
 }
@@ -60,21 +63,37 @@ function leaveBrowserFullScreen(): Promise<void> {
   });
 }
 
-function visiblePreviewBlock(preview: HTMLElement): HTMLElement | null {
-  const bounds = preview.getBoundingClientRect();
-  const pages = preview.querySelectorAll<HTMLElement>(".preview-page");
+function firstVisibleChild(
+  children: HTMLCollection,
+  top: number,
+): Element | null {
   let low = 0;
-  let high = pages.length;
-  while (low < high) {
-    const middle = Math.floor((low + high) / 2);
-    const page = pages.item(middle);
-    if (page === null || page.getBoundingClientRect().bottom > bounds.top) high = middle;
-    else low = middle + 1;
+  let high = children.length - 1;
+  let found: Element | null = null;
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    const candidate = children.item(mid)!;
+    if (candidate.getBoundingClientRect().bottom > top) {
+      found = candidate;
+      high = mid - 1;
+    } else {
+      low = mid + 1;
+    }
   }
-  const page = pages.item(low);
-  const container = page ?? preview;
-  return [...container.querySelectorAll<HTMLElement>(".preview-block")]
-    .find((block) => block.getBoundingClientRect().bottom > bounds.top) ?? null;
+  return found;
+}
+
+function visiblePreviewBlock(preview: HTMLElement): Element | null {
+  const top = preview.getBoundingClientRect().top;
+  let container: Element = preview;
+  while (container.children.length > 0) {
+    const next = firstVisibleChild(container.children, top);
+    if (next === null) break;
+    if (next.classList.contains("preview-block")) return next;
+    container = next;
+  }
+  return [...preview.querySelectorAll(".preview-block")]
+    .find((block) => block.getBoundingClientRect().bottom > top) ?? null;
 }
 
 export class ViewController {
@@ -83,6 +102,7 @@ export class ViewController {
   private mode: ViewMode = "split";
   private editorScrollTop = 0;
   private previewScrollTop = 0;
+  private restoreEditorFocus = false;
   private restoreGeneration = 0;
   private resizeTimer: number | null = null;
   private readonly enterFullScreen: () => Promise<void>;
@@ -107,8 +127,19 @@ export class ViewController {
     window.addEventListener("pointermove", this.drag);
     window.addEventListener("pointerup", this.endDrag);
     window.addEventListener("resize", this.resize);
-    // Esc can leave the OS full screen without a keydown reaching the page.
-    document.addEventListener("fullscreenchange", this.fullScreenChanged);
+    for (const pane of [options.editorScroll, options.preview]) {
+      if (pane === undefined) continue;
+      pane.addEventListener("keydown", this.cancelScrollRestore, true);
+      pane.addEventListener("wheel", this.cancelScrollRestore, { passive: true });
+      pane.addEventListener("pointerdown", this.cancelScrollRestore, { passive: true });
+    }
+    if (options.onFullScreenChange !== undefined) {
+      // OS full-screen exits (green button, menu, shortcut) must also drop focus mode.
+      options.onFullScreenChange(this.nativeFullScreenChanged);
+    } else {
+      // Esc can leave the OS full screen without a keydown reaching the page.
+      document.addEventListener("fullscreenchange", this.fullScreenChanged);
+    }
   }
 
   get focusMode(): boolean {
@@ -116,10 +147,21 @@ export class ViewController {
   }
 
   setMode(mode: ViewMode): void {
+    const previousMode = this.mode;
+    if (previousMode !== "preview" && mode === "preview") {
+      this.restoreEditorFocus = this.options.isEditorFocused?.() === true;
+    }
     this.captureScroll();
     this.mode = mode;
     this.options.workspace.dataset["viewMode"] = mode;
     this.restoreScroll();
+    if (previousMode === "preview" && mode !== "preview" && this.restoreEditorFocus) {
+      this.restoreEditorFocus = false;
+      const active = document.activeElement;
+      if (active === null || active === document.body) {
+        this.options.focusEditor?.();
+      }
+    }
     const generation = ++this.restoreGeneration;
     requestAnimationFrame(() => {
       if (generation !== this.restoreGeneration) return;
@@ -197,9 +239,20 @@ export class ViewController {
     }
   };
 
+  private readonly nativeFullScreenChanged = (fullScreen: boolean): void => {
+    if (!fullScreen && this.focusMode) {
+      document.body.classList.remove("focus-mode");
+      this.refreshPaneWidths();
+    }
+  };
+
   private readonly finishResize = (): void => {
     this.resizeTimer = null;
     if (this.mode === "split") this.refreshPaneWidths();
+  };
+
+  private readonly cancelScrollRestore = (): void => {
+    this.restoreGeneration += 1;
   };
 
   private updateShare(clientX: number): void {
