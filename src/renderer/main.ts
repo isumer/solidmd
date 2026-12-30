@@ -1,8 +1,9 @@
 /* eslint-disable max-lines -- Application composition stays in one entry module. */
-import { Text, type EditorState } from "@codemirror/state";
+import { Text, Transaction, type ChangeSet, type EditorState } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 
 import type { Result } from "../shared/ipc/result";
+import type { SessionCloseRequest } from "../shared/ipc/session";
 import { parseHexColor, relativeLuminance } from "../shared/settings/appearance";
 import { formatMessage } from "./core/messages";
 import { DraftScheduler } from "./core/draftScheduler";
@@ -22,23 +23,23 @@ import {
 import {
   createEditor,
   createEditorState,
+  dispatchRedo,
+  dispatchUndo,
+  editorCallbacksEffect,
   setEditorDarkTheme,
   type EditorCallbacks,
 } from "./editor/editor";
 import type { InstalledFeatures } from "./editor/featureWiring";
 import {
-  applyBackgrounds,
-  resetToThemeDefaults,
-  resolveSystemTheme,
-  watchSystemTheme,
-  type ResolvedTheme,
-} from "./features/background/background";
+  createBackgroundSettingsController,
+} from "./features/background/settingsController";
 import { beginStartup } from "./features/background/startup";
 import {
   featureEditorExtensions,
   installFeatures,
   rewriteFeatureHtml,
 } from "./features/registry";
+import { rewriteAssetFragment } from "./features/preview/rewriteAssets";
 import renderWorkerUrl from "./workers/render/render.worker.ts?worker&url";
 import {
   attachDocument,
@@ -49,14 +50,18 @@ import {
   onSessionCloseRequest,
   readyForOpenRequests,
   sendChanges,
+  saveSettings,
   toggleFullScreen,
 } from "./platform/api";
 import { DocumentClosePrompt } from "./tabs/closePrompt";
-import { DocumentCommands } from "./tabs/documentCommands";
+import { DocumentCommands, selectFocusedDocument } from "./tabs/documentCommands";
 import { DocumentLifecycle } from "./tabs/documentLifecycle";
 import { RenderController } from "./tabs/renderController";
 import { TabStrip } from "./tabs/tabStrip";
+import { DocumentViews, type DocumentViewId } from "./tabs/documentViews";
 import "./styles.css";
+
+// This composition root exceeds 400 lines because it owns document lifecycle and view wiring.
 
 function requiredElement<T extends HTMLElement>(selector: string): T {
   const element = document.querySelector<T>(selector);
@@ -72,17 +77,27 @@ const preview = requiredElement<HTMLElement>("#preview");
 const previewError = requiredElement<HTMLElement>("#preview-error");
 const status = requiredElement<HTMLElement>("#status");
 const tabsHost = requiredElement<HTMLElement>("#tabs");
+const tabsTwoHost = requiredElement<HTMLElement>("#tabs-two");
+const editorTwoHost = requiredElement<HTMLElement>("#editor-two");
+const viewTwoHost = requiredElement<HTMLElement>("#document-view-two");
 const closePrompt = requiredElement<HTMLElement>("#close-prompt");
 const closePromptMessage = requiredElement<HTMLElement>("#close-prompt-message");
 const documentState = createDocumentState();
+const secondaryDocumentState = createDocumentState();
 const registry = new DocumentRegistry();
 let activeDocument: DocumentRecord | null = null;
 let windowId: number | null = null;
 let statusFromPreview = false;
 let editor: EditorView;
+let editorTwo: EditorView;
+let secondaryDocument: DocumentRecord | null = null;
+let mirroring = false;
+const documentViews = new DocumentViews();
+const stateViews = new Map<string, DocumentViewId>();
 let lifecycle: DocumentLifecycle;
 let documentCommands: DocumentCommands | null = null;
 let installedFeatures: InstalledFeatures;
+let flushBackgroundSettings: () => Promise<void> = () => Promise.resolve();
 
 function showStatus(message = ""): void {
   statusFromPreview = false;
@@ -98,27 +113,45 @@ function showPreviewStatus(message = ""): void {
 }
 
 function showPreviewError(message = ""): void {
-  previewError.textContent = message;
-  previewError.hidden = message === "";
+  const hidden = message === "";
+  if (previewError.textContent !== message) {
+    previewError.textContent = message;
+  }
+  if (previewError.hidden !== hidden) {
+    previewError.hidden = hidden;
+  }
 }
 
 function updateTitle(): void {
-  document.title = documentTitle(documentState);
+  const state = selectFocusedDocument(
+    documentState,
+    secondaryDocumentState,
+    editorTwo.hasFocus,
+  );
+  document.title = documentTitle(state);
 }
 
-function syncDocumentState(document: DocumentRecord): void {
-  documentState.currentGrant = document.grant;
-  documentState.currentName = document.name;
-  documentState.saved = document.saved.text;
-  documentState.dirty = document.dirty;
+function syncDocumentState(document: DocumentRecord, state = documentState): void {
+  state.currentGrant = document.grant;
+  state.currentName = document.name;
+  state.saved = document.saved.text;
+  state.dirty = document.dirty;
+}
+
+function focusedDocument(): DocumentRecord | null {
+  return selectFocusedDocument(activeDocument, secondaryDocument, editorTwo.hasFocus);
 }
 
 function syncDirty(document: DocumentRecord): void {
   tabStrip.update(document);
-  if (document !== activeDocument) {
+  tabStripTwo.update(document);
+  if (document !== focusedDocument()) {
     return;
   }
-  syncDocumentState(document);
+  syncDocumentState(
+    document,
+    editorTwo.hasFocus ? secondaryDocumentState : documentState,
+  );
   updateTitle();
 }
 
@@ -127,6 +160,10 @@ const renderController = new RenderController({
   preview,
   restartMessage: formatMessage("preview.workerRestarted", {}),
   rewriteHtml: (html) => rewriteFeatureHtml(html, {
+    windowId,
+    grant: activeDocument?.grant ?? null,
+  }),
+  rewriteFragment: (fragment) => rewriteAssetFragment(fragment, {
     windowId,
     grant: activeDocument?.grant ?? null,
   }),
@@ -153,36 +190,193 @@ function scheduleRender(): void {
   });
 }
 
-const callbacks: EditorCallbacks = {
-  onDocumentChanged: () => {
-    const document = activeDocument;
-    if (document) {
-      // Every update, including a selection change, is the tab's view state.
-      document.state = editor.state;
-      document.scrollTop = editor.scrollDOM.scrollTop;
+interface PendingDocumentChange {
+  readonly changes: ChangeSet;
+  readonly document: DocumentRecord;
+}
+
+let pendingDocumentChanges: PendingDocumentChange[] = [];
+let documentChangeTimer: number | null = null;
+let pendingFeatureState: { documentId: string | null; state: EditorState } | null = null;
+let stateChangeFrame: number | null = null;
+
+function queueStateChanged(state?: EditorState): void {
+  if (state !== undefined) {
+    pendingFeatureState = { documentId: activeDocument?.id ?? null, state };
+  }
+  stateChangeFrame ??= requestAnimationFrame(() => {
+    stateChangeFrame = null;
+    documentCommands?.refresh();
+    const pending = pendingFeatureState;
+    pendingFeatureState = null;
+    if (pending !== null) {
+      installedFeatures.documentStateChanged(pending.documentId, pending.state);
     }
+  });
+}
+
+function flushDocumentChanges(): void {
+  if (documentChangeTimer !== null) {
+    window.clearTimeout(documentChangeTimer);
+    documentChangeTimer = null;
+  }
+  const pending = pendingDocumentChanges;
+  pendingDocumentChanges = [];
+  for (const change of pending) {
+    const message = change.document.replication.changed(change.changes);
+    sendChanges(message);
+    renderController.change(message);
+    dirtyFrame.changed(change.document);
+  }
+  if (pending.some((change) => change.document === activeDocument)) {
     scheduleRender();
-    if (document) {
-      dirtyFrame.changed(document);
-    }
-  },
+  }
+}
+
+function queueDocumentChange(document: DocumentRecord, changes: ChangeSet): void {
+  pendingDocumentChanges.push({ changes, document });
+  documentChangeTimer ??= window.setTimeout(flushDocumentChanges, 0);
+}
+
+const callbacks: EditorCallbacks = {
+  deferDirtyState: true,
+  onDocumentChanged: () => undefined,
   onChanges: (changes, state) => {
+    if (mirroring) return;
     const document = activeDocument;
     if (!document) {
       return;
     }
+    stateViews.set(document.id, 1);
     document.state = state;
-    const message = document.replication.changed(changes);
-    sendChanges(message);
-    renderController.change(message);
+    syncPeerEditor(document, 1, changes);
+    queueDocumentChange(document, changes);
   },
   onStateChanged: (state) => {
-    documentCommands?.refresh();
-    installedFeatures.documentStateChanged(activeDocument?.id ?? null, state);
+    if (mirroring) return;
+    queueStateChanged(state);
   },
 };
 
 editor = createEditor(editorHost, documentState, callbacks);
+const secondaryCallbacks: EditorCallbacks = {
+  deferDirtyState: true,
+  onDocumentChanged: () => undefined,
+  onChanges: (changes, state) => {
+    if (mirroring) return;
+    const document = secondaryDocument;
+    if (!document) return;
+    stateViews.set(document.id, 2);
+    document.state = state;
+    syncPeerEditor(document, 2, changes);
+    queueDocumentChange(document, changes);
+  },
+  onStateChanged: () => {
+    if (!mirroring) queueStateChanged();
+  },
+};
+editorTwo = createEditor(editorTwoHost, secondaryDocumentState, secondaryCallbacks);
+
+function hydrateEditor(view: DocumentViewId): void {
+  const target = view === 1 ? editor : editorTwo;
+  const document = view === 1 ? activeDocument : secondaryDocument;
+  if (!document) return;
+  saveEditorViewState(document, view, target);
+  const scrollTop = target.scrollDOM.scrollTop;
+  target.setState(editorStateForView(document, view));
+  target.scrollDOM.scrollTop = scrollTop;
+}
+
+function focusEditor(view: DocumentViewId): void {
+  const document = view === 1 ? activeDocument : secondaryDocument;
+  if (document) {
+    syncDocumentState(document, view === 1 ? documentState : secondaryDocumentState);
+    updateTitle();
+  }
+}
+
+editor.contentDOM.addEventListener("focus", () => focusEditor(1));
+editorTwo.contentDOM.addEventListener("focus", () => focusEditor(2));
+editor.contentDOM.addEventListener("blur", () => {
+  if (activeDocument) saveEditorViewState(activeDocument, 1, editor);
+});
+editorTwo.contentDOM.addEventListener("blur", () => {
+  if (secondaryDocument) saveEditorViewState(secondaryDocument, 2, editorTwo);
+});
+
+function saveEditorViewState(
+  document: DocumentRecord,
+  view: DocumentViewId,
+  source: EditorView,
+): void {
+  documentViews.saveState(document.id, view, {
+    scrollTop: source.scrollDOM.scrollTop,
+    selection: source.state.selection,
+  });
+}
+
+function editorStateForView(
+  document: DocumentRecord,
+  view: DocumentViewId,
+): EditorState {
+  const stored = documentViews.state(document.id, view);
+  if (stateViews.get(document.id) === view && stored === undefined) {
+    return document.state;
+  }
+  const next = document.state.update({
+    annotations: Transaction.addToHistory.of(false),
+    effects: editorCallbacksEffect(
+      view === 1 ? documentState : secondaryDocumentState,
+      view === 1 ? callbacks : secondaryCallbacks,
+    ),
+    selection: stored?.selection ?? document.state.selection,
+  }).state;
+  stateViews.set(document.id, view);
+  return next;
+}
+
+function syncPeerEditor(
+  document: DocumentRecord,
+  sourceView: DocumentViewId,
+  changes: ChangeSet,
+): void {
+  const peerView = sourceView === 1 ? 2 : 1;
+  const peer = peerView === 1 ? editor : editorTwo;
+  const peerDocument = peerView === 1 ? activeDocument : secondaryDocument;
+  if (peerDocument !== document) {
+    const stored = documentViews.state(document.id, peerView);
+    if (stored !== undefined) {
+      documentViews.saveState(document.id, peerView, {
+        ...stored,
+        selection: stored.selection.map(changes),
+      });
+    }
+    return;
+  }
+  const peerDocumentState = peerView === 1 ? documentState : secondaryDocumentState;
+  mirroring = true;
+  peerDocumentState.applyingDocument = true;
+  try {
+    peer.dispatch({
+      annotations: Transaction.addToHistory.of(false),
+      changes,
+      filter: false,
+    });
+  } finally {
+    peerDocumentState.applyingDocument = false;
+    mirroring = false;
+  }
+}
+
+function runHistory(event: "redo" | "undo"): void {
+  const secondary = editorTwo.hasFocus;
+  const view = secondary ? 2 : 1;
+  const document = secondary ? secondaryDocument : activeDocument;
+  if (document && stateViews.get(document.id) !== view) hydrateEditor(view);
+  const activeEditor = secondary ? editorTwo : editor;
+  if (event === "undo") dispatchUndo(activeEditor);
+  else dispatchRedo(activeEditor);
+}
 installedFeatures = installFeatures({
   documents: () => registry.all(),
   editorHost,
@@ -225,12 +419,23 @@ const dirtyFrame = new FrameCoalescer<DocumentRecord>({
 const prompt = new DocumentClosePrompt(closePrompt, closePromptMessage);
 const tabStrip = new TabStrip({
   active: () => activeDocument,
-  close: (document) => {
-    void lifecycle.closeTab(document).catch(showUnexpectedError);
-  },
-  documents: () => registry.all(),
+  close: (document) => closeTabInView(document, 1),
+  documents: () => documentViews.documents(1)
+    .map((id) => registry.get(id)).filter((value): value is DocumentRecord => value !== undefined),
   host: tabsHost,
   select: (document) => activateDocument(document),
+  commandTarget: (document) => `1:${document.id}`,
+  runCommand: (id, target) => documentCommands?.run(id, target),
+});
+const tabStripTwo = new TabStrip({
+  active: () => secondaryDocument,
+  close: (document) => closeTabInView(document, 2),
+  documents: () => documentViews.documents(2)
+    .map((id) => registry.get(id)).filter((value): value is DocumentRecord => value !== undefined),
+  host: tabsTwoHost,
+  select: activateSecondaryDocument,
+  commandTarget: (document) => `2:${document.id}`,
+  runCommand: (id, target) => documentCommands?.run(id, target),
 });
 
 function activateDocument(document: DocumentRecord): void {
@@ -239,18 +444,21 @@ function activateDocument(document: DocumentRecord): void {
     return;
   }
   if (activeDocument) {
-    activeDocument.state = editor.state;
-    activeDocument.scrollTop = editor.scrollDOM.scrollTop;
+    if (stateViews.get(activeDocument.id) === 1) {
+      activeDocument.state = editor.state;
+    }
+    saveEditorViewState(activeDocument, 1, editor);
   }
   activeDocument = document;
   documentState.applyingDocument = true;
-  editor.setState(document.state);
+  editor.setState(editorStateForView(document, 1));
   documentState.applyingDocument = false;
   syncDocumentState(document);
-  editor.scrollDOM.scrollTop = document.scrollTop;
+  const scrollTop = documentViews.state(document.id, 1)?.scrollTop ?? document.scrollTop;
+  editor.scrollDOM.scrollTop = scrollTop;
   requestAnimationFrame(() => {
     if (activeDocument === document) {
-      editor.scrollDOM.scrollTop = document.scrollTop;
+      editor.scrollDOM.scrollTop = scrollTop;
     }
   });
   updateTitle();
@@ -259,6 +467,74 @@ function activateDocument(document: DocumentRecord): void {
   renderController.activate(document);
   installedFeatures.documentActivated(document);
   editor.focus();
+}
+
+function activateSecondaryDocument(document: DocumentRecord): void {
+  if (secondaryDocument) {
+    saveEditorViewState(secondaryDocument, 2, editorTwo);
+  }
+  secondaryDocument = document;
+  syncDocumentState(document, secondaryDocumentState);
+  const state = documentViews.state(document.id, 2);
+  editorTwo.setState(editorStateForView(document, 2));
+  editorTwo.scrollDOM.scrollTop = state?.scrollTop ?? 0;
+  tabStripTwo.render();
+  editorTwo.focus();
+}
+
+function changeDocumentView(
+  document: DocumentRecord,
+  from: DocumentViewId,
+  action: "clone" | "move",
+): void {
+  if (action === "clone") documentViews.clone(document.id, from);
+  else documentViews.move(document.id, from);
+  reconcileDocumentViews(document);
+}
+
+// Closing one tab of a document that lives in both views drops only that
+// view's membership; the document, text, history, grant and drafts stay.
+function closeTabInView(document: DocumentRecord, view: DocumentViewId): void {
+  const inBothViews = documentViews.documents(1).includes(document.id)
+    && documentViews.documents(2).includes(document.id);
+  if (!inBothViews) {
+    void lifecycle.closeTab(document).catch(showUnexpectedError);
+    return;
+  }
+  documentViews.removeFromView(document.id, view);
+  reconcileDocumentViews(document);
+}
+
+function reconcileDocumentViews(document: DocumentRecord): void {
+  const secondaryIds = documentViews.documents(2);
+  viewTwoHost.hidden = secondaryIds.length === 0;
+  workspace.classList.toggle("has-document-view-two", !viewTwoHost.hidden);
+  if (!secondaryIds.includes(secondaryDocument?.id ?? "")) {
+    secondaryDocument = null;
+    const nextId = secondaryIds[0];
+    const next = nextId === undefined ? undefined : registry.get(nextId);
+    if (next) activateSecondaryDocument(next);
+  }
+  if (secondaryIds.includes(document.id)) activateSecondaryDocument(document);
+  if (!documentViews.documents(1).includes(activeDocument?.id ?? "")) {
+    const nextId = documentViews.documents(1)[0];
+    const next = nextId === undefined ? undefined : registry.get(nextId);
+    if (next) activateDocument(next);
+  }
+  tabStrip.render();
+  tabStripTwo.render();
+}
+
+function runDocumentViewCommand(
+  target: string,
+  action: "clone" | "move",
+): void {
+  const separator = target.indexOf(":");
+  const view = target.slice(0, separator);
+  const document = registry.get(target.slice(separator + 1));
+  if (document && (view === "1" || view === "2")) {
+    changeDocumentView(document, view === "1" ? 1 : 2, action);
+  }
 }
 
 function newDocument(input: {
@@ -295,7 +571,9 @@ function newDocument(input: {
       : Text.of(input.savedText.split("\n")),
     state,
   });
+  stateViews.set(document.id, 1);
   registry.add(document);
+  documentViews.add(document.id);
   const text = isLineFeedOnly ? input.text : state.doc.toString();
   if (!isLineFeedOnly) {
     renderController.attach(document, text);
@@ -350,9 +628,22 @@ function removeDocument(document: DocumentRecord): void {
   if (!registry.get(document.id)) {
     return;
   }
+  flushDocumentChanges();
   const ordered = registry.all();
   const index = ordered.indexOf(document);
   registry.remove(document.id);
+  stateViews.delete(document.id);
+  documentViews.remove(document.id);
+  if (secondaryDocument === document) {
+    secondaryDocument = null;
+    const nextId = documentViews.documents(2)[0];
+    const next = nextId === undefined ? undefined : registry.get(nextId);
+    if (next) activateSecondaryDocument(next);
+    else {
+      viewTwoHost.hidden = true;
+      workspace.classList.remove("has-document-view-two");
+    }
+  }
   installedFeatures.documentRemoved(document.id);
   dirtyFrame.forget(document.id);
   detachDocument({ docId: document.id });
@@ -394,7 +685,10 @@ lifecycle = new DocumentLifecycle({
   active: () => activeDocument,
   activate: activateDocument,
   drafts,
-  flushDirty: () => dirtyFrame.flush(),
+  flushDirty: () => {
+    flushDocumentChanges();
+    dirtyFrame.flush();
+  },
   newDocument,
   prompt,
   registry,
@@ -405,7 +699,7 @@ lifecycle = new DocumentLifecycle({
 });
 documentCommands = new DocumentCommands({
   compare: () => installedFeatures.runCommand("file.compareOpen"),
-  editor,
+  editor: () => editorTwo.hasFocus ? editorTwo : editor,
   featureCommand: (commandId) => installedFeatures.runCommand(commandId),
   onError: showUnexpectedError,
   onResult: (result) => {
@@ -413,15 +707,29 @@ documentCommands = new DocumentCommands({
   },
   open: () => lifecycle.open(),
   merge: () => installedFeatures.runCommand("file.mergeOpen"),
-  save: (saveAs) => lifecycle.saveActive(saveAs),
+  otherView: runDocumentViewCommand,
+  redo: () => runHistory("redo"),
+  save: async (saveAs) => {
+    const document = focusedDocument();
+    if (document) {
+      flushDocumentChanges();
+      await lifecycle.save(document, saveAs);
+    }
+  },
+  undo: () => runHistory("undo"),
   toggleFullScreen: async () => {
     valueOrStatus(await toggleFullScreen());
   },
 });
 
 onOpenRequest((request) => lifecycle.handleOpenRequest(request));
+async function handleSessionClose(request: SessionCloseRequest): Promise<void> {
+  await flushBackgroundSettings();
+  await lifecycle.handleSessionClose(request);
+}
+
 onSessionCloseRequest((request) => {
-  void lifecycle.handleSessionClose(request).catch(showUnexpectedError);
+  void handleSessionClose(request).catch(showUnexpectedError);
 });
 
 window.addEventListener("dragover", (event) => {
@@ -432,19 +740,19 @@ window.addEventListener("drop", (event) => {
 });
 
 async function loadBackgroundSettings(): Promise<void> {
-  const settingsResult = await loadSettings();
-  const applyTheme = (theme: ResolvedTheme): void => {
-    const editorText = settingsResult.ok
-      ? applyBackgrounds(
-        { editor: settingsResult.value.editor.background, preview: settingsResult.value.preview.background },
-        theme,
-      )
-      : resetToThemeDefaults(theme);
-    const colour = parseHexColor(editorText);
-    setEditorDarkTheme(editor, colour !== null && relativeLuminance(colour) > 0.5);
-  };
-  applyTheme(resolveSystemTheme());
-  watchSystemTheme(applyTheme);
+  const controller = createBackgroundSettingsController({
+    load: loadSettings,
+    save: saveSettings,
+    reportError: showUnexpectedError,
+    applyEditorTextColour: (editorText) => {
+      const colour = parseHexColor(editorText);
+      const dark = colour !== null && relativeLuminance(colour) > 0.5;
+      setEditorDarkTheme(editor, dark);
+      setEditorDarkTheme(editorTwo, dark);
+    },
+  });
+  flushBackgroundSettings = () => controller.flush();
+  await controller.start();
 }
 
 async function initialize(): Promise<void> {
@@ -473,6 +781,7 @@ async function initialize(): Promise<void> {
     if (ready) {
       windowId = ready.windowId;
       documentState.productName = ready.productName;
+      secondaryDocumentState.productName = ready.productName;
       updateTitle();
       const recovered = await lifecycle.recover();
       if (!recovered) {

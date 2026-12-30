@@ -15,6 +15,17 @@ import {
   launchEditor,
   stubOpenDialog,
 } from "./helpers";
+import {
+  installScrollProbe,
+  isScrollProbeDone,
+  readScrollProbe,
+  runSmoothScrollWithinBudget,
+  startFlingScroll,
+  stopScrollProbe,
+  type LongAnimationFrame,
+  type LongAnimationScript,
+  type ScrollProbe,
+} from "./scrollProbe";
 
 const run = promisify(execFile);
 const SAMPLES = 30;
@@ -84,27 +95,23 @@ async function openPreview(
   );
 }
 
+interface PreviewApplySample {
+  start: number;
+  end: number;
+  id: number;
+  mode: string;
+  complete: boolean;
+  before: number;
+  received: number;
+  applied: number;
+  flush?: { chapters: number; milliseconds: number };
+}
+
 interface LongTaskProbe {
+  applies: PreviewApplySample[];
   longtasks: { start: number; duration: number }[];
   marks: { name: string; start: number }[];
   frames: LongAnimationFrame[];
-}
-
-interface LongAnimationFrame {
-  start: number;
-  duration: number;
-  blockingDuration: number;
-  renderStart: number;
-  styleAndLayoutStart: number;
-  scripts: LongAnimationScript[];
-}
-
-interface LongAnimationScript {
-  duration: number;
-  forcedStyleAndLayoutDuration: number;
-  invoker: string;
-  sourceFunctionName: string;
-  sourceURL: string;
 }
 
 const KEYSTROKE_MARKS = [
@@ -327,15 +334,28 @@ async function installKeystrokeProbe(page: Page): Promise<void> {
   });
 }
 
-function beginLongTaskProbe(): void {
-  const probe: LongTaskProbe = { longtasks: [], marks: [], frames: [] };
-  (window as unknown as { __longTaskProbe?: LongTaskProbe }).__longTaskProbe = probe;
+function beginLongTaskProbe(measurePreviewApply: boolean): void {
+  const probe: LongTaskProbe = { longtasks: [], marks: [], frames: [], applies: [] };
+  const scope = window as Window & {
+    __longTaskProbe?: LongTaskProbe;
+    measurePreviewApply?: boolean;
+  };
+  scope.__longTaskProbe = probe;
+  if (measurePreviewApply) scope.measurePreviewApply = true;
+  let nextApply = 0;
   new PerformanceObserver((list) => {
     for (const entry of list.getEntries()) {
       if (entry.entryType === "longtask") {
         probe.longtasks.push({ start: entry.startTime, duration: entry.duration });
       } else if (entry.entryType === "mark") {
         probe.marks.push({ name: entry.name, start: entry.startTime });
+        if (measurePreviewApply && entry.name === "preview-apply-end") {
+          const detail = (entry as PerformanceMark).detail as Omit<PreviewApplySample, "end"> | null;
+          if (detail !== null) {
+            probe.applies[nextApply] = { ...detail, end: entry.startTime };
+            nextApply = (nextApply + 1) % 512;
+          }
+        }
       } else if (entry.entryType === "long-animation-frame") {
         const frame = entry as PerformanceEntry & LongAnimationFrame;
         probe.frames.push({
@@ -357,8 +377,20 @@ function beginLongTaskProbe(): void {
   }).observe({ entryTypes: ["longtask", "mark", "long-animation-frame"] });
 }
 
-async function startLongTaskProbe(page: Page): Promise<void> {
-  await page.evaluate(beginLongTaskProbe);
+async function startLongTaskProbe(page: Page, measurePreviewApply = false): Promise<void> {
+  await page.evaluate(beginLongTaskProbe, measurePreviewApply);
+}
+
+function failingApplyDiagnostics(
+  tasks: readonly { start: number; duration: number }[],
+  applies: readonly PreviewApplySample[],
+): string {
+  if (tasks.length === 0) return "";
+  const overlaps = applies.filter(({ start, end }) =>
+    tasks.some((task) => start < task.start + task.duration && end > task.start)
+  );
+  overlaps.sort((left, right) => left.start - right.start);
+  return ` preview applies=${JSON.stringify(overlaps)}`;
 }
 
 function frameDiagnostics(
@@ -490,7 +522,7 @@ test("AC-PERF-10: opening a 20 MB document keeps every main-thread task under 10
   await expectWithinBudget("AC-PERF-10 open", async () => {
     const { application, page } = await launchEditor();
     try {
-      await startLongTaskProbe(page);
+      await startLongTaskProbe(page, true);
       await expect(page.getByTestId("editor").locator(".cm-content")).toBeVisible();
       await openLargeThroughMenu(application, page, large20);
       await expect(page.getByTestId("editor").locator(".cm-content")).toContainText(
@@ -510,6 +542,7 @@ test("AC-PERF-10: opening a 20 MB document keeps every main-thread task under 10
           longtasks: scope.__longTaskProbe?.longtasks ?? [],
           marks: scope.__longTaskProbe?.marks ?? [],
           frames: scope.__longTaskProbe?.frames ?? [],
+          applies: scope.__longTaskProbe?.applies ?? [],
           blocks: document.querySelectorAll("#preview .preview-block").length,
         };
       });
@@ -523,7 +556,10 @@ test("AC-PERF-10: opening a 20 MB document keeps every main-thread task under 10
       );
       console.log(`AC-PERF-10 open attribution: ${diagnostics}`);
       expect(probe.blocks).toBeGreaterThan(1);
-      return afterOpen.some((entry) => entry.duration >= 100) ? diagnostics : null;
+      const failures = afterOpen.filter((entry) => entry.duration >= 100);
+      return failures.length > 0
+        ? `${diagnostics}${failingApplyDiagnostics(failures, probe.applies)}`
+        : null;
     } finally {
       await rememberMacProcessTree(application.process().pid);
       await closeEditor(application, page);
@@ -780,137 +816,58 @@ test("AC-PERF-08: one keystroke patches only the changed block under 8 ms p95", 
   });
 });
 
-interface ScrollProbe {
-  active: boolean;
-  done: boolean;
-  frames: number[];
-  longtasks: number[];
-  loafs: LongAnimationFrame[];
-  scrollSteps: number[];
-}
-
 async function startScrollProbe(page: Page): Promise<void> {
-  await page.evaluate(() => {
-    const probe = {
-      active: true,
-      done: false,
-      frames: [] as number[],
-      longtasks: [] as number[],
-      loafs: [] as LongAnimationFrame[],
-      scrollSteps: [] as number[],
-    };
-    (window as unknown as { __scrollProbe?: ScrollProbe }).__scrollProbe = probe;
-    new PerformanceObserver((list) => {
-      for (const entry of list.getEntries()) {
-        probe.longtasks.push(entry.duration);
-      }
-    }).observe({ type: "longtask" });
-    new PerformanceObserver((list) => {
-      for (const entry of list.getEntries()) {
-        const frame = entry as PerformanceEntry & LongAnimationFrame;
-        probe.loafs.push({
-          start: frame.startTime,
-          duration: frame.duration,
-          blockingDuration: frame.blockingDuration,
-          renderStart: frame.renderStart,
-          styleAndLayoutStart: frame.styleAndLayoutStart,
-          scripts: frame.scripts.map((script) => ({
-            duration: script.duration,
-            forcedStyleAndLayoutDuration: script.forcedStyleAndLayoutDuration,
-            invoker: script.invoker,
-            sourceFunctionName: script.sourceFunctionName,
-            sourceURL: script.sourceURL,
-          })),
-        });
-      }
-    }).observe({ type: "long-animation-frame" });
-    let previous = 0;
-    const tick = (time: number): void => {
-      if (previous > 0) {
-        probe.frames.push(time - previous);
-      }
-      previous = time;
-      if (probe.active) {
-        requestAnimationFrame(tick);
-      }
-    };
-    requestAnimationFrame(tick);
-  });
+  await page.evaluate(installScrollProbe);
 }
 
 async function flingPreview(page: Page): Promise<ScrollProbe> {
   // Drive the fling entirely inside the renderer so protocol round-trips do not
   // show up as missed frames.
-  await page.evaluate(() => {
-    const preview = document.querySelector<HTMLElement>("#preview");
-    const probe = (window as unknown as { __scrollProbe?: ScrollProbe })
-      .__scrollProbe;
-    if (!preview || !probe) {
-      throw new Error("Preview or scroll probe missing");
-    }
-    const started = performance.now();
-    const step = (time: number): void => {
-      if (time - started >= 1_000) {
-        probe.done = true;
-        return;
-      }
-      const stepStarted = performance.now();
-      preview.scrollTop += 400;
-      probe.scrollSteps.push(performance.now() - stepStarted);
-      requestAnimationFrame(step);
-    };
-    requestAnimationFrame(step);
-  });
-  await expect.poll(() => page.evaluate(() => {
-    const probe = (window as unknown as { __scrollProbe?: ScrollProbe })
-      .__scrollProbe;
-    return probe?.done ?? false;
-  }), { timeout: 15_000 }).toBe(true);
-  return page.evaluate(() => {
-    const probe = (window as unknown as { __scrollProbe?: ScrollProbe })
-      .__scrollProbe;
-    if (!probe) {
-      throw new Error("Scroll probe missing");
-    }
-    probe.active = false;
-    return { active: probe.active, done: probe.done, frames: probe.frames,
-      longtasks: probe.longtasks, loafs: probe.loafs, scrollSteps: probe.scrollSteps };
-  });
+  await page.evaluate(startFlingScroll);
+  await expect.poll(() => page.evaluate(isScrollProbeDone), { timeout: 15_000 }).toBe(true);
+  return page.evaluate(readScrollProbe);
 }
 
 async function expectSmoothScroll(page: Page, label: string): Promise<void> {
-  await expectWithinBudget(label, async () => {
-    await page.getByTestId("preview").evaluate((element) => { element.scrollTop = 0; });
-    await startScrollProbe(page);
-    const probe = await flingPreview(page);
-    const slowFrames = probe.frames.filter((duration) => duration > 32);
-    console.log(
-      `${label}: frames=${String(probe.frames.length)} ` +
-      `maxFrame=${Math.max(...probe.frames, 0).toFixed(1)}ms ` +
-      `frames>32ms=${String(slowFrames.length)} ` +
-      `longtasks=${String(probe.longtasks.length)} ` +
-      `longtaskDurations=[${distribution(probe.longtasks)}] ` +
-      `maxScrollStep=${Math.max(...probe.scrollSteps, 0).toFixed(1)}ms`,
-    );
-    console.log(
-      `${label} LoAF attribution: ` +
-      `${frameDiagnostics({ start: 0, duration: Number.MAX_SAFE_INTEGER }, probe.loafs) || "none"}`,
-    );
-    return slowFrames.length === 0 && probe.longtasks.length === 0
-      ? null
-      : `slow frames [${distribution(slowFrames)}] long tasks [${distribution(probe.longtasks)}]`;
-  });
+  await runSmoothScrollWithinBudget(
+    label,
+    {
+      resetScroll: () => page.getByTestId("preview").evaluate((element) => { element.scrollTop = 0; }),
+      startProbe: () => startScrollProbe(page),
+      runFling: () => flingPreview(page),
+      stopProbe: () => page.evaluate(stopScrollProbe),
+    },
+    (probe) => {
+      const slowFrames = probe.frames.filter((duration) => duration > 32);
+      console.log(
+        `${label}: frames=${String(probe.frames.length)} ` +
+        `maxFrame=${Math.max(...probe.frames, 0).toFixed(1)}ms ` +
+        `frames>32ms=${String(slowFrames.length)} ` +
+        `longtasks=${String(probe.longtasks.length)} ` +
+        `longtaskDurations=[${distribution(probe.longtasks)}] ` +
+        `maxScrollStep=${Math.max(...probe.scrollSteps, 0).toFixed(1)}ms`,
+      );
+      console.log(
+        `${label} LoAF attribution: ` +
+        `${frameDiagnostics({ start: 0, duration: Number.MAX_SAFE_INTEGER }, probe.loafs) || "none"}`,
+      );
+      return slowFrames.length === 0 && probe.longtasks.length === 0
+        ? null
+        : `slow frames [${distribution(slowFrames)}] long tasks [${distribution(probe.longtasks)}]`;
+    },
+  );
 }
 
-// See docs/acceptance/PERF-response-time.md: macOS waits for a real-Mac measurement.
-const AC_PERF_09_MAC_SKIP = "AC-PERF-09 is skipped on the macOS CI VM until a real-Mac measurement (PR #9)";
+// The virtual GPU of the hosted macOS VM stalls the first scroll after a launch.
+// Software drawing, which the measurement in PERF-response-time.md compares,
+// leaves the frames of the application itself.
+const SCROLL_LAUNCH = process.platform === "darwin" ? { switches: ["--disable-gpu"] } : {};
 
 test("AC-PERF-09: fling-scrolling the 500 KB preview has no frame over 32 ms", {
   tag: "@AC-PERF-09",
   annotation: { type: "AC-PERF-09" },
 }, async () => {
-  test.skip(process.platform === "darwin", AC_PERF_09_MAC_SKIP);
-  const { application, page } = await launchEditor(large500);
+  const { application, page } = await launchEditor(large500, SCROLL_LAUNCH);
   try {
     await openPreview(page, await fs.readFile(large500, "utf8").then((text) =>
       text.split("\n")[0] ?? ""));
@@ -927,16 +884,14 @@ test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
   tag: "@AC-PERF-09",
   annotation: { type: "AC-PERF-09" },
 }, async () => {
-  test.skip(process.platform === "darwin", AC_PERF_09_MAC_SKIP);
   const firstLine = (await fs.readFile(large20, "utf8")).split("\n")[0] ?? "";
-  const { application, page } = await launchEditor(large20);
+  const { application, page } = await launchEditor(large20, SCROLL_LAUNCH);
   try {
     const started = Date.now();
     await openPreview(page, firstLine);
     await expect.poll(() => page.getByTestId("preview").evaluate(
       (element) => (element as HTMLElement).dataset["renderComplete"],
     ), { timeout: 360_000 }).toBe("true");
-    // Bounded fill batches need about 4.4 minutes for 114,567 blocks on this machine.
     console.log(`AC-PERF-09 20MB render complete after ${String(Date.now() - started)}ms`);
     await expectSmoothScroll(page, "AC-PERF-09 20MB scroll");
   } finally {
