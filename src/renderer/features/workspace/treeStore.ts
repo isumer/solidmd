@@ -65,6 +65,7 @@ export class WorkspaceTreeStore {
   private readonly requestChildren: (request: ChildrenRequest) => void;
   private rootChildren: readonly WorkspaceNode[] = [];
   private readonly expanded = new Set<string>();
+  private readonly changedFiles = new Set<string>();
   private readonly pending = new Map<string, number>();
   private readonly errors = new Map<string, string>();
   private filter = "";
@@ -146,6 +147,23 @@ export class WorkspaceTreeStore {
 
   public applyChange(change: WorkspaceChange): void {
     this.rootChildren = applyWorkspaceChange(this.rootChildren, change);
+    if (change.kind === "deleted") {
+      for (const path of this.changedFiles) {
+        if (path === change.path || path.startsWith(`${change.path}/`)) {
+          this.changedFiles.delete(path);
+        }
+      }
+    }
+  }
+
+  public markFileChanged(path: string): boolean {
+    if (findNode(this.rootChildren, path)?.kind !== "file") return false;
+    this.changedFiles.add(path);
+    return true;
+  }
+
+  public isFileChanged(path: string): boolean {
+    return this.changedFiles.has(path);
   }
 
   public isExpanded(path: string): boolean {
@@ -188,6 +206,7 @@ export class WorkspaceTreeStore {
   private clearState(): void {
     this.rootChildren = [];
     this.expanded.clear();
+    this.changedFiles.clear();
     this.filter = "";
     this.pending.clear();
     this.errors.clear();

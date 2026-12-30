@@ -232,8 +232,11 @@ test("the workspace tree follows disk changes and preserves a dirty deleted file
     await fs.writeFile(path.join(root, "created.md"), "# Created\n");
     await expect(page.getByRole("button", { name: "created.md" })).toBeVisible({ timeout: 1_000 });
     await fs.writeFile(dirtyPath, "# Changed\n");
-    await expect(page.getByRole("button", { name: "dirty.md" }))
-      .toHaveAttribute("title", "Changed on disk", { timeout: 1_000 });
+    const changedFile = page.getByRole("button", { name: "dirty.md" });
+    await expect(changedFile).toHaveAttribute("title", "Changed on disk", { timeout: 1_000 });
+    await fs.writeFile(path.join(root, "another.md"), "# Another\n");
+    await expect(page.getByRole("button", { name: "another.md" })).toBeVisible({ timeout: 1_000 });
+    await expect(changedFile).toHaveAttribute("title", "Changed on disk", { timeout: 1_000 });
 
     await page.getByRole("button", { name: "clean.md" }).click();
     await expect(page.locator('[data-testid="tab"][data-name="clean.md"]')).toBeVisible();

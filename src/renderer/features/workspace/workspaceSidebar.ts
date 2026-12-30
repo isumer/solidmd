@@ -57,6 +57,11 @@ function requiredRowPath(row: HTMLButtonElement): string {
   return path;
 }
 
+function markChanged(row: HTMLButtonElement): void {
+  row.dataset["changed"] = "true";
+  row.title = "Changed on disk";
+}
+
 function isSidebarShortcut(event: KeyboardEvent): boolean {
   return event.code === "KeyB" && event.metaKey !== event.ctrlKey &&
     !event.altKey && !event.shiftKey;
@@ -200,13 +205,11 @@ export class WorkspaceSidebar {
 
   private applyChange(change: WorkspaceChangeMessage): void {
     if (change.kind === "changed") {
+      if (!this.store.markFileChanged(change.path)) return;
       const row = [...this.options.elements.tree.querySelectorAll<HTMLButtonElement>(
         ".workspace-row",
       )].find((candidate) => candidate.dataset["path"] === change.path);
-      if (row) {
-        row.dataset["changed"] = "true";
-        row.title = "Changed on disk";
-      }
+      if (row) markChanged(row);
       return;
     }
     if (change.kind === "created") {
@@ -331,13 +334,16 @@ export class WorkspaceSidebar {
       const button = document.createElement("button");
       button.type = "button";
       button.dataset["kind"] = row.kind;
-      button.dataset["path"] = paths[index];
+      const path = paths[index];
+      button.dataset["path"] = path;
       button.dataset["testid"] = "workspace-row";
       button.className = `workspace-row workspace-${row.kind}`;
       button.style.paddingInlineStart = `${10 + row.depth * 16}px`;
       button.textContent = row.name;
       if (row.kind === "folder") {
         button.setAttribute("aria-expanded", String(row.expanded));
+      } else if (path !== undefined && this.store.isFileChanged(path)) {
+        markChanged(button);
       }
       const container = containers[row.depth] as HTMLElement | DocumentFragment;
       container.append(button);

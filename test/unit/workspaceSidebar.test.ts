@@ -192,6 +192,29 @@ describe("workspace sidebar", () => {
     expect(context.removeDocument).not.toHaveBeenCalledWith(dirty);
   });
 
+  it("AC-R11-05: keeps a changed file marked when a sibling creation rebuilds the tree", async () => {
+    const context = fixture();
+    api.listWorkspaceChildren.mockResolvedValueOnce(ok([{ name: "dirty.md", kind: "file" }]));
+    await chooseRoot(context);
+    const listener = api.onWorkspaceChange.mock.calls.at(-1)?.[0];
+    const title = (): string | null | undefined =>
+      context.elements.tree.querySelector("[data-path='dirty.md']")?.getAttribute("title");
+    listener?.({ canonicalPath: "/notes/dirty.md", kind: "changed", path: "dirty.md" });
+    expect(title()).toBe("Changed on disk");
+
+    listener?.({
+      canonicalPath: "/notes/new.md", entryKind: "file", kind: "created", path: "new.md",
+    });
+    expect(rows(context.elements.tree).map((row) => row.text)).toEqual(["dirty.md", "new.md"]);
+    expect(title()).toBe("Changed on disk");
+
+    listener?.({ canonicalPath: "/notes/dirty.md", kind: "deleted", path: "dirty.md" });
+    listener?.({
+      canonicalPath: "/notes/dirty.md", entryKind: "file", kind: "created", path: "dirty.md",
+    });
+    expect(title()).toBeNull();
+  });
+
   it("AC-R11-07: tree actions create, rename and delete a file", async () => {
     const context = fixture();
     api.listWorkspaceChildren.mockResolvedValueOnce(ok([{ name: "daily.md", kind: "file" }]));
