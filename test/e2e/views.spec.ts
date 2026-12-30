@@ -36,24 +36,34 @@ async function previewPosition(
 async function positionDuringResizeSettle(
   preview: import("@playwright/test").Locator,
   expected: PreviewPosition,
-): Promise<{ readonly changed: boolean; readonly final: PreviewPosition }> {
+) {
   return preview.evaluate(async (element, expectedPosition) => {
-    const read = (): PreviewPosition => {
-      const top = element.getBoundingClientRect().top;
+    const read = () => {
+      const bounds = element.getBoundingClientRect();
       const block = [...element.querySelectorAll<HTMLElement>(".preview-block")]
-        .find((candidate) => candidate.getBoundingClientRect().bottom > top);
-      return { blockId: block?.dataset["blockId"] ?? "", line: block?.dataset["line"] ?? "" };
+        .find((candidate) => candidate.getBoundingClientRect().bottom > bounds.top);
+      return {
+        blockId: block?.dataset["blockId"] ?? "",
+        line: block?.dataset["line"] ?? "",
+        width: bounds.width,
+      };
     };
     const startedAt = performance.now();
     let changed = false;
-    let final = read();
+    const initial = read();
+    let final = initial;
+    let firstDeviation: { elapsedMs: number; sample: typeof initial } | null = null;
     while (performance.now() - startedAt < 750) {
-      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      const frameAt = await new Promise<number>((resolve) => requestAnimationFrame(resolve));
       final = read();
-      changed ||= final.blockId !== expectedPosition.blockId ||
-        final.line !== expectedPosition.line;
+      if (!changed && (final.blockId !== expectedPosition.blockId ||
+        final.line !== expectedPosition.line)) {
+        changed = true;
+        firstDeviation = { elapsedMs: frameAt - startedAt, sample: final };
+      }
     }
-    return { changed, final };
+    const { width: finalWidth, ...finalPosition } = final;
+    return { changed, final: finalPosition, initial, firstDeviation, finalWidth };
   }, expected);
 }
 
@@ -268,8 +278,13 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
     expect(p95).toBeLessThanOrEqual(32);
     expect(measurements.longTasks).toBe(0);
     const settled = await positionDuringResizeSettle(preview, topBlock);
-    expect(settled.changed).toBe(false);
-    expect(settled.final).toEqual(topBlock);
+    const failed = settled.changed || settled.final.blockId !== topBlock.blockId ||
+      settled.final.line !== topBlock.line;
+    const details = failed
+      ? `Resize settle samples: ${JSON.stringify({ expected: topBlock, ...settled })}`
+      : undefined;
+    expect(settled.changed, details).toBe(false);
+    expect(settled.final, details).toEqual(topBlock);
   } finally {
     await closeEditor(application, page);
   }
