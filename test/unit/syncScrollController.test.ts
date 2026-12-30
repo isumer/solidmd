@@ -746,6 +746,61 @@ describe("sync scroll controller", () => {
     expect(preview.scrollTop).toBe(300);
   });
 
+  it("releases a synchronized editor offset once a different scroll is observed", () => {
+    const { editorScroll, flush, preview, scrollEditorToLine, setEditorLine } = setup();
+    scrollEditorToLine.mockImplementation(() => {
+      editorScroll.scrollTop = 80;
+      setEditorLine(20);
+    });
+    preview.scrollTop = 100;
+    preview.dispatchEvent(new Event("scroll"));
+    flush();
+    editorScroll.dispatchEvent(new Event("scroll"));
+    flush();
+    expect(preview.scrollTop).toBe(100);
+
+    editorScroll.scrollTop = 120;
+    editorScroll.dispatchEvent(new Event("scroll"));
+    flush();
+    expect(preview.scrollTop).toBe(300);
+
+    // The old echo offset is now a real editor position again.
+    setEditorLine(10);
+    editorScroll.scrollTop = 80;
+    editorScroll.dispatchEvent(new Event("scroll"));
+    flush();
+    expect(preview.scrollTop).toBe(100);
+  });
+
+  it("only an editor scrollbar drag takes ownership from the preview during resize", () => {
+    let epoch: string | undefined;
+    const { editorScroll, flush, preview, scrollEditorToLine, setEditorLine } =
+      setup(undefined, 1, undefined, () => epoch);
+    scrollEditorToLine.mockImplementation(() => { editorScroll.scrollTop = 80; });
+    preview.scrollTop = 100;
+    preview.dispatchEvent(new Event("scroll"));
+    flush();
+
+    epoch = "1";
+    Object.defineProperties(editorScroll, {
+      clientWidth: { value: 780 },
+      offsetWidth: { value: 800 },
+    });
+    editorScroll.dispatchEvent(new MouseEvent("pointermove", { clientX: 400, buttons: 1 }));
+    preview.dispatchEvent(new WheelEvent("wheel", { deltaY: 80 }));
+    preview.scrollTop = 200;
+    preview.dispatchEvent(new Event("scroll"));
+    flush();
+    expect(scrollEditorToLine).toHaveBeenCalledTimes(2);
+
+    setEditorLine(20);
+    editorScroll.dispatchEvent(new MouseEvent("pointermove", { clientX: 790, buttons: 1 }));
+    editorScroll.scrollTop = 120;
+    editorScroll.dispatchEvent(new Event("scroll"));
+    flush();
+    expect(preview.scrollTop).toBe(300);
+  });
+
   it("AC-R3-03: suppresses a synchronized editor event delayed across frames", () => {
     const state = setup();
     state.preview.scrollTop = 100;

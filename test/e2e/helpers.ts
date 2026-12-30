@@ -54,6 +54,8 @@ export interface LaunchEditorOptions {
   onPage?: (editor: LaunchedEditor) => void;
   // Test-only override; the real bound is ARGV_TITLE_TIMEOUT_MS.
   titleTimeoutMs?: number;
+  // Extra Chromium switches for this launch.
+  switches?: readonly string[];
 }
 
 // Bound by the 15_000 ms test timeout (the 2_000 ms expect timeout is separate):
@@ -138,6 +140,7 @@ export async function launchEditor(
     application = await electron.launch({
       args: [
         `--user-data-dir=${profileDirectory}`,
+        ...(options.switches ?? []),
         repositoryRoot,
         ...(filePath ? [filePath] : []),
       ],

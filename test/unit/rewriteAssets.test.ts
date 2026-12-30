@@ -1,6 +1,9 @@
+// @vitest-environment jsdom
+
 import { describe, expect, it } from "vitest";
 
 import {
+  rewriteAssetFragment,
   rewriteAssets,
   rewriteAssetUrls,
 } from "../../src/renderer/features/preview/rewriteAssets";
@@ -141,5 +144,31 @@ describe("document asset rewriting", () => {
     expect(rewriteAssetUrls(html, { windowId: 7, grant: null })).toBe(html);
     expect(rewriteAssetUrls(html, { windowId: null, grant: "grant" })).toBe(html);
     expect(rewriteAssetUrls(html, { windowId: 7, grant: "" })).toBe(html);
+  });
+
+  it("AC-SEC-16: rewrites relative image sources in a DOM fragment", () => {
+    const template = document.createElement("template");
+    template.innerHTML =
+      '<p><img src="images/pic.png" srcset="one.png 1x, https://example.com/two.png 2x">' +
+      '<img src="https://example.com/abs.png" srcset="https://example.com/a.png 1x">' +
+      '<img src="plain.png"><img alt="missing">' +
+      '<a href="images/pic.png">Link</a></p>';
+
+    rewriteAssetFragment(template.content, { windowId: 7, grant: null });
+    rewriteAssetFragment(template.content, { windowId: null, grant: "grant" });
+    rewriteAssetFragment(template.content, { windowId: 7, grant: "" });
+    const [first, second, third, fourth] = [...template.content.querySelectorAll("img")];
+    expect(first?.getAttribute("src")).toBe("images/pic.png");
+
+    rewriteAssetFragment(template.content, context);
+    expect(first?.getAttribute("src")).toBe(`${prefix}images/pic.png`);
+    expect(first?.getAttribute("srcset")).toBe(
+      `${prefix}one.png 1x, https://example.com/two.png 2x`,
+    );
+    expect(second?.getAttribute("src")).toBe("https://example.com/abs.png");
+    expect(second?.getAttribute("srcset")).toBe("https://example.com/a.png 1x");
+    expect(third?.getAttribute("src")).toBe(`${prefix}plain.png`);
+    expect(fourth?.getAttribute("src")).toBeNull();
+    expect(template.content.querySelector("a")?.getAttribute("href")).toBe("images/pic.png");
   });
 });

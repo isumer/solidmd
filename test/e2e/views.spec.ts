@@ -1,8 +1,11 @@
+import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 
 import { expect, test } from "@playwright/test";
 
 import { expectWithinBudget } from "./budget";
+import { probeResizePosition } from "./resizePosition";
 import { startResizeTrace } from "./resizeTrace";
 import {
   clickMenuItem,
@@ -12,95 +15,14 @@ import {
   fixturePath,
   launchEditor,
   PRIMARY_MODIFIER,
+  readTextOrNull,
   removeProfileDirectory,
   repositoryRoot,
+  stubSaveDialog,
 } from "./helpers";
 
 const largeFixturePath = path.join(repositoryRoot, "test/fixtures/big/large-50kb.md");
 const resizeFixturePath = path.join(repositoryRoot, "test/fixtures/big/large-500kb.md");
-
-interface PreviewPosition {
-  readonly blockId: string;
-  readonly line: string;
-}
-
-async function previewPosition(
-  preview: import("@playwright/test").Locator,
-): Promise<PreviewPosition> {
-  return preview.evaluate((element) => {
-    const top = element.getBoundingClientRect().top;
-    const findVisibleBlock = (): HTMLElement | null => {
-      const sections = element.querySelectorAll<HTMLElement>(".preview-section");
-      if (sections.length > 0) {
-        for (const section of sections) {
-          if (section.getBoundingClientRect().bottom <= top) continue;
-          for (const page of section.querySelectorAll<HTMLElement>(".preview-page")) {
-            if (page.getBoundingClientRect().bottom <= top) continue;
-            for (const block of page.querySelectorAll<HTMLElement>(".preview-block")) {
-              if (block.getBoundingClientRect().bottom > top) return block;
-            }
-          }
-        }
-        return null;
-      }
-      return [...element.querySelectorAll<HTMLElement>(".preview-block")]
-        .find((candidate) => candidate.getBoundingClientRect().bottom > top) ?? null;
-    };
-    const block = findVisibleBlock();
-    return { blockId: block?.dataset["blockId"] ?? "", line: block?.dataset["line"] ?? "" };
-  });
-}
-
-async function positionDuringResizeSettle(
-  preview: import("@playwright/test").Locator,
-  expected: PreviewPosition,
-) {
-  return preview.evaluate(async (element, expectedPosition) => {
-    const read = () => {
-      const bounds = element.getBoundingClientRect();
-      const top = bounds.top;
-      const findVisibleBlock = (): HTMLElement | null => {
-        const sections = element.querySelectorAll<HTMLElement>(".preview-section");
-        if (sections.length > 0) {
-          for (const section of sections) {
-            if (section.getBoundingClientRect().bottom <= top) continue;
-            for (const page of section.querySelectorAll<HTMLElement>(".preview-page")) {
-              if (page.getBoundingClientRect().bottom <= top) continue;
-              for (const block of page.querySelectorAll<HTMLElement>(".preview-block")) {
-                if (block.getBoundingClientRect().bottom > top) return block;
-              }
-            }
-          }
-          return null;
-        }
-        return [...element.querySelectorAll<HTMLElement>(".preview-block")]
-          .find((candidate) => candidate.getBoundingClientRect().bottom > top) ?? null;
-      };
-      const block = findVisibleBlock();
-      return {
-        blockId: block?.dataset["blockId"] ?? "",
-        line: block?.dataset["line"] ?? "",
-        width: bounds.width,
-      };
-    };
-    const startedAt = performance.now();
-    let changed = false;
-    const initial = read();
-    let final = initial;
-    let firstDeviation: { elapsedMs: number; sample: typeof initial } | null = null;
-    while (performance.now() - startedAt < 750) {
-      const frameAt = await new Promise<number>((resolve) => requestAnimationFrame(resolve));
-      final = read();
-      if (!changed && (final.blockId !== expectedPosition.blockId ||
-        final.line !== expectedPosition.line)) {
-        changed = true;
-        firstDeviation = { elapsedMs: frameAt - startedAt, sample: final };
-      }
-    }
-    const { width: finalWidth, ...finalPosition } = final;
-    return { changed, final: finalPosition, initial, firstDeviation, finalWidth };
-  }, expected);
-}
 
 async function nativeFullScreen(
   application: import("@playwright/test").ElectronApplication,
@@ -157,6 +79,7 @@ async function measureInputAfterTransition(
 }
 
 test("AC-R2-01: the View menu switches all pane modes", async () => {
+  const expectedText = await fs.readFile(largeFixturePath, "utf8");
   const { application, page } = await launchEditor(largeFixturePath);
   try {
     const editor = page.getByTestId("editor");
@@ -193,6 +116,16 @@ test("AC-R2-01: the View menu switches all pane modes", async () => {
     expect(await editor.locator(".cm-scroller").evaluate((element) => element.scrollTop))
       .toBe(editorScroll);
     expect(await preview.evaluate((element) => element.scrollTop)).toBe(previewScroll);
+    // CodeMirror's DOM is virtualized. Save As captures the whole document.
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "solidmd-view-document-"));
+    try {
+      const savedPath = path.join(directory, "document.md");
+      await stubSaveDialog(application, savedPath);
+      await clickMenuItem(application, "file-save-as");
+      await expect.poll(() => readTextOrNull(savedPath)).toBe(expectedText);
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
     await page.keyboard.press(DOCUMENT_START);
     await expect(editor.locator(".cm-content")).toContainText(firstLine ?? "");
   } finally {
@@ -295,7 +228,9 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
         timeout: 30_000,
       }).toBe("true");
       await preview.evaluate((element) => { element.scrollTop = element.scrollHeight / 2; });
-      const topBlock = await previewPosition(preview);
+      const baseline = await preview.evaluate(probeResizePosition, null);
+      if (baseline.phase !== "baseline") throw new Error("Expected a pre-resize baseline");
+      const topBlock = baseline.position;
       const trace = await page.evaluateHandle(startResizeTrace, 512);
       stopTrace = async () => {
         try {
@@ -351,7 +286,8 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
       ]);
       const p95 = measurements.frames[Math.ceil(measurements.frames.length * 0.95) - 1] ?? Infinity;
       console.log(`resize frame distribution: p95 ${p95.toFixed(2)} ms`);
-      const settled = await positionDuringResizeSettle(preview, topBlock);
+      const settled = await preview.evaluate(probeResizePosition, topBlock);
+      if (settled.phase !== "settle") throw new Error("Expected resize settle samples");
       const probe = await trace.evaluate(({ read }) => read());
       // Compare main timeOrigin + request with renderer timeOrigin + startedAt + elapsedMs.
       console.log("R2 diagnostic", JSON.stringify({ settled, probe, nativeResize }));

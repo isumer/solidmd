@@ -178,6 +178,14 @@ body {
   background: var(--surface-muted-background);
 }
 
+#tabs-two {
+  display: flex;
+  min-height: 34px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--border-color);
+  background: var(--surface-muted-background);
+}
+
 .tab {
   display: inline-flex;
   gap: 6px;
@@ -296,6 +304,40 @@ body {
   margin: 8px;
   color: var(--muted-text);
   font-size: 12px;
+}
+
+#workspace.has-document-view-two #preview {
+  display: none;
+}
+
+#document-view-two {
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+  grid-template-rows: auto minmax(0, 1fr);
+  border-left: 1px solid #d0d7de;
+}
+
+#document-view-two[hidden] {
+  display: none;
+}
+
+.tab-context-menu {
+  position: absolute;
+  z-index: 10;
+  display: grid;
+  padding: 4px;
+  border: 1px solid #d0d7de;
+  background: #ffffff;
+  box-shadow: 0 4px 12px rgb(0 0 0 / 18%);
+}
+
+.tab-context-menu button {
+  padding: 6px 10px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  white-space: nowrap;
 }
 
 #workspace[data-view-mode="editor"],
@@ -429,6 +471,7 @@ body.focus-mode #workspace[data-divider-custom="true"] #divider {
 }
 
 #editor,
+#editor-two,
 #preview {
   contain: strict;
   min-width: 0;
@@ -440,7 +483,8 @@ body.focus-mode #workspace[data-divider-custom="true"] #divider {
   margin: 0 auto;
 }
 
-#editor {
+#editor,
+#editor-two {
   border-right: 1px solid var(--border-color);
   overflow: hidden;
   background: var(--editor-background);
@@ -448,7 +492,9 @@ body.focus-mode #workspace[data-divider-custom="true"] #divider {
 }
 
 #editor .cm-editor,
-#editor .cm-scroller {
+#editor .cm-scroller,
+#editor-two .cm-editor,
+#editor-two .cm-scroller {
   height: 100%;
   background: var(--editor-background);
   color: var(--editor-text-color);
@@ -459,7 +505,8 @@ body.focus-mode #workspace[data-divider-custom="true"] #divider {
   color: var(--custom-text-color, var(--editor-text-color));
 }
 
-#editor .cm-editor.cm-focused {
+#editor .cm-editor.cm-focused,
+#editor-two .cm-editor.cm-focused {
   outline: none;
 }
 
@@ -477,6 +524,8 @@ body.focus-mode #workspace[data-divider-custom="true"] #divider {
 #preview {
   padding: 24px 32px;
   overflow: auto;
+  contain: layout paint;
+  will-change: scroll-position;
   line-height: 1.55;
   background: var(--custom-background, var(--preview-background));
   color: var(--custom-text-color, var(--preview-text-color));
@@ -488,18 +537,25 @@ body.focus-mode #workspace[data-divider-custom="true"] #divider {
 }
 
 /* Off-screen regions skip layout and paint but keep their space. Blocks are
-   grouped into pages and pages into sections: content-visibility checks scale
-   with the number of contained elements, so one wrapper per block makes
-   scrolling worse as the document grows. A section holds 5 pages of 20
-   blocks, so its estimate is 12,000px and a page's is 2,400px. */
+   grouped into pages, pages into sections, and sections into chapters:
+   content-visibility checks scale with the number of contained elements, so
+   one wrapper per block or hundreds of top-level sections make scrolling worse
+   as the document grows. A page holds 4 blocks (480px) so each viewport unlock
+   fits in one frame budget, a section holds 25 pages (12,000px), and a chapter
+   holds 20 sections (240,000px). */
 .preview-page {
   content-visibility: auto;
-  contain-intrinsic-size: auto 2400px;
+  contain-intrinsic-size: auto 480px;
 }
 
 .preview-section {
   content-visibility: auto;
   contain-intrinsic-size: auto 12000px;
+}
+
+.preview-chapter {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 240000px;
 }
 
 #preview pre {
@@ -524,4 +580,42 @@ body.focus-mode #workspace[data-divider-custom="true"] #divider {
   color: var(--danger-text);
   background: var(--surface-muted-background);
   font-size: 12px;
+}
+
+#background-settings-open {
+  flex: none;
+}
+
+#background-settings-dialog {
+  width: min(460px, calc(100% - 32px));
+  padding: 20px;
+  border: 1px solid #8c959f;
+  border-radius: 8px;
+  color: var(--editor-text-color);
+  background: var(--editor-background);
+}
+
+#background-settings-dialog::backdrop {
+  background: rgb(0 0 0 / 35%);
+}
+
+#background-settings-dialog h2 {
+  margin-top: 0;
+}
+
+#background-theme-input {
+  display: block;
+  margin: 6px 0 18px;
+}
+
+.background-settings-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px 12px;
+  align-items: center;
+  margin: 14px 0;
+}
+
+.background-settings-row label {
+  grid-column: 1 / -1;
 }
