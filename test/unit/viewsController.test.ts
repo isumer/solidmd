@@ -276,7 +276,7 @@ describe("view controller", () => {
       if (change === "wheel") editorScroll.dispatchEvent(new WheelEvent("wheel", { deltaY: 120 }));
       if (change === "selection") state = state.update({ selection: { anchor: 2 } }).state;
       if (change === "document") state = state.update({ changes: { from: 0, insert: "new" } }).state;
-      if (change === "tab") controller.editorDocumentActivated();
+      if (change === "tab") controller.editorDocumentActivated(editorScroll.scrollTop);
       if (change === "away-from-limit") editorScroll.scrollTop = 30_000;
       controller.setMode("preview");
       controller.setMode("split");
@@ -315,7 +315,7 @@ describe("view controller", () => {
       }
       if (order === "tab") {
         editorScroll.scrollTop = 175;
-        controller.editorDocumentActivated();
+        controller.editorDocumentActivated(175);
       }
       if (order === "document") {
         state = state.update({ changes: { from: 0, insert: "new" } }).state;
@@ -329,6 +329,33 @@ describe("view controller", () => {
       );
     },
   );
+
+  it("restores the latest hidden tab and cancels older writes on wheel input", () => {
+    const { divider, workspace } = fixture();
+    const editorScroll = document.createElement("div");
+    const saveEditorScrollBeforeHide = vi.fn();
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => frames.push(callback));
+    const controller = new ViewController({
+      divider, editorScroll, workspace, saveEditorScrollBeforeHide,
+    });
+    editorScroll.scrollTop = 6659;
+    controller.setMode("preview");
+    expect(saveEditorScrollBeforeHide).toHaveBeenCalledWith(6659);
+    editorScroll.scrollTop = 0;
+    controller.editorDocumentActivated(3100);
+    controller.editorDocumentActivated(6659);
+    expect(editorScroll.scrollTop).toBe(0);
+
+    controller.setMode("split");
+    expect(editorScroll.scrollTop).toBe(6659);
+    controller.editorDocumentActivated(3100);
+    expect(editorScroll.scrollTop).toBe(3100);
+    editorScroll.dispatchEvent(new WheelEvent("wheel", { deltaY: -800 }));
+    editorScroll.scrollTop = 2300;
+    for (const frame of frames.splice(0)) frame(16);
+    expect(editorScroll.scrollTop).toBe(2300);
+  });
 
   it("AC-R2-01: discards a stale second-frame scroll restoration", () => {
     const { divider, workspace } = fixture();

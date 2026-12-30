@@ -15,6 +15,7 @@ export interface ViewControllerOptions {
   readonly afterEditorMeasure?: (callback: () => void) => void;
   readonly divider: HTMLElement;
   readonly editorScroll?: HTMLElement;
+  readonly saveEditorScrollBeforeHide?: (scrollTop: number) => void;
   readonly enterFullScreen?: () => Promise<void>;
   readonly focusEditor?: () => void;
   readonly getEditorState?: () => EditorState;
@@ -162,6 +163,9 @@ export class ViewController {
       this.restoreEditorFocus = this.options.isEditorFocused?.() === true;
     }
     this.captureScroll();
+    if (mode === "preview" && previousMode !== "preview") {
+      this.options.saveEditorScrollBeforeHide?.(this.editorScrollTop);
+    }
     const editorState = this.options.getEditorState?.();
     if (mode !== previousMode) {
       this.editorModeStart = mode === "editor" ? { state: editorState } : null;
@@ -285,10 +289,17 @@ export class ViewController {
     this.applyShare();
   }
 
-  editorDocumentActivated(): void {
+  editorDocumentActivated(scrollTop: number): void {
     this.forgetClampedEditorScroll();
     this.cancelScrollRestore();
-    this.editorScrollTop = this.options.editorScroll?.scrollTop ?? 0;
+    this.editorScrollTop = scrollTop;
+    if (this.mode === "preview") return;
+    const state = this.options.getEditorState?.();
+    const generation = this.restoreGeneration;
+    this.restoreEditorScroll(state);
+    requestAnimationFrame(() => {
+      if (generation === this.restoreGeneration) this.restoreEditorScroll(state);
+    });
   }
 
   private readonly forgetClampedEditorScroll = (): void => {
@@ -330,7 +341,7 @@ export class ViewController {
   }
 
   private restoreEditorScroll(editorState: EditorState | undefined): void {
-    if (this.options.editorScroll && this.editorStateMatches(editorState)) {
+    if (this.mode !== "preview" && this.options.editorScroll && this.editorStateMatches(editorState)) {
       this.options.editorScroll.scrollTop = this.editorScrollTop;
     }
   }
