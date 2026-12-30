@@ -9,6 +9,7 @@ export interface KeystrokeSample {
     readonly dom: number;
     readonly raf: number;
     readonly rafTimestamp: number;
+    readonly previousFrame?: number | null;
   };
 }
 
@@ -49,8 +50,8 @@ export function reportLatency(paintValues: readonly number[], domValues: readonl
 }
 
 // eslint-disable-next-line max-lines-per-function -- Playwright serializes the self-contained renderer probe.
-export async function installKeystrokePaintProbe(page: Page, trace = false): Promise<void> {
-  await page.evaluate((trace) => {
+export async function installKeystrokePaintProbe(page: Page, trace = false, trackFrames = false): Promise<void> {
+  await page.evaluate(({ trace, trackFrames }) => {
     const content = document.querySelector<HTMLElement>("[data-testid=editor] .cm-content");
     if (!content) {
       throw new Error("The editor content is missing");
@@ -60,6 +61,16 @@ export async function installKeystrokePaintProbe(page: Page, trace = false): Pro
     let beforeInputAt: number | null = null;
     const entries: PdfKeyTimeline["entries"] = [];
     let dropped = 0;
+    let frame = 0;
+    let lastFrame: number | null = null;
+    let previousFrame: number | null = null;
+    if (trackFrames) {
+      const observeFrame = (timestamp: number): void => {
+        lastFrame = timestamp;
+        frame = requestAnimationFrame(observeFrame);
+      };
+      frame = requestAnimationFrame(observeFrame);
+    }
     const observe = (records: readonly PerformanceEntry[]) => {
       for (const entry of records) {
         if (entry.entryType === "mark" || entry.entryType === "measure") {
@@ -80,6 +91,7 @@ export async function installKeystrokePaintProbe(page: Page, trace = false): Pro
     ) });
     if (trace) {
       Object.assign(window, { readPdfKeyPhases: () => {
+        if (trackFrames) cancelAnimationFrame(frame);
         if (observer) observe(observer.takeRecords());
         observer?.disconnect();
         return { entries: entries.sort((left, right) => left.start - right.start),
@@ -111,13 +123,15 @@ export async function installKeystrokePaintProbe(page: Page, trace = false): Pro
         const raf = performance.now();
         const paintMs = startedAt > 0 ? raf - startedAt : -1;
         finish(trace
-          ? { domMs, paintMs, phase: { keydown: startedAt, beforeinput: beforeInputAt, dom, raf, rafTimestamp } }
+          ? { domMs, paintMs, phase: { keydown: startedAt, beforeinput: beforeInputAt, dom, raf, rafTimestamp,
+            ...(trackFrames ? { previousFrame } : {}) } }
           : { domMs, paintMs });
       });
     };
     document.addEventListener("keydown", (event) => {
       if (targetPrefix !== "" && event.key.length === 1 && startedAt === 0) {
         startedAt = performance.now();
+        if (trackFrames) previousFrame = lastFrame;
       }
     }, true);
     new MutationObserver(check).observe(content, {
@@ -155,7 +169,7 @@ export async function installKeystrokePaintProbe(page: Page, trace = false): Pro
         });
       },
     };
-  }, trace);
+  }, { trace, trackFrames });
 }
 
 export async function measureKeystroke(
