@@ -844,6 +844,29 @@ describe("main process", () => {
     );
   });
 
+  it("AC-R2-04 AC-SEC-10: reports full-screen changes only to the app frame", async () => {
+    await loadMain();
+    await readyApplication();
+    const window = electron.BrowserWindowMock.instances[0];
+    if (window === undefined) throw new Error("Window missing");
+
+    window.windowHandlers.get("enter-full-screen")?.();
+    expect(window.webContents.send).toHaveBeenLastCalledWith(
+      "window:full-screen-changed",
+      { fullScreen: true },
+    );
+    window.windowHandlers.get("leave-full-screen")?.();
+    expect(window.webContents.send).toHaveBeenLastCalledWith(
+      "window:full-screen-changed",
+      { fullScreen: false },
+    );
+
+    window.webContents.send.mockClear();
+    window.mainFrame.url = "app://bundle/index.html/extra";
+    window.windowHandlers.get("enter-full-screen")?.();
+    expect(window.webContents.send).not.toHaveBeenCalled();
+  });
+
   it("AC-R5-17 AC-SEC-10: sends io-worker ports only to the app frame and logs worker exits", async () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
     await loadMain();
