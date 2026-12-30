@@ -86,6 +86,16 @@ test("AC-R7-04: custom backgrounds keep pane text readable", {
   await writeSettings(profile, "#000080", "#000080");
   const { application, page } = await launchEditor(fixturePath, profile);
   try {
+    await expect.poll(async () => {
+      const current = await paneColors(page);
+      return {
+        editorBackground: current.editorBackground,
+        previewBackground: current.previewBackground,
+      };
+    }).toEqual({
+      editorBackground: "rgb(0, 0, 128)",
+      previewBackground: "rgb(0, 0, 128)",
+    });
     const colors = await paneColors(page);
     expect(colors.editorBackground).toBe("rgb(0, 0, 128)");
     expect(colors.previewBackground).toBe("rgb(0, 0, 128)");
