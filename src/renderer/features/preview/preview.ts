@@ -316,7 +316,7 @@ function appendBlocks(
   let flushedChapters = false;
   if (wiring.rewriteFragment !== undefined && !measureNextPreviewBlock &&
     blocks.length >= 2) {
-    for (let offset = 0; offset < blocks.length; offset += SANITIZE_BATCH_SIZE) {
+    batches: for (let offset = 0; offset < blocks.length; offset += SANITIZE_BATCH_SIZE) {
       const sliceEnd = Math.min(blocks.length, offset + SANITIZE_BATCH_SIZE);
       const batchIndices: number[] = [];
       const batchHtmls: string[] = [];
@@ -337,6 +337,8 @@ function appendBlocks(
           hasImages ? wiring.rewriteFragment : undefined,
         )
         : null;
+      // Independent live blocks can yield without discarding prepared sanitizer output.
+      const checkPerBlock = prebuilt === null && !deferChapterAttach;
       let prebuiltCursor = 0;
       for (let index = offset; index < sliceEnd; index += 1) {
         const block = blocks[index] as RenderBlock;
@@ -353,10 +355,10 @@ function appendBlocks(
           flushedChapters = true;
         }
         appendedBlockCount += 1;
-      }
-      if (budget !== undefined &&
-        budget.now() - taskStartedAt >= budget.milliseconds) {
-        break;
+        if ((checkPerBlock || index + 1 === sliceEnd) && budget !== undefined &&
+          budget.now() - taskStartedAt >= budget.milliseconds) {
+          break batches;
+        }
       }
     }
   } else {

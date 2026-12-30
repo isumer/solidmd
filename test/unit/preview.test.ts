@@ -105,6 +105,48 @@ describe("preview render flow", () => {
     vi.unstubAllGlobals();
   });
 
+  it("yields between live blocks when no shared sanitizer batch was prepared", () => {
+    vi.useFakeTimers();
+    try {
+      let time = 0;
+      const { worker, preview, documents } = wiring({
+        now: () => {
+          const current = time;
+          time += 4;
+          return current;
+        },
+        rewriteFragment: vi.fn(),
+      });
+      const cached = documents.getOrCreate("doc", 1).elements;
+      const existing = document.createElement("div");
+      for (let index = 0; index < 1_096; index += 1) {
+        cached.set(`cached-${String(index)}`, existing);
+      }
+      const batch = Array.from({ length: 32 }, (_, index) => ({
+        id: `live-${String(index)}`,
+        startLine: index,
+        endLine: index + 1,
+        html: `<p data-line="${String(index)}">Block ${String(index)}</p>\n`,
+      }));
+
+      send(worker, {
+        id: 3, docId: "doc", epoch: 1, version: 1, ok: true,
+        mode: "append", blocks: batch, fillToken: 7, complete: false,
+      });
+      expect(blocks(preview)).toHaveLength(1);
+      expect(worker.postMessage).not.toHaveBeenCalled();
+
+      vi.runAllTimers();
+      expect(blocks(preview).map((block) => block.dataset["blockId"]))
+        .toEqual(batch.map((block) => block.id));
+      expect(worker.postMessage).toHaveBeenCalledExactlyOnceWith({
+        op: "fill-ready", docId: "doc", epoch: 1, version: 1, token: 7,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("AC-PERF-10: a fast clock applies ordered blocks and acknowledges once", () => {
     vi.useFakeTimers();
     const frames: FrameRequestCallback[] = [];
