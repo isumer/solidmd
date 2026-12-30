@@ -36,6 +36,7 @@ export class SyncScrollController {
   private editorFrame = false;
   private previewFrame = false;
   private refreshFrame = false;
+  private editorWriteTop: number | null = null;
   private editorTargetLine: number | null = null;
   private previewWriteTop: number | null = null;
   private anchorTimer: ReturnType<typeof setTimeout> | null = null;
@@ -93,6 +94,7 @@ export class SyncScrollController {
   setEnabled(enabled: boolean): void {
     this.enabled = enabled;
     this.editorTargetLine = null;
+    this.editorWriteTop = null;
     this.previewWriteTop = null;
     localStorage.setItem(ENABLED_STORAGE_KEY, String(enabled));
   }
@@ -143,6 +145,10 @@ export class SyncScrollController {
 
   private readonly onEditorScroll = (event: Event): void => {
     if (!this.enabled || !this.isActive() || this.editorFrame) return;
+    if (this.editorWriteTop !== null) {
+      if (Math.abs(this.options.editorScroll.scrollTop - this.editorWriteTop) <= 1) return;
+      this.editorWriteTop = null;
+    }
     const epoch = this.options.getResizeEpoch?.();
     if (epoch !== undefined &&
       !this.consumeResizeInput("editor", epoch, this.options.editorScroll.scrollTop)) return;
@@ -176,6 +182,11 @@ export class SyncScrollController {
       });
     }
     const permit = this.recordResizeInput("editor", event);
+    if (this.editorWriteTop !== null &&
+      (permit || resizeScrollDirection(event, this.options.editorScroll, false) !== null)) {
+      this.editorWriteTop = null;
+      this.editorTargetLine = null;
+    }
     if (event.type !== "pointermove" || permit) this.previewCanDriveEditor = false;
   };
 
@@ -261,7 +272,11 @@ export class SyncScrollController {
     if (skipUnchanged && line === this.lastPreviewLine) return;
     this.lastPreviewLine = line;
     this.editorTargetLine = line;
+    const editor = this.options.editorScroll;
+    const previousTop = editor.scrollTop;
     this.options.scrollEditorToLine(line);
+    // CodeMirror can land on a different source line while wrapping settles.
+    if (editor.scrollTop !== previousTop) this.editorWriteTop = editor.scrollTop;
   }
 
   private refreshAndReapply(): void {

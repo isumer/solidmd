@@ -726,6 +726,26 @@ describe("sync scroll controller", () => {
     expect(scrollEditorToLine).not.toHaveBeenCalled();
   });
 
+  it("does not echo the preview's initial scroll when the editor lands on a different source line", () => {
+    const { editorScroll, flush, preview, scrollEditorToLine, setEditorLine } = setup();
+    scrollEditorToLine.mockImplementation(() => {
+      editorScroll.scrollTop = 80;
+      setEditorLine(20);
+    });
+    preview.scrollTop = 100;
+    preview.dispatchEvent(new Event("scroll"));
+    flush();
+    editorScroll.dispatchEvent(new Event("scroll"));
+    flush();
+    expect(preview.scrollTop).toBe(100);
+
+    editorScroll.dispatchEvent(new KeyboardEvent("keydown", { key: "End" }));
+    editorScroll.scrollTop = 120;
+    editorScroll.dispatchEvent(new Event("scroll"));
+    flush();
+    expect(preview.scrollTop).toBe(300);
+  });
+
   it("AC-R3-03: suppresses a synchronized editor event delayed across frames", () => {
     const state = setup();
     state.preview.scrollTop = 100;

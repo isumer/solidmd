@@ -542,6 +542,34 @@ describe("view controller", () => {
     }
   });
 
+  it("keeps resize input gating through layout scrolls arriving after the first frame", () => {
+    vi.useFakeTimers();
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => frames.push(callback));
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+    try {
+      const { divider, workspace } = fixture();
+      const preview = workspace.querySelector<HTMLElement>("#preview");
+      if (preview === null) throw new Error("Missing preview fixture");
+      new ViewController({ divider, preview, workspace });
+      window.dispatchEvent(new Event("resize"));
+      const epoch = workspace.dataset["resizeEpoch"];
+      expect(epoch).toBeDefined();
+
+      vi.advanceTimersByTime(500);
+      frames.at(-1)?.(503);
+      vi.advanceTimersByTime(74);
+      expect(workspace.dataset["resizeEpoch"]).toBe(epoch);
+
+      vi.advanceTimersByTime(26);
+      expect(workspace.dataset["resizeEpoch"]).toBeUndefined();
+    } finally {
+      window.dispatchEvent(new Event("pagehide"));
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
   it("AC-R2-05: the trailing resize keeps the visible preview block fixed", () => {
     vi.useFakeTimers();
     try {

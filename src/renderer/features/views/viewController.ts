@@ -8,7 +8,7 @@ const MIN_SHARE = 0.2;
 const MAX_SHARE = 0.8;
 const SIDEBAR_WIDTH = 220;
 const RESIZE_SETTLE_MS = 500;
-const RESIZE_CLEANUP_FALLBACK_MS = 100;
+const RESIZE_SCROLL_SETTLE_MS = 100;
 
 export interface ViewControllerOptions {
   readonly divider: HTMLElement;
@@ -109,7 +109,6 @@ export class ViewController {
   private restoreGeneration = 0;
   private resizeTimer: number | null = null;
   private resizeEpoch = 0;
-  private resizeCleanupFrame: number | null = null;
   private resizeCleanupTimer: number | null = null;
   private disposed = false;
   private readonly unsubscribeFullScreen?: () => void;
@@ -273,15 +272,13 @@ export class ViewController {
       window.recordResizeTrace?.("epoch-clear");
       delete this.options.workspace.dataset["resizeEpoch"];
     };
-    // Scroll events from the final width write precede rAF, which may be suspended.
-    this.resizeCleanupFrame = requestAnimationFrame(clear);
-    this.resizeCleanupTimer = window.setTimeout(clear, RESIZE_CLEANUP_FALLBACK_MS);
+    // Layout can deliver editor scroll events after the first frame.
+    // Keep input gating through the existing bounded settle window.
+    this.resizeCleanupTimer = window.setTimeout(clear, RESIZE_SCROLL_SETTLE_MS);
   };
 
   private cancelResizeCleanup(): void {
-    if (this.resizeCleanupFrame !== null) cancelAnimationFrame(this.resizeCleanupFrame);
     if (this.resizeCleanupTimer !== null) window.clearTimeout(this.resizeCleanupTimer);
-    this.resizeCleanupFrame = null;
     this.resizeCleanupTimer = null;
   }
 
