@@ -33,6 +33,7 @@ export const viewsFeature: FeatureRegistration = {
       focusEditor: () => {
         context.editor.contentDOM?.focus({ preventScroll: true });
       },
+      getEditorState: () => context.editor.state,
       isEditorFocused: () => context.editor.hasFocus === true,
       ...nativeOptions,
       preview: context.preview,
@@ -50,6 +51,7 @@ export const viewsFeature: FeatureRegistration = {
       focusMode();
     }, true);
     return {
+      documentActivated: () => controller.editorDocumentActivated(),
       commands: {
         "view.split": () => controller.setMode("split"),
         "view.editor": () => controller.setMode("editor"),

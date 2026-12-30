@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { EditorState } from "@codemirror/state";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ViewController } from "../../src/renderer/features/views/viewController";
@@ -242,6 +243,49 @@ describe("view controller", () => {
 
     expect(editorScroll.scrollTop).toBe(121);
   });
+
+  it.each(["layout", "wheel", "selection", "document", "tab", "away-from-limit"] as const)(
+    "AC-R2-01: restores only the temporarily clamped editor position (%s)",
+    (change) => {
+      const { divider, workspace } = fixture();
+      const editorScroll = document.createElement("div");
+      const frames: FrameRequestCallback[] = [];
+      vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => frames.push(callback));
+      let scrollTop = 30_921;
+      let editorHeight = 31_636;
+      let state = EditorState.create({ doc: "first line\nsecond line" });
+      const maxTop = () => (workspace.dataset["viewMode"] === "editor" ? editorHeight : 31_636) - 714;
+      Object.defineProperties(editorScroll, {
+        clientHeight: { value: 714 },
+        scrollHeight: { get: () => maxTop() + 714 },
+        scrollTop: {
+          get: () => Math.min(scrollTop, maxTop()),
+          set: (top: number) => { scrollTop = Math.min(top, maxTop()); },
+        },
+      });
+      const controller = new ViewController({
+        divider, editorScroll, workspace, getEditorState: () => state,
+      });
+
+      controller.setMode("editor");
+      frames.at(-1)?.(0);
+      editorHeight = 31_400;
+      frames.at(-1)?.(16);
+      expect(editorScroll.scrollTop).toBe(30_686);
+
+      if (change === "wheel") editorScroll.dispatchEvent(new WheelEvent("wheel", { deltaY: 120 }));
+      if (change === "selection") state = state.update({ selection: { anchor: 2 } }).state;
+      if (change === "document") state = state.update({ changes: { from: 0, insert: "new" } }).state;
+      if (change === "tab") controller.editorDocumentActivated();
+      if (change === "away-from-limit") editorScroll.scrollTop = 30_000;
+      controller.setMode("preview");
+      controller.setMode("split");
+
+      expect(editorScroll.scrollTop).toBe(
+        change === "layout" ? 30_921 : change === "away-from-limit" ? 30_000 : 30_686,
+      );
+    },
+  );
 
   it("AC-R2-01: discards a stale second-frame scroll restoration", () => {
     const { divider, workspace } = fixture();
