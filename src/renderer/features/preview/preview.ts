@@ -635,7 +635,7 @@ export function wireRenderWorker(
   renderWorker: RenderWorkerEvents,
   wiring: RenderWorkerWiring,
 ): PreviewDocuments {
-  const previews = new PreviewDocuments(wiring.preview);
+  const previews = new PreviewDocuments(wiring.preview, cancelPendingComplete);
   const now = wiring.now ?? (() => performance.now());
   // Patch results are ordered deltas, so a result is stale only once a newer
   // version has actually been shown; comparing against the live editor version
@@ -649,17 +649,18 @@ export function wireRenderWorker(
     frame: number;
     timer: number;
   } | null = null;
-  let pendingComplete: { docId: string; frame: number; timer: number } | null = null;
+  const pendingCompletions = new Map<string, { frame: number; timer: number }>();
   const queuedResponses: RenderResponse[] = [];
   let queuedResponseTimer = 0;
 
-  function cancelPendingComplete(): void {
-    if (pendingComplete === null) {
+  function cancelPendingComplete(docId: string): void {
+    const completion = pendingCompletions.get(docId);
+    if (completion === undefined) {
       return;
     }
-    cancelAnimationFrame(pendingComplete.frame);
-    window.clearTimeout(pendingComplete.timer);
-    pendingComplete = null;
+    pendingCompletions.delete(docId);
+    cancelAnimationFrame(completion.frame);
+    window.clearTimeout(completion.timer);
   }
 
   wiring.preview.addEventListener("scroll", () => {
@@ -744,11 +745,10 @@ export function wireRenderWorker(
       display,
     );
     performance.mark("preview-apply-end");
+    if (applied.accepted) {
+      cancelPendingComplete(response.docId);
+    }
     if (applied.accepted && response.ok) {
-      if (pendingComplete !== null &&
-        (display || pendingComplete.docId === response.docId)) {
-        cancelPendingComplete();
-      }
       documentPreview.version = response.version;
       if (display) {
         previews.display(documentPreview);
@@ -763,33 +763,30 @@ export function wireRenderWorker(
         const completedDocId = response.docId;
         const completedEpoch = response.epoch;
         const completedVersion = response.version;
-        const completion = { docId: completedDocId, frame: 0, timer: 0 };
-        pendingComplete = completion;
+        const completion = { frame: 0, timer: 0 };
+        pendingCompletions.set(completedDocId, completion);
         // Let Blink commit layout and content-visibility locks across two
         // frames for the final flushed sections before signaling renderComplete.
         completion.frame = requestAnimationFrame(() => {
-          if (pendingComplete !== completion) {
+          if (pendingCompletions.get(completedDocId) !== completion) {
             return;
           }
           completion.frame = requestAnimationFrame(() => {
-            if (pendingComplete !== completion) {
+            if (pendingCompletions.get(completedDocId) !== completion) {
               return;
             }
             completion.frame = 0;
             completion.timer = window.setTimeout(() => {
-              if (pendingComplete !== completion) {
+              if (pendingCompletions.get(completedDocId) !== completion) {
                 return;
               }
-              pendingComplete = null;
+              pendingCompletions.delete(completedDocId);
               if (completedPreview.epoch !== completedEpoch ||
                 completedPreview.version !== completedVersion) {
                 return;
               }
               completedPreview.container.dataset["renderComplete"] = "true";
-              if (shown !== null &&
-                shown.docId === completedDocId &&
-                shown.epoch === completedEpoch &&
-                shown.version === completedVersion) {
+              if (completedPreview.container.parentNode === wiring.preview) {
                 previews.display(completedPreview);
               }
             }, 0);

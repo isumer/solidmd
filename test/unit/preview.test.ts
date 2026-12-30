@@ -504,6 +504,58 @@ describe("preview render flow", () => {
     vi.unstubAllGlobals();
   });
 
+  it("AC-R4-01: a response for another tab preserves deferred preview completion", () => {
+    vi.useFakeTimers();
+    const frames = new Map<number, FrameRequestCallback>();
+    let nextFrame = 0;
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      frames.set(++nextFrame, callback);
+      return nextFrame;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (frame: number) => frames.delete(frame));
+    const runFrame = (time: number): void => {
+      const callbacks = [...frames.values()];
+      frames.clear();
+      callbacks.forEach((callback) => callback(time));
+    };
+    const version = { docId: "alpha", epoch: 1, version: 1 };
+    const { worker, preview, documents } = wiring({ version });
+    const alpha = documents.getOrCreate("alpha", 1);
+    const block = document.createElement("div");
+    for (let index = 0; index < 3_001; index += 1) {
+      alpha.elements.set(String(index), block);
+    }
+
+    try {
+      send(worker, {
+        id: 1, ...version, ok: true, mode: "append", fillToken: 1, complete: true,
+        blocks: [{ id: "alpha-tail", startLine: 0, endLine: 1, html: "<p>alpha</p>" }],
+      });
+      expect(preview.dataset["renderComplete"]).toBe("false");
+
+      version.docId = "beta";
+      send(worker, {
+        id: 2, ...version, ok: true, mode: "replace", complete: true,
+        blocks: [{ id: "beta-first", startLine: 0, endLine: 1, html: "<p>beta</p>" }],
+      });
+      runFrame(16);
+      expect(alpha.container.dataset["renderComplete"]).toBe("false");
+      runFrame(32);
+      vi.runOnlyPendingTimers();
+      expect(preview.textContent).toBe("beta");
+
+      version.docId = "alpha";
+      const messagesBeforeReturn = vi.mocked(worker.postMessage).mock.calls.length;
+      expect(documents.show(version)).toBe(true);
+      expect(preview.firstChild).toBe(alpha.container);
+      expect(preview.dataset["renderComplete"]).toBe("true");
+      expect(worker.postMessage).toHaveBeenCalledTimes(messagesBeforeReturn);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("AC-PERF-09: keeps an eight-block fill batch off the frame-paced path", () => {
     vi.useFakeTimers();
     const frames: FrameRequestCallback[] = [];

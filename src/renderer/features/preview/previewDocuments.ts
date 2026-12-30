@@ -103,12 +103,18 @@ function createDocumentPreview(epoch: number): DocumentPreview {
 export class PreviewDocuments {
   private readonly previews = new Map<string, DocumentPreview>();
 
-  constructor(private readonly host: HTMLElement) {}
+  constructor(
+    private readonly host: HTMLElement,
+    private readonly onDiscard?: (docId: string) => void,
+  ) {}
 
   getOrCreate(docId: string, epoch: number): DocumentPreview {
     const current = this.previews.get(docId);
     if (current?.epoch === epoch) {
       return current;
+    }
+    if (current !== undefined) {
+      this.onDiscard?.(docId);
     }
     const created = createDocumentPreview(epoch);
     this.previews.set(docId, created);
@@ -135,9 +141,13 @@ export class PreviewDocuments {
       this.host.replaceChildren();
     }
     this.previews.delete(docId);
+    this.onDiscard?.(docId);
   }
 
   reset(): void {
+    for (const docId of this.previews.keys()) {
+      this.onDiscard?.(docId);
+    }
     this.previews.clear();
     this.host.replaceChildren();
   }
