@@ -124,10 +124,29 @@ test("AC-R4-11: a clone updates in the same frame and keeps its cursor and scrol
     await cloneAlpha(page);
     await editor(page, 2).click();
     await page.keyboard.press(DOCUMENT_END);
-    await scroller(page, 2).evaluate((element) => { element.scrollTop = 200; });
-    const otherScroll = await scroller(page, 2).evaluate((element) => element.scrollTop);
+    await expect.poll(() => editor(page, 2).evaluate((content) => {
+      const line = Array.from(content.querySelectorAll<HTMLElement>(".cm-line")).find((item) => item.textContent?.includes("alpha bullet item five"));
+      const scroll = content.closest<HTMLElement>(".cm-scroller");
+      if (!line || !scroll || !line.textContent?.includes("alpha bullet item five")) return false;
+      const lineRect = line.getBoundingClientRect();
+      const scrollRect = scroll.getBoundingClientRect();
+      return lineRect.top >= scrollRect.top && lineRect.bottom <= scrollRect.bottom;
+    })).toBe(true);
+    await scroller(page, 2).evaluate((element) => {
+      element.scrollTop = 0;
+    });
     await editor(page, 1).click();
     await page.keyboard.press(DOCUMENT_START);
+    await expect(editor(page, 1).locator(".cm-line").first()).toHaveText("# Alpha");
+    await expect(editor(page, 1).locator(".cm-line").first()).toBeInViewport();
+    await expect.poll(() => editor(page, 2).evaluate((content) => {
+      const line = content.querySelector(".cm-line");
+      const scroll = content.closest(".cm-scroller");
+      if (line === null || scroll === null || line.textContent !== "# Alpha") return false;
+      const lineRect = line.getBoundingClientRect();
+      const scrollRect = scroll.getBoundingClientRect();
+      return lineRect.top >= scrollRect.top && lineRect.bottom <= scrollRect.bottom;
+    })).toBe(true);
     await page.evaluate(() => {
       const source = document.querySelector("#editor .cm-content");
       const peer = document.querySelector("#editor-two .cm-content");
@@ -136,19 +155,29 @@ test("AC-R4-11: a clone updates in the same frame and keeps its cursor and scrol
         let nextFrame = false;
         requestAnimationFrame(() => { nextFrame = true; });
         const observer = new MutationObserver(() => {
-          if (peer?.textContent?.includes("X# Alpha")) {
-            (window as unknown as { __cloneFrame?: number }).__cloneFrame = nextFrame ? 1 : 0;
-            observer.disconnect();
-          }
+          const line = peer?.querySelector<HTMLElement>(".cm-line");
+          const scroll = peer?.closest<HTMLElement>(".cm-scroller");
+          if (line?.textContent !== "V# Alpha" || scroll === null || scroll === undefined ||
+            !line.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return;
+          const lineRect = line.getBoundingClientRect();
+          const scrollRect = scroll.getBoundingClientRect();
+          if (lineRect.top < scrollRect.top || lineRect.bottom > scrollRect.bottom ||
+            lineRect.left < scrollRect.left || lineRect.right > scrollRect.right) return;
+          (window as unknown as { __cloneFrame?: number }).__cloneFrame = nextFrame ? 1 : 0;
+          observer.disconnect();
         });
         if (peer) observer.observe(peer, { characterData: true, childList: true, subtree: true });
       }, { once: true });
     });
-
-    await page.keyboard.type("X");
-
+    await page.keyboard.type("V");
     expect(await page.evaluate(() =>
       (window as unknown as { __cloneFrame?: number }).__cloneFrame)).toBe(0);
+
+    await scroller(page, 2).evaluate((element) => { element.scrollTop = 200; });
+    const otherScroll = await scroller(page, 2).evaluate((element) => element.scrollTop);
+    await page.keyboard.press(DOCUMENT_START);
+    await page.keyboard.type("X");
+    await expect(editor(page, 1)).toContainText("XV# Alpha");
     const scrollAfterEdit = await scroller(page, 2).evaluate((element) => element.scrollTop);
     expect(scrollAfterEdit).toBeGreaterThan(100);
     expect(scrollAfterEdit).not.toBe(
