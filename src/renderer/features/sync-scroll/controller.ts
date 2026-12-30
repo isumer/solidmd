@@ -1,4 +1,5 @@
 import type {} from "../../core/resizeTrace";
+import { visiblePreviewBlock } from "../../core/visiblePreviewBlock";
 import {
   previewTopForLine,
   sourceLineForPreviewTop,
@@ -38,6 +39,7 @@ export class SyncScrollController {
   private refreshFrame = false;
   private editorWriteTop: number | null = null;
   private editorTargetLine: number | null = null;
+  private previewWriteAnchor: { block: Element; offset: number } | null = null;
   private previewWriteTop: number | null = null;
   private anchorTimer: ReturnType<typeof setTimeout> | null = null;
   private documentRoot: Element | null;
@@ -96,6 +98,7 @@ export class SyncScrollController {
     this.editorTargetLine = null;
     this.editorWriteTop = null;
     this.previewWriteTop = null;
+    this.previewWriteAnchor = null;
     localStorage.setItem(ENABLED_STORAGE_KEY, String(enabled));
   }
 
@@ -174,8 +177,19 @@ export class SyncScrollController {
         epoch, line, target, editorTop: this.options.editorScroll.scrollTop,
         previewTop: this.options.preview.scrollTop,
       });
-      this.options.preview.scrollTop = target;
-      this.previewWriteTop = this.options.preview.scrollTop;
+      const preview = this.options.preview;
+      const previousTop = preview.scrollTop;
+      preview.scrollTop = target;
+      this.previewWriteTop = preview.scrollTop;
+      this.previewWriteAnchor = null;
+      // The first scroll event can already include a native anchor correction.
+      if (this.previewCanDriveEditor && epoch === undefined && this.previewWriteTop !== previousTop) {
+        const viewportTop = preview.getBoundingClientRect().top;
+        const block = visiblePreviewBlock(preview, viewportTop, false);
+        if (block !== null) {
+          this.previewWriteAnchor = { block, offset: block.getBoundingClientRect().top - viewportTop };
+        }
+      }
     });
   };
 
@@ -201,7 +215,10 @@ export class SyncScrollController {
       });
     }
     const permit = this.recordResizeInput("preview", event);
-    if (event.type !== "pointermove" || permit) this.previewCanDriveEditor = true;
+    if (event.type !== "pointermove" || permit) {
+      this.previewWriteAnchor = null;
+      this.previewCanDriveEditor = true;
+    }
   };
 
   private recordResizeInput(pane: SyncPane, event: Event): boolean {
@@ -233,6 +250,19 @@ export class SyncScrollController {
     const top = this.options.preview.scrollTop;
     if (this.previewWriteTop !== null && Math.abs(top - this.previewWriteTop) <= 1) return;
     this.previewWriteTop = null;
+    if (this.previewWriteAnchor !== null) {
+      const preview = this.options.preview;
+      const viewportTop = preview.getBoundingClientRect().top;
+      const anchor = this.previewWriteAnchor;
+      // A native anchor correction changes scrollTop while leaving the visible block in place.
+      if (visiblePreviewBlock(preview, viewportTop, false) === anchor.block &&
+        Math.abs(anchor.block.getBoundingClientRect().top - viewportTop - anchor.offset) <= 0.5) {
+        this.previewWriteTop = top;
+        this.previewTargetTop = null;
+        return;
+      }
+      this.previewWriteAnchor = null;
+    }
     if (!this.enabled || !this.isActive() || !this.previewCanDriveEditor ||
       this.previewFrame || !this.hasAnchors()) {
       return;
@@ -432,6 +462,7 @@ export class SyncScrollController {
       this.lastPreviewLine = null;
       this.editorTargetLine = null;
       this.previewWriteTop = null;
+      this.previewWriteAnchor = null;
     }
     if (records.some((record) => record.removedNodes.length > 0)) {
       this.pages = this.pages.filter((page) => {

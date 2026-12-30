@@ -875,6 +875,88 @@ describe("sync scroll controller", () => {
     expect(state.layoutReads()).toBe(readsBeforeRefresh);
   });
 
+  it.each([
+    [-30, true], [30, true], [-30, false], [30, false],
+  ] as const)("keeps a native preview correction (%s px, separate echo: %s) out of editor sync", (delta, separate) => {
+    const state = setup();
+    vi.spyOn(state.root, "getBoundingClientRect").mockImplementation(() => rect(-state.preview.scrollTop, 1000));
+    state.setEditorLine(12);
+    state.editorScroll.dispatchEvent(new Event("scroll"));
+    state.flush();
+    const writtenTop = state.preview.scrollTop;
+    expect(writtenTop).toBeGreaterThan(0);
+    if (separate) state.preview.dispatchEvent(new Event("scroll"));
+
+    state.pages[0]!.height += delta;
+    state.preview.scrollTop = writtenTop + delta;
+    state.preview.dispatchEvent(new Event("scroll"));
+    state.flush();
+    expect(state.scrollEditorToLine).not.toHaveBeenCalled();
+
+    // An explicit move changes the visible offset and can drive the editor.
+    state.preview.scrollTop += 60;
+    state.preview.dispatchEvent(new Event("scroll"));
+    state.flush();
+    expect(state.scrollEditorToLine).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["wheel", () => new WheelEvent("wheel", { deltaY: 30 })],
+    ["keyboard", () => new KeyboardEvent("keydown", { key: "PageDown" })],
+    ["scrollbar", () => new MouseEvent("pointerdown", { buttons: 1 })],
+  ] as const)("keeps preview %s input eligible to drive the editor", (_type, input) => {
+    const state = setup();
+    vi.spyOn(state.root, "getBoundingClientRect").mockImplementation(() => rect(-state.preview.scrollTop, 1000));
+    state.setEditorLine(12);
+    state.editorScroll.dispatchEvent(new Event("scroll"));
+    state.flush();
+    state.preview.dispatchEvent(new Event("scroll"));
+    state.preview.dispatchEvent(input());
+
+    state.pages[0]!.height += 30;
+    state.preview.scrollTop += 30;
+    state.preview.dispatchEvent(new Event("scroll"));
+    state.flush();
+    expect(state.scrollEditorToLine).toHaveBeenCalledOnce();
+  });
+
+  it.each(["missing block", "changed document", "stale offset"] as const)(
+    "keeps preview scrolling eligible with a %s",
+    (condition) => {
+      const state = setup();
+      if (condition !== "missing block") {
+        vi.spyOn(state.root, "getBoundingClientRect").mockImplementation(() => rect(-state.preview.scrollTop, 1000));
+      }
+      state.setEditorLine(12);
+      state.editorScroll.dispatchEvent(new Event("scroll"));
+      state.flush();
+      if (condition === "changed document") state.root.replaceWith(state.root.cloneNode(true));
+      state.preview.scrollTop += 30;
+      state.preview.dispatchEvent(new Event("scroll"));
+      state.flush();
+      expect(state.scrollEditorToLine).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("bounds anchor capture to a binary search in the document hierarchy", async () => {
+    const state = setup([]);
+    for (let index = 0; index < 64; index += 1) {
+      state.addPage({ line: index * 20 + 1, height: 100 }, 20);
+    }
+    Object.defineProperty(state.preview, "scrollHeight", { value: 6400 });
+    vi.spyOn(state.root, "getBoundingClientRect").mockImplementation(() => rect(-state.preview.scrollTop, 6400));
+    await Promise.resolve();
+    state.flush();
+    const pageReads = state.pageRects();
+    const blockReads = state.blockRects();
+    state.setEditorLine(640);
+    state.editorScroll.dispatchEvent(new Event("scroll"));
+    state.flush();
+    expect(state.pageRects() - pageReads).toBeGreaterThan(0);
+    expect(state.pageRects() - pageReads).toBeLessThanOrEqual(7);
+    expect(state.blockRects() - blockReads).toBeLessThanOrEqual(6);
+  });
+
   it("AC-R2-01: an editor interaction ignores a non-interactive preview scroll", () => {
     const state = setup();
     state.editorScroll.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));

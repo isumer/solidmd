@@ -27,12 +27,20 @@ export const viewsFeature: FeatureRegistration = {
           onFullScreenChange((message) => listener(message.fullScreen)),
       }
       : {};
+    const restoreMeasureKey = {};
     const controller = new ViewController({
+      afterEditorMeasure: (restore) => context.editor.requestMeasure({
+        key: restoreMeasureKey,
+        read: () => undefined,
+        // CodeMirror adjusts its scroll anchor after the measure write callbacks.
+        write: () => queueMicrotask(restore),
+      }),
       divider,
       editorScroll: context.editor.scrollDOM,
       focusEditor: () => {
         context.editor.contentDOM?.focus({ preventScroll: true });
       },
+      getEditorState: () => context.editor.state,
       isEditorFocused: () => context.editor.hasFocus === true,
       ...nativeOptions,
       preview: context.preview,
@@ -50,6 +58,7 @@ export const viewsFeature: FeatureRegistration = {
       focusMode();
     }, true);
     return {
+      documentActivated: () => controller.editorDocumentActivated(),
       commands: {
         "view.split": () => controller.setMode("split"),
         "view.editor": () => controller.setMode("editor"),

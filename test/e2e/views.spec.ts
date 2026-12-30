@@ -133,6 +133,41 @@ test("AC-R2-01: the View menu switches all pane modes", async () => {
   }
 });
 
+test("AC-R2-01: switching modes preserves a real editor-only wheel scroll", async () => {
+  const { application, page } = await launchEditor(largeFixturePath);
+  try {
+    const editor = page.getByTestId("editor");
+    const scroller = editor.locator(".cm-scroller");
+    const scrollTop = () => scroller.evaluate((element) => element.scrollTop);
+    await editor.locator(".cm-content").click();
+    await page.keyboard.press(DOCUMENT_END);
+    await expect(editor.locator(".cm-activeLine")).toBeInViewport();
+    await clickMenuItem(application, "view-editor");
+    await expect(page.getByTestId("preview")).toBeHidden();
+    await scroller.hover();
+    const before = await scrollTop();
+    await page.mouse.wheel(0, -1000);
+    await expect.poll(scrollTop).toBeLessThan(before - 500);
+    const after = await scrollTop();
+    await clickMenuItem(application, "view-preview");
+    await expect(editor).toBeHidden();
+    await page.keyboard.press(process.platform === "darwin" ? "Meta+1" : "Control+1");
+    await expect(editor).toBeVisible();
+    await expect.poll(scrollTop).toBe(after);
+    await scroller.hover();
+    await page.mouse.wheel(0, -700);
+    await expect.poll(scrollTop).toBeLessThan(after - 350);
+    const afterNewInput = await scrollTop();
+    await clickMenuItem(application, "view-preview");
+    await expect(editor).toBeHidden();
+    await clickMenuItem(application, "view-split");
+    await expect(editor).toBeVisible();
+    await expect.poll(scrollTop).toBe(afterNewInput);
+  } finally {
+    await closeEditor(application, page);
+  }
+});
+
 test("AC-R2-02: the divider persists and resets", async () => {
   const first = await launchEditor(fixturePath);
   let restarted: Awaited<ReturnType<typeof launchEditor>> | null = null;

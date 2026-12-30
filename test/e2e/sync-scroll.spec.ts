@@ -158,6 +158,7 @@ test("AC-R3-03: synchronized scrolling does not feed back", async () => {
     }));
     const stabilityStart = Date.now();
     let mismatch = false;
+    let firstFeedbackWrite: ReturnType<ReturnType<typeof startResizeTrace>["read"]>["entries"][number] | undefined;
     let firstChangedPoll: (typeof positions & { panel: string }) | undefined;
     try {
       await expect.poll(async () => {
@@ -177,13 +178,21 @@ test("AC-R3-03: synchronized scrolling does not feed back", async () => {
       }, { intervals: [100], timeout: 2_000 }).toEqual({ mismatch: false, stable: true });
     } finally {
       const scrollTrace = await trace.evaluate(({ read }) => read());
-      // The 100 ms stability poll cannot identify the first event. See scrollTrace for event timing.
-      const diagnostic = JSON.stringify({ firstPositivePoll, positions, firstChangedPoll, scrollTrace });
+      const firstSyncWrite = scrollTrace.entries.findIndex(([event]) => event === "editor-to-preview-write");
+      if (firstSyncWrite !== -1) {
+        firstFeedbackWrite = scrollTrace.entries.slice(firstSyncWrite + 1).find(([event, , detail]) =>
+          event === "preview-to-editor-write" && typeof detail === "object" && detail.target !== detail.editorTop);
+      }
+      // A position poll can start after the first feedback write.
+      const diagnostic = JSON.stringify({
+        firstPositivePoll, positions, firstChangedPoll, firstFeedbackWrite, scrollTrace,
+      });
       console.log("R3-03 diagnostic", diagnostic);
       await test.info().attach("sync-scroll-stability", {
         body: diagnostic, contentType: "application/json",
       });
     }
+    expect(firstFeedbackWrite, "preview wrote back to the editor after the first sync write").toBeUndefined();
   } finally {
     try {
       await trace?.evaluate(({ stop }) => stop());
