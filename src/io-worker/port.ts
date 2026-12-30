@@ -1,3 +1,4 @@
+import { traceWorkspaceWatch } from "./services/workspaceWatchTrace";
 import {
   ioMessageOperation,
   ioRequestId,
@@ -170,6 +171,8 @@ export class IoPortRegistry {
   }
 
   private sendWorkspaceChange(windowId: number, change: WorkspaceChangeMessage): void {
-    this.ports.get(windowId)?.postMessage({ op: "workspaceChange", change });
+    const port = this.ports.get(windowId);
+    traceWorkspaceWatch(port ? "worker-send" : "worker-no-port", change.kind, change.path);
+    port?.postMessage({ op: "workspaceChange", change });
   }
 }

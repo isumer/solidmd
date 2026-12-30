@@ -226,8 +226,30 @@ test("the workspace tree follows disk changes and preserves a dirty deleted file
   const dirtyPath = path.join(root, "dirty.md");
   await fs.writeFile(cleanPath, "# Clean\n");
   await fs.writeFile(dirtyPath, "# Dirty\n");
-  const { application, page } = await launchEditor();
+  const traceFlag = process.env["SOLIDMD_WORKSPACE_WATCH_TRACE"];
+  const trace = traceFlag === undefined ? process.platform === "darwin" : traceFlag === "1";
+  const { application, page } = await launchEditor(undefined, {
+    environment: { SOLIDMD_WORKSPACE_WATCH_TRACE: trace ? "1" : "0" },
+  });
+  const workerOutput: string[] = [];
+  const stderr = application.process().stderr;
+  const collectWorker = (chunk: Buffer): void => {
+    if (workerOutput.length < 64) workerOutput.push(chunk.toString().slice(0, 2_048));
+  };
   try {
+    if (trace) {
+      stderr?.on("data", collectWorker);
+      await page.evaluate(() => {
+        const events: { kind: string; fixture: string }[] = [];
+        const stop = window.api.onWorkspaceChange(({ kind, path }) => {
+          if (events.length === 48) return;
+          const fixture = ["created.md", "dirty.md", "another.md", "clean.md"].includes(path)
+            ? path : "other";
+          events.push({ kind, fixture });
+        });
+        Object.assign(window, { readWorkspaceWatchTrace: () => { stop(); return events; } });
+      });
+    }
     await openWorkspace(application, page, root);
     await fs.writeFile(path.join(root, "created.md"), "# Created\n");
     await expect(page.getByRole("button", { name: "created.md" })).toBeVisible({ timeout: 1_000 });
@@ -252,6 +274,16 @@ test("the workspace tree follows disk changes and preserves a dirty deleted file
     await expect(page.getByTestId("tab")).toHaveCount(1, { timeout: 1_000 });
     await expect(page.getByTestId("tab-dirty")).toBeVisible();
   } finally {
+    if (trace) {
+      stderr?.off("data", collectWorker);
+      const worker = workerOutput.join("").split("\n")
+        .filter((line) => line.startsWith("[workspace-watch] "));
+      console.log("Workspace watch worker:", worker.join("\n"));
+      const renderer = await page.evaluate(() =>
+        (window as Window & { readWorkspaceWatchTrace?: () => unknown })
+          .readWorkspaceWatchTrace?.()).catch(() => undefined);
+      console.log("Workspace watch renderer:", JSON.stringify(renderer));
+    }
     await closeEditor(application, page);
     await fs.rm(root, { recursive: true, force: true });
   }

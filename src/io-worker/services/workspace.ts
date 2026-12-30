@@ -6,6 +6,8 @@ import type { WorkspaceChangeMessage, WorkspaceEntry } from "../../shared/ipc/wo
 import { checkWorkspacePath } from "../../shared/workspace/workspacePath";
 import type { IoGrantTable } from "../grants";
 
+import { traceWorkspaceWatch } from "./workspaceWatchTrace";
+
 type ChangeSink = (windowId: number, change: WorkspaceChangeMessage) => void;
 type LinkFile = (source: string, target: string) => Promise<void>;
 type UnlinkFile = (filePath: string) => Promise<void>;
@@ -201,15 +203,19 @@ export class IoWorkspaceService {
     if (this.watchers.has(key)) return;
     try {
       const watcher = watch(root, { encoding: "utf8", recursive: true }, (event, file) => {
+        traceWorkspaceWatch("raw", event, file ?? undefined);
         if (typeof file === "string") void this.inspectChange(windowId, grant, root, event, file);
       });
       watcher.on("error", () => {
+        traceWorkspaceWatch("watch-error");
         watcher.close();
         this.watchers.delete(key);
         if (allowRetry) queueMicrotask(() => this.retryWatch(windowId, grant, root));
       });
       this.watchers.set(key, watcher);
+      traceWorkspaceWatch("watch-registered");
     } catch {
+      traceWorkspaceWatch("watch-registration-error");
       this.watchers.delete(key);
       if (allowRetry) queueMicrotask(() => this.retryWatch(windowId, grant, root));
     }
