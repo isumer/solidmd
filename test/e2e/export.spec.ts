@@ -15,7 +15,13 @@ import {
   stubSaveDialog,
 } from "./helpers";
 
-import { finishPdfExport, runPdfExportSteps, stopPdfTestProcess } from "./pdfExportSteps";
+import {
+  finishPdfExport, installPdfWindowObserver, readPdfWindowState, runPdfExportSteps, stopPdfTestProcess,
+  type PdfWindowState,
+} from "./pdfExportSteps";
+import {
+  installKeystrokePaintProbe, measureKeystroke, percentile95, readPdfKeyTimeline, reportLatency, type KeystrokeSample,
+} from "./pdfKeystrokeProbe";
 
 const pdfTimingTest = test.extend<{ registerPdfCleanup: (cleanup: () => Promise<void>) => void }>({
   registerPdfCleanup: async ({}, use) => {
@@ -33,63 +39,8 @@ const WARMUP_SAMPLES = 5;
 const CONTROLLED_STALL_SAMPLES = 5;
 const CONTROLLED_STALL_MS = 22;
 
-interface KeystrokeSample {
-  readonly domMs: number;
-  readonly paintMs: number;
-}
-
-interface PdfWindowState {
-  created: number;
-  active: number;
-  closed: number;
-}
-
-function percentile95(values: readonly number[]): number {
-  const sorted = [...values].sort((left, right) => left - right);
-  return sorted[Math.ceil(sorted.length * 0.95) - 1] ?? 0;
-}
-
-function reportLatency(paintValues: readonly number[], domValues: readonly number[]): void {
-  console.log(
-    `AC-R6-05 keystroke-to-paint: n=${String(paintValues.length)} ` +
-    `p95=${percentile95(paintValues).toFixed(1)} ms ` +
-    `distribution=[${paintValues.map((value) => value.toFixed(1)).join(", ")}]`,
-  );
-  console.log(
-    `AC-R6-05 keystroke-to-dom: n=${String(domValues.length)} ` +
-    `p95=${percentile95(domValues).toFixed(1)} ms ` +
-    `distribution=[${domValues.map((value) => value.toFixed(1)).join(", ")}]`,
-  );
-}
-
 async function readStatusText(page: Page): Promise<string> {
   return (await page.getByTestId("status").textContent())?.trim() ?? "";
-}
-
-async function installPdfWindowObserver(application: ElectronApplication): Promise<void> {
-  await application.evaluate(({ app }) => {
-    const state: PdfWindowState = { created: 0, active: 0, closed: 0 };
-    (globalThis as unknown as { __pdfWindowState?: PdfWindowState }).__pdfWindowState = state;
-    app.on("browser-window-created", (_event, win) => {
-      const createdAt = performance.now();
-      state.created += 1;
-      state.active += 1;
-      win.once("closed", () => {
-        state.active -= 1;
-        state.closed += 1;
-        console.log("AC-R6-05 PDF window lifetime ms:", performance.now() - createdAt);
-      });
-    });
-  });
-}
-
-async function readPdfWindowState(application: ElectronApplication): Promise<PdfWindowState> {
-  return application.evaluate(() => {
-    const state = (globalThis as unknown as { __pdfWindowState?: PdfWindowState }).__pdfWindowState;
-    return state === undefined
-      ? { created: 0, active: 0, closed: 0 }
-      : { created: state.created, active: state.active, closed: state.closed };
-  });
 }
 
 async function readExportInFlight(
@@ -105,97 +56,6 @@ async function readExportInFlight(
   return { pdfWindow, pdfExists, statusText };
 }
 
-async function installKeystrokePaintProbe(page: Page): Promise<void> {
-  await page.evaluate(() => {
-    const content = document.querySelector<HTMLElement>("[data-testid=editor] .cm-content");
-    if (!content) {
-      throw new Error("The editor content is missing");
-    }
-    let targetPrefix = "";
-    let startedAt = 0;
-    let pendingResult: KeystrokeSample | null = null;
-    let pendingResolve: ((value: KeystrokeSample) => void) | null = null;
-    const finish = (result: KeystrokeSample): void => {
-      if (pendingResolve !== null) {
-        const resolve = pendingResolve;
-        pendingResolve = null;
-        resolve(result);
-      } else {
-        pendingResult = result;
-      }
-    };
-    const check = (): void => {
-      if (targetPrefix === "") return;
-      const firstLine = content.querySelector(".cm-line")?.textContent ?? "";
-      if (!firstLine.startsWith(targetPrefix)) return;
-      targetPrefix = "";
-      const domMs = startedAt > 0 ? performance.now() - startedAt : -1;
-      requestAnimationFrame(() => {
-        const paintMs = startedAt > 0 ? performance.now() - startedAt : -1;
-        finish({ domMs, paintMs });
-      });
-    };
-    document.addEventListener("keydown", (event) => {
-      if (targetPrefix !== "" && event.key.length === 1 && startedAt === 0) {
-        startedAt = performance.now();
-      }
-    }, true);
-    new MutationObserver(check).observe(content, {
-      characterData: true,
-      childList: true,
-      subtree: true,
-    });
-    (window as unknown as {
-      __keystrokePaintProbe?: {
-        arm: (prefix: string) => void;
-        wait: () => Promise<KeystrokeSample>;
-      };
-    }).__keystrokePaintProbe = {
-      arm(prefix: string) {
-        targetPrefix = prefix;
-        startedAt = 0;
-        pendingResult = null;
-        pendingResolve = null;
-      },
-      wait() {
-        if (pendingResult !== null) {
-          const result = pendingResult;
-          pendingResult = null;
-          return Promise.resolve(result);
-        }
-        check();
-        if (pendingResult !== null) {
-          const result = pendingResult;
-          pendingResult = null;
-          return Promise.resolve(result);
-        }
-        return new Promise<KeystrokeSample>((resolve) => {
-          pendingResolve = resolve;
-        });
-      },
-    };
-  });
-}
-
-async function measureKeystroke(
-  page: Page,
-  expectedPrefix: string,
-  ch: string,
-): Promise<KeystrokeSample> {
-  await page.evaluate((prefix) => {
-    (window as unknown as {
-      __keystrokePaintProbe?: { arm: (nextPrefix: string) => void };
-    }).__keystrokePaintProbe?.arm(prefix);
-  }, expectedPrefix);
-  await page.keyboard.type(ch);
-  return page.evaluate(() => {
-    const probe = (window as unknown as {
-      __keystrokePaintProbe?: { wait: () => Promise<KeystrokeSample> };
-    }).__keystrokePaintProbe;
-    if (!probe) throw new Error("The keystroke paint probe is missing");
-    return probe.wait();
-  });
-}
 
 test("HTML export writes the rendered preview with inline light CSS", {
   tag: ["@AC-R6-01", "@AC-R6-02"],
@@ -304,6 +164,10 @@ pdfTimingTest("a 500 KB PDF export keeps keystroke-to-paint latency below one fr
   });
   editor = await launchEditor(sourcePath);
   const { application, page } = editor;
+  const traceFlag = process.env["SOLIDMD_PDF_KEY_PHASES"];
+  const trace = traceFlag === undefined ? process.platform === "darwin" : traceFlag === "1";
+  const phases: KeystrokeSample[] = [];
+  let probeInstalled = false;
   application.on("console", (message) => {
     if (message.text().startsWith("AC-R6-05 PDF window lifetime ms:")) console.log(message.text());
   });
@@ -330,7 +194,8 @@ pdfTimingTest("a 500 KB PDF export keeps keystroke-to-paint latency below one fr
     });
     console.log("AC-R6-05 preview:", { previewPollMs, readyToReadMs });
     await installPdfWindowObserver(application);
-    await installKeystrokePaintProbe(page);
+    await installKeystrokePaintProbe(page, trace);
+    probeInstalled = true;
     await stubSaveDialog(application, exportPath);
     await clickMenuItem(application, "file-export-pdf");
     exportRequested = true;
@@ -374,6 +239,7 @@ pdfTimingTest("a 500 KB PDF export keeps keystroke-to-paint latency below one fr
       expect(sample.paintMs).toBeGreaterThan(0);
       domSamples.push(sample.domMs);
       paintSamples.push(sample.paintMs);
+      if (trace) phases.push(sample);
     }
 
     const afterState = await readExportInFlight(application, page, exportPath);
@@ -385,6 +251,10 @@ pdfTimingTest("a 500 KB PDF export keeps keystroke-to-paint latency below one fr
     expect(paintSamples).toHaveLength(KEYSTROKE_SAMPLES);
     // Record the latency failure before waiting for print or editor close.
     expect.soft(percentile95(paintSamples)).toBeLessThan(16);
+  }, async () => {
+    if (!trace || !probeInstalled) return;
+    const timeline = await readPdfKeyTimeline(page);
+    console.log("AC-R6-05 phase data", JSON.stringify({ phases, timeline }));
   }, async () => {
     if (!exportRequested) return;
     await expect.poll(async () => {
