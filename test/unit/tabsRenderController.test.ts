@@ -338,4 +338,38 @@ describe("render controller", () => {
     expect(first?.terminate).toHaveBeenCalledOnce();
     expect(workers).toHaveLength(2);
   });
+
+  it("AC-SEC-16: forwards fragment asset rewriting when configured", async () => {
+    const { RenderController } = await import("../../src/renderer/tabs/renderController");
+    const documentRecord = item();
+    const preview = document.createElement("div");
+    document.body.replaceChildren(preview);
+    const rewriteFragment = vi.fn((fragment: DocumentFragment) => {
+      fragment.querySelector("img")?.setAttribute("src", "doc-asset://1/grant/pic.png");
+    });
+    const instance = new RenderController({
+      current: () => documentRecord,
+      preview,
+      restartMessage: "restarted",
+      rewriteHtml: (html) => html,
+      rewriteFragment,
+      showError: vi.fn(),
+      showStatus: vi.fn(),
+      workerUrl: new URL("https://example.test/worker.js"),
+    });
+    instance.start();
+    workers[0]?.onmessage?.({ data: {
+      id: 1,
+      docId: "doc",
+      epoch: 1,
+      version: 1,
+      ok: true,
+      mode: "replace",
+      blocks: [{ id: "block", startLine: 0, endLine: 1, html: '<p><img src="pic.png"></p>' }],
+      complete: true,
+    } } as unknown as MessageEvent<RenderResponse>);
+
+    expect(rewriteFragment).toHaveBeenCalledOnce();
+    expect(preview.querySelector("img")?.getAttribute("src")).toBe("doc-asset://1/grant/pic.png");
+  });
 });

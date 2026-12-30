@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import { expect, test, type Page } from "@playwright/test";
 
 import { expectWithinBudget } from "./budget";
-import { correlateKeystroke, type ApplyStamp, type KeystrokeMeasure } from "./keystrokeCorrelation";
+import { correlateKeystroke, type ApplyStamp, type KeystrokeMeasure, type RenderStamp } from "./keystrokeCorrelation";
 import {
   installScrollProbe,
   isScrollProbeDone,
@@ -96,7 +96,20 @@ async function openPreview(
   );
 }
 
+interface PreviewApplySample {
+  start: number;
+  end: number;
+  id: number;
+  mode: string;
+  complete: boolean;
+  before: number;
+  received: number;
+  applied: number;
+  flush?: { chapters: number; milliseconds: number };
+}
+
 interface LongTaskProbe {
+  applies: PreviewApplySample[];
   longtasks: { start: number; duration: number }[];
   marks: { name: string; start: number }[];
   frames: LongAnimationFrame[];
@@ -288,8 +301,7 @@ async function installKeystrokeProbe(page: Page): Promise<void> {
     };
     (window as unknown as { __keystrokeProbe?: KeystrokeProbe }).__keystrokeProbe = probe;
     const instrumentedWorkers = new WeakSet<Worker>();
-    let applyStart: number | null = null;
-    let activeResponseId: number | undefined;
+    let applyStart: RenderStamp | undefined;
     const nativeMark = performance.mark;
     const nativeMeasure = performance.measure;
     const nativePostMessage = Worker.prototype.postMessage;
@@ -301,12 +313,15 @@ async function installKeystrokeProbe(page: Page): Promise<void> {
         options?: PerformanceMarkOptions,
       ): PerformanceMark {
         const mark = nativeMark.call(performance, name, options);
-        if (activeResponseId === undefined) return mark;
+        const detail: unknown = mark.detail;
+        const id = typeof detail === "object" && detail !== null && "id" in detail
+          ? detail.id : detail;
+        if (typeof id !== "number") return mark;
         if (name === "preview-apply-start") {
-          applyStart = mark.startTime;
-        } else if (name === "preview-apply-end" && applyStart !== null) {
-          probe.applies.push({ id: activeResponseId, start: applyStart, end: mark.startTime });
-          applyStart = null;
+          applyStart = { id, start: mark.startTime };
+        } else if (name === "preview-apply-end" && applyStart?.id === id) {
+          probe.applies.push({ ...applyStart, end: mark.startTime });
+          applyStart = undefined;
         }
         return mark;
       },
@@ -315,10 +330,11 @@ async function installKeystrokeProbe(page: Page): Promise<void> {
       configurable: true,
       value: function(...args: unknown[]): PerformanceMeasure {
         const measure = Reflect.apply(nativeMeasure, performance, args) as PerformanceMeasure;
-        // The keystroke apply and its latency measure run inside the render response handler.
-        if (measure.name === "preview-latency" && activeResponseId !== undefined) {
+        // An apply can run in a later task after the worker callback returns.
+        const id: unknown = measure.detail;
+        if (measure.name === "preview-latency" && typeof id === "number") {
           probe.measures.push({
-            id: activeResponseId, start: measure.startTime, duration: measure.duration,
+            id, start: measure.startTime, duration: measure.duration,
           });
         }
         return measure;
@@ -338,14 +354,8 @@ async function installKeystrokeProbe(page: Page): Promise<void> {
                 if (response !== null && typeof response === "object" &&
                   response.op !== "pong" && typeof response.id === "number") {
                   probe.responses.push({ id: response.id, start: performance.now() });
-                  activeResponseId = response.id;
                 }
-                try {
-                  handler.call(this, event);
-                } finally {
-                  activeResponseId = undefined;
-                  applyStart = null;
-                }
+                handler.call(this, event);
               };
             }
             instrumentedWorkers.add(this);
@@ -391,15 +401,38 @@ async function installKeystrokeProbe(page: Page): Promise<void> {
   });
 }
 
-function beginLongTaskProbe(): void {
-  const probe: LongTaskProbe = { longtasks: [], marks: [], frames: [] };
-  (window as unknown as { __longTaskProbe?: LongTaskProbe }).__longTaskProbe = probe;
+function beginLongTaskProbe(measurePreviewApply: boolean): void {
+  const probe: LongTaskProbe = { longtasks: [], marks: [], frames: [], applies: [] };
+  const scope = window as Window & {
+    __longTaskProbe?: LongTaskProbe;
+    measurePreviewApply?: boolean;
+  };
+  scope.__longTaskProbe = probe;
+  if (measurePreviewApply) scope.measurePreviewApply = true;
+  const isApplySample = (detail: unknown): detail is Omit<PreviewApplySample, "end"> => {
+    if (typeof detail !== "object" || detail === null) return false;
+    const { id, start, mode, complete, before, received, applied, flush } =
+      detail as Partial<Omit<PreviewApplySample, "end">>;
+    return typeof id === "number" && typeof start === "number" &&
+      typeof mode === "string" && typeof complete === "boolean" &&
+      typeof before === "number" && typeof received === "number" && typeof applied === "number" &&
+      (flush === undefined || (typeof flush === "object" && flush !== null &&
+        typeof flush.chapters === "number" && typeof flush.milliseconds === "number"));
+  };
+  let nextApply = 0;
   new PerformanceObserver((list) => {
     for (const entry of list.getEntries()) {
       if (entry.entryType === "longtask") {
         probe.longtasks.push({ start: entry.startTime, duration: entry.duration });
       } else if (entry.entryType === "mark") {
         probe.marks.push({ name: entry.name, start: entry.startTime });
+        if (measurePreviewApply && entry.name === "preview-apply-end") {
+          const detail: unknown = (entry as PerformanceMark).detail;
+          if (isApplySample(detail)) {
+            probe.applies[nextApply] = { ...detail, end: entry.startTime };
+            nextApply = (nextApply + 1) % 512;
+          }
+        }
       } else if (entry.entryType === "long-animation-frame") {
         const frame = entry as PerformanceEntry & LongAnimationFrame;
         probe.frames.push({
@@ -421,8 +454,48 @@ function beginLongTaskProbe(): void {
   }).observe({ entryTypes: ["longtask", "mark", "long-animation-frame"] });
 }
 
-async function startLongTaskProbe(page: Page): Promise<void> {
-  await page.evaluate(beginLongTaskProbe);
+async function startLongTaskProbe(page: Page, measurePreviewApply = false): Promise<void> {
+  await page.evaluate(beginLongTaskProbe, measurePreviewApply);
+}
+
+test("the long-task probe keeps structured apply samples when numeric IDs fill the mark stream", async () => {
+  const { application, page } = await launchEditor();
+  try {
+    await startLongTaskProbe(page, true);
+    const sample = {
+      start: 1, id: 42, mode: "append", complete: true, before: 12, received: 3, applied: 3,
+      flush: { chapters: 1, milliseconds: 2 },
+    };
+    await page.evaluate((detail) => {
+      performance.mark("preview-apply-end", { detail });
+      for (let id = 100; id < 613; id += 1) {
+        performance.mark("preview-apply-end", { detail: id });
+      }
+      performance.mark("apply-sample-test-complete");
+    }, sample);
+    await expect.poll(() => page.evaluate(() => {
+      const probe = (window as unknown as { __longTaskProbe: LongTaskProbe }).__longTaskProbe;
+      return probe.marks.some(({ name }) => name === "apply-sample-test-complete");
+    })).toBe(true);
+    const applies = await page.evaluate(() =>
+      (window as unknown as { __longTaskProbe: LongTaskProbe }).__longTaskProbe.applies);
+    expect(applies).toContainEqual({ ...sample, end: expect.any(Number) });
+    expect(applies.every(({ id }) => typeof id === "number")).toBe(true);
+  } finally {
+    await closeEditor(application, page);
+  }
+});
+
+function failingApplyDiagnostics(
+  tasks: readonly { start: number; duration: number }[],
+  applies: readonly PreviewApplySample[],
+): string {
+  if (tasks.length === 0) return "";
+  const overlaps = applies.filter(({ start, end }) =>
+    tasks.some((task) => start < task.start + task.duration && end > task.start)
+  );
+  overlaps.sort((left, right) => left.start - right.start);
+  return ` preview applies=${JSON.stringify(overlaps)}`;
 }
 
 function frameDiagnostics(
@@ -554,7 +627,7 @@ test("AC-PERF-10: opening a 20 MB document keeps every main-thread task under 10
   await expectWithinBudget("AC-PERF-10 open", async () => {
     const { application, page } = await launchEditor();
     try {
-      await startLongTaskProbe(page);
+      await startLongTaskProbe(page, true);
       await expect(page.getByTestId("editor").locator(".cm-content")).toBeVisible();
       await openLargeThroughMenu(application, page, large20);
       await expect(page.getByTestId("editor").locator(".cm-content")).toContainText(
@@ -574,6 +647,7 @@ test("AC-PERF-10: opening a 20 MB document keeps every main-thread task under 10
           longtasks: scope.__longTaskProbe?.longtasks ?? [],
           marks: scope.__longTaskProbe?.marks ?? [],
           frames: scope.__longTaskProbe?.frames ?? [],
+          applies: scope.__longTaskProbe?.applies ?? [],
           blocks: document.querySelectorAll("#preview .preview-block").length,
         };
       });
@@ -587,7 +661,10 @@ test("AC-PERF-10: opening a 20 MB document keeps every main-thread task under 10
       );
       console.log(`AC-PERF-10 open attribution: ${diagnostics}`);
       expect(probe.blocks).toBeGreaterThan(1);
-      return afterOpen.some((entry) => entry.duration >= 100) ? diagnostics : null;
+      const failures = afterOpen.filter((entry) => entry.duration >= 100);
+      return failures.length > 0
+        ? `${diagnostics}${failingApplyDiagnostics(failures, probe.applies)}`
+        : null;
     } finally {
       await rememberMacProcessTree(application.process().pid);
       await closeEditor(application, page);
@@ -836,10 +913,16 @@ test("keystroke diagnostic keeps apply timing after later fill marks", async () 
   try {
     await installKeystrokeProbe(page);
     const measured = await captureSingleKeystroke(page);
-    await page.evaluate(() => {
-      performance.mark("preview-apply-start");
-      performance.mark("preview-apply-end");
-    });
+    const unrelated = await page.evaluate((requestId) => {
+      const probe = (window as unknown as { __keystrokeProbe: KeystrokeProbe }).__keystrokeProbe;
+      const before = probe.applies.length;
+      performance.mark("preview-apply-start", { detail: requestId + 1 });
+      performance.mark("preview-apply-end", { detail: { id: requestId } });
+      const rejected = probe.applies.length === before;
+      performance.mark("preview-apply-end", { detail: { id: requestId + 1 } });
+      return { rejected, id: probe.applies.at(-1)?.id };
+    }, measured.id);
+    expect(unrelated).toEqual({ rejected: true, id: measured.id + 1 });
     const afterFill = await readKeystrokeTiming(page);
     expect(afterFill.applyStart).toBe(measured.applyStart);
     expect(afterFill.applyEnd).toBe(measured.applyEnd);

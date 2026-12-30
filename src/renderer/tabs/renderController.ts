@@ -31,6 +31,7 @@ export interface RenderControllerOptions {
   preview: HTMLElement;
   restartMessage: string;
   rewriteHtml(html: string): string;
+  rewriteFragment?(fragment: DocumentFragment): void;
   showError(message?: string): void;
   showStatus(message?: string): void;
   workerUrl: URL;
@@ -53,9 +54,9 @@ export class RenderController {
     this.proxy = this.createProxy();
     this.scheduler = new RenderScheduler((request) => this.render(request.id), {
       dispatchImmediately: true,
-      onApplied: (latency) => {
+      onApplied: (latency, id) => {
         const end = performance.now();
-        performance.measure("preview-latency", { start: end - latency, end });
+        performance.measure("preview-latency", { start: end - latency, end, detail: id });
       },
     });
     this.heartbeat = new WorkerHeartbeat({
@@ -82,6 +83,9 @@ export class RenderController {
       },
       onResync: (response) => this.resync(response),
       rewriteHtml: this.options.rewriteHtml,
+      ...(this.options.rewriteFragment !== undefined
+        ? { rewriteFragment: this.options.rewriteFragment }
+        : {}),
     });
     this.flushPendingMessages();
     this.heartbeat.start();

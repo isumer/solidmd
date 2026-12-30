@@ -224,6 +224,9 @@ export function shiftChunkDataLines(html: string, offset: number): string {
 // a changed reference definition can affect.
 export function referenceLabels(source: string): Set<string> {
   const labels = new Set<string>();
+  if (!source.includes("[")) {
+    return labels;
+  }
   for (const match of source.matchAll(/\[([^\[\]\n]{1,999})\]/g)) {
     // The pattern has exactly one capture group, so the label is always set.
     const label = normalizeLabel(match[1] as string);
