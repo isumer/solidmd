@@ -304,11 +304,21 @@ export class UpdateManager {
     if (target === null) {
       throw new Error("This build cannot install its own updates.");
     }
-    this.staged = await stageUpdate(
+    const staged = await stageUpdate(
       release,
       target,
       this.dependencies.fetchUpdate,
     );
+    const previous = this.staged;
+    this.staged = staged;
+    if (previous !== null) {
+      // Cleanup cannot invalidate the newly verified update.
+      await fs.rm(previous.filePath, { force: true }).catch(() => undefined);
+    }
+  }
+
+  cancelRestart(): void {
+    this.restart = false;
   }
 
   requestRestart(): void {

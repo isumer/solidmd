@@ -209,6 +209,7 @@ function createApplicationWindow(): void {
         const allow = await closeRequests.request(window.id);
         if (!allow) {
           applicationEvents.cancelQuit();
+          updateManager.cancelRestart();
         }
         return allow;
       },

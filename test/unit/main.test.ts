@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -284,6 +285,12 @@ const fileSystem = vi.hoisted(() => {
     unlink: vi.fn(async () => undefined),
   };
 });
+
+const spawnUpdate = vi.hoisted(() => vi.fn());
+vi.mock("node:child_process", async (importOriginal) => ({
+  ...await importOriginal<typeof import("node:child_process")>(),
+  spawn: spawnUpdate,
+}));
 
 vi.mock("electron", () => ({
   app: electron.app,
@@ -929,6 +936,51 @@ describe("main process", () => {
       );
       expect(electron.dialog.showMessageBox).toHaveBeenCalledTimes(2);
     });
+  });
+
+  it("installs without restarting on a normal quit after the update restart was cancelled", async () => {
+    electron.app.isPackaged = true;
+    process.env.APPIMAGE = path.join("/opt", "SolidMD.AppImage");
+    mockAppImageRelease(new TextEncoder().encode("appimage-v1.2.3"));
+    electron.dialog.showMessageBox.mockResolvedValue({ checkboxChecked: false, response: 0 });
+    const child = Object.assign(new EventEmitter(), { unref: vi.fn() });
+    spawnUpdate.mockImplementation(() => {
+      queueMicrotask(() => child.emit("spawn"));
+      return child;
+    });
+
+    try {
+      await withPlatform("linux", async () => {
+        await loadMain();
+        await readyApplication();
+        await invoke("file:open-requests-ready", {});
+        const window = electron.BrowserWindowMock.instances[0];
+        if (!window) throw new Error("missing application window");
+
+        clickHelpCheckUpdates();
+        await vi.waitFor(() => expect(electron.app.quit).toHaveBeenCalledOnce());
+        electron.emitApp("before-quit");
+        const rejected = { preventDefault: vi.fn() };
+        window.windowHandlers.get("close")?.(rejected);
+        await invoke("session:close-result", { allow: false, documents: [], id: 1 });
+        expect(rejected.preventDefault).toHaveBeenCalledOnce();
+        expect(window.close).not.toHaveBeenCalled();
+        expect(fileSystem.rename).not.toHaveBeenCalled();
+
+        electron.emitApp("before-quit");
+        window.windowHandlers.get("close")?.({ preventDefault: vi.fn() });
+        await invoke("session:close-result", { allow: true, documents: [], id: 2 });
+        await vi.waitFor(() => expect(window.close).toHaveBeenCalledOnce());
+        electron.emitApp("will-quit", { preventDefault: vi.fn() });
+        await vi.waitFor(() => expect(electron.app.exit).toHaveBeenCalledOnce());
+        expect(fileSystem.rename).toHaveBeenCalledWith(
+          expect.stringMatching(/\.solidmd-update-.*\.AppImage$/u), process.env.APPIMAGE,
+        );
+        expect(spawnUpdate).not.toHaveBeenCalled();
+      });
+    } finally {
+      spawnUpdate.mockReset();
+    }
   });
 
   it("AC-R9-09 AC-R9-11: reports uncertain AppImage durability on quit without restarting", async () => {

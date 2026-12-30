@@ -452,6 +452,45 @@ describe("self-update installation", () => {
     expect(event.preventDefault).toHaveBeenCalledOnce();
   });
 
+  it.each([true, false])("restages without leaking or losing the verified installer (success=%s)",
+    async (success) => {
+      const directory = await temporaryDirectory();
+      const filename = "SolidMD-Setup-1.2.3-x64.exe";
+      const previous = new TextEncoder().encode("previous installer");
+      const next = new TextEncoder().encode("replacement installer");
+      let download = updateFetch(filename, previous);
+      const dependencies = managerDependencies(
+        { destination: null, filename, kind: "installer", stageDirectory: directory },
+        (url) => download(url),
+      );
+      const manager = new UpdateManager(dependencies);
+      await manager.stage(release);
+      const [oldName] = await readdir(directory);
+      if (!oldName) throw new Error("No staged installer");
+      const oldPath = path.join(directory, oldName);
+
+      download = updateFetch(filename, next, success ? checksum(next) : checksum(previous));
+      if (success) await manager.stage(release);
+      else await expect(manager.stage(release)).rejects.toThrow("checksum does not match");
+
+      const files = await readdir(directory);
+      expect(files).toHaveLength(1);
+      const name = files[0];
+      if (!name) throw new Error("No installer to apply");
+      const selected = path.join(directory, name);
+      if (success) {
+        expect(name).not.toBe(oldName);
+        await expect(readFile(oldPath)).rejects.toMatchObject({ code: "ENOENT" });
+      } else {
+        expect(name).toBe(oldName);
+      }
+      expect(await readFile(selected)).toEqual(Buffer.from(success ? next : previous));
+      manager.handleQuit({ preventDefault: vi.fn() });
+      expect(dependencies.apply).toHaveBeenCalledWith(
+        { filePath: selected, kind: "installer", destination: null }, false,
+      );
+    });
+
   it("AC-R9-09: leaves unsupported builds and unstaged quits unchanged", async () => {
     const dependencies = managerDependencies(null, vi.fn());
     const manager = new UpdateManager(dependencies);
