@@ -31,6 +31,7 @@ export interface RenderControllerOptions {
   preview: HTMLElement;
   restartMessage: string;
   rewriteHtml(html: string): string;
+  rewriteFragment?(fragment: DocumentFragment): void;
   showError(message?: string): void;
   showStatus(message?: string): void;
   workerUrl: URL;
@@ -79,6 +80,9 @@ export class RenderController {
       },
       onResync: (response) => this.resync(response),
       rewriteHtml: this.options.rewriteHtml,
+      ...(this.options.rewriteFragment !== undefined
+        ? { rewriteFragment: this.options.rewriteFragment }
+        : {}),
     });
     this.heartbeat.start();
     this.scheduler.schedule();
