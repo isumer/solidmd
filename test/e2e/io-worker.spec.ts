@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { expect, test, type ElectronApplication, type Page } from "@playwright/test";
 
+import { expectWithinBudget } from "./budget";
 import {
   clickMenuItem,
   closeCrashedEditor,
@@ -254,24 +255,27 @@ test("an argv file is editable within the cold-start budget", {
   tag: "@AC-PERF-03",
   annotation: { type: "AC-PERF-03" },
 }, async () => {
-  const startedAt = performance.now();
-  const startedEpoch = Date.now();
-  const { application, page } = await launchEditor(fixturePath);
-  try {
-    const editor = page.getByTestId("editor").locator(".cm-content");
-    await expect(editor).toContainText("Sample document");
-    await editor.click();
-    await page.keyboard.press("Control+End");
-    await page.keyboard.type(" cold-start-ready");
-    await expect(editor).toContainText("cold-start-ready");
-    const elapsed = performance.now() - startedAt;
-    expect(elapsed).toBeLessThan(2_000);
+  test.setTimeout(60_000);
+  await expectWithinBudget("AC-PERF-03 cold start", async () => {
+    const startedAt = performance.now();
+    const startedEpoch = Date.now();
+    const { application, page } = await launchEditor(fixturePath);
+    try {
+      const editor = page.getByTestId("editor").locator(".cm-content");
+      await expect(editor).toContainText("Sample document");
+      await editor.click();
+      await page.keyboard.press("Control+End");
+      await page.keyboard.type(" cold-start-ready");
+      await expect(editor).toContainText("cold-start-ready");
+      const readyAfter = performance.now() - startedAt;
 
-    await expect.poll(() => page.evaluate(() =>
-      performance.getEntriesByName("first-edit-painted").length)).toBe(1);
-    const markNames = await startupDiagnostics(application, page, startedEpoch);
-    expect([...markNames].sort()).toEqual([...STARTUP_MARKS].sort());
-  } finally {
-    await closeEditor(application, page);
-  }
+      await expect.poll(() => page.evaluate(() =>
+        performance.getEntriesByName("first-edit-painted").length)).toBe(1);
+      const markNames = await startupDiagnostics(application, page, startedEpoch);
+      expect([...markNames].sort()).toEqual([...STARTUP_MARKS].sort());
+      return readyAfter < 2_000 ? null : `editable after ${readyAfter.toFixed(0)} ms`;
+    } finally {
+      await closeEditor(application, page);
+    }
+  });
 });

@@ -250,6 +250,92 @@ describe("view controller", () => {
     expect(editorScroll.scrollTop).toBe(0);
   });
 
+  it("AC-R2-01: cancels pending scroll restoration on user input", () => {
+    const { divider, workspace } = fixture();
+    const editorScroll = document.createElement("div");
+    const preview = document.querySelector<HTMLElement>("#preview");
+    if (preview === null) throw new Error("Missing preview fixture");
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+      frames.push(callback);
+      return frames.length;
+    });
+    editorScroll.scrollTop = 120;
+    preview.scrollTop = 80;
+    const controller = new ViewController({ divider, editorScroll, preview, workspace });
+
+    controller.setMode("split");
+    const afterSplit = frames.length - 1;
+    editorScroll.scrollTop = 0;
+    editorScroll.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Home" }));
+    frames[afterSplit]?.(16);
+    expect(editorScroll.scrollTop).toBe(0);
+
+    controller.setMode("split");
+    const afterSecondSplit = frames.length - 1;
+    preview.scrollTop = 10;
+    preview.dispatchEvent(new Event("wheel"));
+    frames[afterSecondSplit]?.(32);
+    expect(preview.scrollTop).toBe(10);
+
+    controller.setMode("split");
+    const afterThirdSplit = frames.length - 1;
+    editorScroll.scrollTop = 25;
+    editorScroll.dispatchEvent(new Event("pointerdown"));
+    frames[afterThirdSplit]?.(48);
+    expect(editorScroll.scrollTop).toBe(25);
+  });
+
+  it("AC-R2-01: restores editor focus after preview only when no other control took focus", () => {
+    const { divider, workspace } = fixture();
+    const otherControl = document.createElement("input");
+    document.body.append(otherControl);
+    let editorFocused = true;
+    const focusEditor = vi.fn();
+    const controller = new ViewController({
+      divider,
+      focusEditor,
+      isEditorFocused: () => editorFocused,
+      workspace,
+    });
+
+    // Focused editor returning from preview restores focus when activeElement is body.
+    controller.setMode("preview");
+    editorFocused = false;
+    controller.setMode("split");
+    expect(focusEditor).toHaveBeenCalledTimes(1);
+
+    // Restores focus also when activeElement is null.
+    editorFocused = true;
+    controller.setMode("preview");
+    editorFocused = false;
+    const activeDescriptor = Object.getOwnPropertyDescriptor(Document.prototype, "activeElement");
+    Object.defineProperty(document, "activeElement", { configurable: true, get: () => null });
+    try {
+      controller.setMode("editor");
+    } finally {
+      if (activeDescriptor === undefined) Reflect.deleteProperty(document, "activeElement");
+      else Object.defineProperty(document, "activeElement", activeDescriptor);
+    }
+    expect(focusEditor).toHaveBeenCalledTimes(2);
+
+    // Another focused control keeps focus when returning from preview.
+    editorFocused = true;
+    controller.setMode("preview");
+    editorFocused = false;
+    otherControl.focus();
+    controller.setMode("split");
+    expect(focusEditor).toHaveBeenCalledTimes(2);
+    expect(document.activeElement).toBe(otherControl);
+
+    // Unfocused editor before preview is not focused on return.
+    otherControl.blur();
+    editorFocused = false;
+    controller.setMode("preview");
+    controller.setMode("split");
+    expect(focusEditor).toHaveBeenCalledTimes(2);
+  });
+
   it("AC-R2-04: focus mode preserves the selected view mode", async () => {
     const { divider, workspace } = fixture();
     const enterFullScreen = vi.fn(async () => undefined);
@@ -434,6 +520,74 @@ describe("view controller", () => {
     }
   });
 
+  it("AC-R2-04: a native OS full-screen exit leaves focus mode", async () => {
+    const listeners: Array<(fullScreen: boolean) => void> = [];
+    const { divider, workspace } = fixture();
+    const controller = new ViewController({
+      divider,
+      enterFullScreen: async () => undefined,
+      leaveFullScreen: async () => undefined,
+      onFullScreenChange: (callback) => {
+        listeners.push(callback);
+        return () => undefined;
+      },
+      workspace,
+    });
+
+    await controller.enterFocusMode();
+    listeners[0]?.(true);
+    expect(controller.focusMode).toBe(true);
+
+    listeners[0]?.(false);
+    expect(controller.focusMode).toBe(false);
+
+    listeners[0]?.(false);
+    expect(controller.focusMode).toBe(false);
+  });
+
+  it("AC-R2-04: leaving focus mode during entry requests full-screen exit", async () => {
+    const listeners: Array<(fullScreen: boolean) => void> = [];
+    const { divider, workspace } = fixture();
+    let completeEntry = (): void => undefined;
+    const entering = new Promise<void>((resolve) => {
+      completeEntry = resolve;
+    });
+    const leaveFullScreen = vi.fn(async () => undefined);
+    const controller = new ViewController({
+      divider,
+      enterFullScreen: () => entering,
+      leaveFullScreen,
+      onFullScreenChange: (callback) => {
+        listeners.push(callback);
+        return () => undefined;
+      },
+      workspace,
+    });
+
+    const transition = controller.enterFocusMode();
+    listeners[0]?.(false);
+    expect(controller.focusMode).toBe(false);
+    completeEntry();
+    await transition;
+
+    expect(leaveFullScreen).toHaveBeenCalledOnce();
+
+    const fullScreenDescriptor = Object.getOwnPropertyDescriptor(document, "fullscreenElement");
+    Object.defineProperty(document, "fullscreenElement", {
+      configurable: true,
+      value: null,
+    });
+    try {
+      const browserController = new ViewController({ divider, workspace });
+      document.body.classList.add("focus-mode");
+      await browserController.leaveFocusMode();
+      expect(browserController.focusMode).toBe(false);
+    } finally {
+      if (fullScreenDescriptor === undefined) Reflect.deleteProperty(document, "fullscreenElement");
+      else Object.defineProperty(document, "fullscreenElement", fullScreenDescriptor);
+    }
+  });
+
   it("AC-R2-05: the trailing resize keeps the visible preview block fixed", () => {
     vi.useFakeTimers();
     try {
@@ -480,6 +634,85 @@ describe("view controller", () => {
       window.dispatchEvent(new Event("resize"));
       vi.advanceTimersByTime(500);
       expect(preview.scrollTop).toBe(530);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("AC-R2-05: locates the visible block hierarchically without reading off-screen section children", () => {
+    vi.useFakeTimers();
+    try {
+      const { divider, workspace } = fixture();
+      const editor = document.querySelector<HTMLElement>("#editor");
+      const preview = document.querySelector<HTMLElement>("#preview");
+      if (editor === null || preview === null) throw new Error("Missing pane fixture");
+      const doc = document.createElement("div");
+      doc.className = "preview-document";
+      const sectionAbove = document.createElement("div");
+      sectionAbove.className = "preview-section";
+      const skippedPage = document.createElement("div");
+      skippedPage.className = "preview-page";
+      const skippedBlock = document.createElement("div");
+      skippedBlock.className = "preview-block";
+      skippedPage.append(skippedBlock);
+      sectionAbove.append(skippedPage);
+
+      const sectionVisible = document.createElement("div");
+      sectionVisible.className = "preview-section";
+      const pageVisible = document.createElement("div");
+      pageVisible.className = "preview-page";
+      const blockAbove = document.createElement("div");
+      blockAbove.className = "preview-block";
+      const blockAnchor = document.createElement("div");
+      blockAnchor.className = "preview-block";
+      pageVisible.append(blockAbove, blockAnchor);
+      sectionVisible.append(pageVisible);
+      doc.append(sectionAbove, sectionVisible);
+      preview.append(doc);
+
+      let anchorTop = -52;
+      let finishing = false;
+      const box = (top: number, height: number): DOMRect => ({
+        ...rect(610, 394),
+        bottom: top + height,
+        height,
+        top,
+        y: top,
+      });
+      vi.spyOn(workspace, "getBoundingClientRect").mockReturnValue(rect(0, 1_000));
+      vi.spyOn(editor, "getBoundingClientRect").mockImplementation(() => {
+        if (finishing) anchorTop = -22;
+        return rect(220, 394);
+      });
+      vi.spyOn(preview, "getBoundingClientRect").mockReturnValue(box(0, 677));
+      vi.spyOn(doc, "getBoundingClientRect").mockReturnValue(box(-133_000, 270_000));
+      vi.spyOn(sectionAbove, "getBoundingClientRect").mockReturnValue(box(-133_000, 100_000));
+      const skippedBlockRect = vi.spyOn(skippedBlock, "getBoundingClientRect");
+      vi.spyOn(sectionVisible, "getBoundingClientRect").mockReturnValue(box(-500, 12_000));
+      vi.spyOn(pageVisible, "getBoundingClientRect").mockReturnValue(box(-200, 2_400));
+      vi.spyOn(blockAbove, "getBoundingClientRect").mockReturnValue(box(-120, 60));
+      vi.spyOn(blockAnchor, "getBoundingClientRect").mockImplementation(() => box(anchorTop, 80));
+      Object.defineProperty(preview, "scrollTop", {
+        configurable: true,
+        value: 133_347,
+        writable: true,
+      });
+
+      new ViewController({ divider, preview, workspace });
+      vi.advanceTimersByTime(50);
+      finishing = true;
+
+      window.dispatchEvent(new Event("resize"));
+      vi.advanceTimersByTime(500);
+
+      expect(skippedBlockRect).not.toHaveBeenCalled();
+      expect(preview.scrollTop).toBe(133_377);
+
+      // Resizing an empty preview leaves scrollTop unchanged.
+      preview.replaceChildren();
+      window.dispatchEvent(new Event("resize"));
+      vi.advanceTimersByTime(500);
+      expect(preview.scrollTop).toBe(133_377);
     } finally {
       vi.useRealTimers();
     }
