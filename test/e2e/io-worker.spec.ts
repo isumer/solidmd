@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { expect, test, type ElectronApplication, type Page } from "@playwright/test";
 
+import { expectWithinBudget } from "./budget";
 import {
   clickMenuItem,
   closeEditor,
@@ -109,18 +110,22 @@ test("an argv file is editable within the cold-start budget", {
   tag: "@AC-PERF-03",
   annotation: { type: "AC-PERF-03" },
 }, async () => {
-  const startedAt = performance.now();
-  const { application, page } = await launchEditor(fixturePath);
-  try {
-    const editor = page.getByTestId("editor").locator(".cm-content");
-    await expect(editor).toContainText("Sample document");
-    await editor.click();
-    await page.keyboard.press("Control+End");
-    await page.keyboard.type(" cold-start-ready");
-    await expect(editor).toContainText("cold-start-ready");
+  test.setTimeout(60_000);
+  await expectWithinBudget("AC-PERF-03 cold start", async () => {
+    const startedAt = performance.now();
+    const { application, page } = await launchEditor(fixturePath);
+    try {
+      const editor = page.getByTestId("editor").locator(".cm-content");
+      await expect(editor).toContainText("Sample document");
+      await editor.click();
+      await page.keyboard.press("Control+End");
+      await page.keyboard.type(" cold-start-ready");
+      await expect(editor).toContainText("cold-start-ready");
 
-    expect(performance.now() - startedAt).toBeLessThan(2_000);
-  } finally {
-    await closeEditor(application, page);
-  }
+      const readyAfter = performance.now() - startedAt;
+      return readyAfter < 2_000 ? null : `editable after ${readyAfter.toFixed(0)} ms`;
+    } finally {
+      await closeEditor(application, page);
+    }
+  });
 });

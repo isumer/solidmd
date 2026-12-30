@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 
 import { expect, test, type Page } from "@playwright/test";
 
+import { expectWithinBudget } from "./budget";
 import {
   closeEditor,
   DOCUMENT_START,
@@ -14,6 +15,17 @@ import {
   launchEditor,
   stubOpenDialog,
 } from "./helpers";
+import {
+  installScrollProbe,
+  isScrollProbeDone,
+  readScrollProbe,
+  runSmoothScrollWithinBudget,
+  startFlingScroll,
+  stopScrollProbe,
+  type LongAnimationFrame,
+  type LongAnimationScript,
+  type ScrollProbe,
+} from "./scrollProbe";
 
 const run = promisify(execFile);
 const SAMPLES = 30;
@@ -53,6 +65,11 @@ function percentile(values: readonly number[], fraction: number): number {
 
 function distribution(values: readonly number[]): string {
   return values.map((value) => value.toFixed(1)).join(", ");
+}
+
+function overKeystrokeBudget(samples: readonly number[], limitMs: number): string | null {
+  const p95 = percentile(samples, 0.95);
+  return p95 < limitMs ? null : `p95 ${p95.toFixed(1)} ms, limit ${String(limitMs)} ms`;
 }
 
 function report(label: string, values: readonly number[]): void {
@@ -95,23 +112,6 @@ interface LongTaskProbe {
   longtasks: { start: number; duration: number }[];
   marks: { name: string; start: number }[];
   frames: LongAnimationFrame[];
-}
-
-interface LongAnimationFrame {
-  start: number;
-  duration: number;
-  blockingDuration: number;
-  renderStart: number;
-  styleAndLayoutStart: number;
-  scripts: LongAnimationScript[];
-}
-
-interface LongAnimationScript {
-  duration: number;
-  forcedStyleAndLayoutDuration: number;
-  invoker: string;
-  sourceFunctionName: string;
-  sourceURL: string;
 }
 
 const KEYSTROKE_MARKS = [
@@ -519,52 +519,52 @@ test("AC-PERF-10: opening a 20 MB document keeps every main-thread task under 10
   annotation: { type: "AC-PERF-10" },
 }, async () => {
   const firstLine = (await fs.readFile(large20, "utf8")).split("\n")[0] ?? "";
-  const { application, page } = await launchEditor();
-  try {
-    await startLongTaskProbe(page, true);
-    await expect(page.getByTestId("editor").locator(".cm-content")).toBeVisible();
-    await openLargeThroughMenu(application, page, large20);
-    await expect(page.getByTestId("editor").locator(".cm-content")).toContainText(
-      firstLine,
-      { timeout: 30_000 },
-    );
-    const shownAt = await page.evaluate(() => performance.now());
-    await expect(page.getByTestId("preview").locator("h1").first()).toHaveText(
-      firstLine.replace(/^#+\s*/u, ""),
-      { timeout: 30_000 },
-    );
-    // Observe the fill pass for a bounded performance window.
-    await page.waitForTimeout(5_000);
-    const probe = await page.evaluate(() => {
-      const scope = window as unknown as { __longTaskProbe?: LongTaskProbe };
-      return {
-        longtasks: scope.__longTaskProbe?.longtasks ?? [],
-        marks: scope.__longTaskProbe?.marks ?? [],
-        frames: scope.__longTaskProbe?.frames ?? [],
-        applies: scope.__longTaskProbe?.applies ?? [],
-        blocks: document.querySelectorAll("#preview .preview-block").length,
-      };
-    });
-    const afterOpen = probe.longtasks
-      .filter((entry) => entry.start >= shownAt);
-    const diagnostics = openTaskDiagnostics(afterOpen, probe.marks, probe.frames);
-    console.log(
-      `AC-PERF-10 open longtasks: n=${String(afterOpen.length)} ` +
-      `max=${Math.max(...afterOpen.map((entry) => entry.duration), 0).toFixed(1)} ms ` +
-      `blocks=${String(probe.blocks)}`,
-    );
-    console.log(`AC-PERF-10 open attribution: ${diagnostics}`);
-    expect(probe.blocks).toBeGreaterThan(1);
-    const failures = afterOpen.filter((entry) => entry.duration >= 100);
-    expect(
-      failures,
-      `AC-PERF-10 open task failed. ${diagnostics}` +
-        failingApplyDiagnostics(failures, probe.applies),
-    ).toEqual([]);
-  } finally {
-    await rememberMacProcessTree(application.process().pid);
-    await closeEditor(application, page);
-  }
+  await expectWithinBudget("AC-PERF-10 open", async () => {
+    const { application, page } = await launchEditor();
+    try {
+      await startLongTaskProbe(page, true);
+      await expect(page.getByTestId("editor").locator(".cm-content")).toBeVisible();
+      await openLargeThroughMenu(application, page, large20);
+      await expect(page.getByTestId("editor").locator(".cm-content")).toContainText(
+        firstLine,
+        { timeout: 30_000 },
+      );
+      const shownAt = await page.evaluate(() => performance.now());
+      await expect(page.getByTestId("preview").locator("h1").first()).toHaveText(
+        firstLine.replace(/^#+\s*/u, ""),
+        { timeout: 30_000 },
+      );
+      // Observe the fill pass for a bounded performance window.
+      await page.waitForTimeout(5_000);
+      const probe = await page.evaluate(() => {
+        const scope = window as unknown as { __longTaskProbe?: LongTaskProbe };
+        return {
+          longtasks: scope.__longTaskProbe?.longtasks ?? [],
+          marks: scope.__longTaskProbe?.marks ?? [],
+          frames: scope.__longTaskProbe?.frames ?? [],
+          applies: scope.__longTaskProbe?.applies ?? [],
+          blocks: document.querySelectorAll("#preview .preview-block").length,
+        };
+      });
+      const afterOpen = probe.longtasks
+        .filter((entry) => entry.start >= shownAt);
+      const diagnostics = openTaskDiagnostics(afterOpen, probe.marks, probe.frames);
+      console.log(
+        `AC-PERF-10 open longtasks: n=${String(afterOpen.length)} ` +
+        `max=${Math.max(...afterOpen.map((entry) => entry.duration), 0).toFixed(1)} ms ` +
+        `blocks=${String(probe.blocks)}`,
+      );
+      console.log(`AC-PERF-10 open attribution: ${diagnostics}`);
+      expect(probe.blocks).toBeGreaterThan(1);
+      const failures = afterOpen.filter((entry) => entry.duration >= 100);
+      return failures.length > 0
+        ? `${diagnostics}${failingApplyDiagnostics(failures, probe.applies)}`
+        : null;
+    } finally {
+      await rememberMacProcessTree(application.process().pid);
+      await closeEditor(application, page);
+    }
+  });
 });
 
 async function placeCaretInFirstLine(page: Page): Promise<void> {
@@ -718,50 +718,54 @@ test("AC-PERF-02: 50 KB document keystroke latency p95 stays under 50 ms", {
   annotation: { type: "AC-PERF-02" },
 }, async () => {
   await reportMacProcessLoad();
-  let probeInstalled: Promise<void> = Promise.resolve();
-  const { application, page } = await launchEditor(large50, {
-    // The probe must exist before the argv open creates the render worker.
-    onPage: ({ page: startupPage }) => {
-      probeInstalled = installKeystrokeProbe(startupPage);
-    },
+  await expectWithinBudget("AC-PERF-02 keystroke", async () => {
+    let probeInstalled: Promise<void> = Promise.resolve();
+    const { application, page } = await launchEditor(large50, {
+      // The probe must exist before the argv open creates the render worker.
+      onPage: ({ page: startupPage }) => {
+        probeInstalled = installKeystrokeProbe(startupPage);
+      },
+    });
+    try {
+      // Diagnostics only; the measurement works without the probe.
+      await probeInstalled.catch(() => undefined);
+      await installKeystrokeMarkProbe(page);
+      await openPreview(page, await fs.readFile(large50, "utf8").then((text) =>
+        text.split("\n")[0] ?? ""));
+      const diagnostics: KeystrokeDiagnostics = { frames: [], timelines: [] };
+      const samples = await measureKeystrokes(
+        page,
+        "preview-latency",
+        diagnostics,
+        true,
+      );
+      report("AC-PERF-02 preview-latency", samples);
+      reportKeystrokeDiagnostics(diagnostics);
+      expect(samples).toHaveLength(SAMPLES);
+      return overKeystrokeBudget(samples, 50);
+    } finally {
+      await closeEditor(application, page);
+    }
   });
-  try {
-    // Diagnostics only; the measurement works without the probe.
-    await probeInstalled.catch(() => undefined);
-    await installKeystrokeMarkProbe(page);
-    await openPreview(page, await fs.readFile(large50, "utf8").then((text) =>
-      text.split("\n")[0] ?? ""));
-    const diagnostics: KeystrokeDiagnostics = { frames: [], timelines: [] };
-    const samples = await measureKeystrokes(
-      page,
-      "preview-latency",
-      diagnostics,
-      true,
-    );
-    report("AC-PERF-02 preview-latency", samples);
-    reportKeystrokeDiagnostics(diagnostics);
-    expect(samples).toHaveLength(SAMPLES);
-    expect(percentile(samples, 0.95)).toBeLessThan(50);
-  } finally {
-    await closeEditor(application, page);
-  }
 });
 
 test("AC-PERF-07: 500 KB document keystroke latency p95 stays under 150 ms", {
   tag: "@AC-PERF-07",
   annotation: { type: "AC-PERF-07" },
 }, async () => {
-  const { application, page } = await launchEditor(large500);
-  try {
-    await openPreview(page, await fs.readFile(large500, "utf8").then((text) =>
-      text.split("\n")[0] ?? ""));
-    const samples = await measureKeystrokes(page, "preview-latency");
-    report("AC-PERF-07 preview-latency", samples);
-    expect(samples).toHaveLength(SAMPLES);
-    expect(percentile(samples, 0.95)).toBeLessThan(150);
-  } finally {
-    await closeEditor(application, page);
-  }
+  await expectWithinBudget("AC-PERF-07 keystroke", async () => {
+    const { application, page } = await launchEditor(large500);
+    try {
+      await openPreview(page, await fs.readFile(large500, "utf8").then((text) =>
+        text.split("\n")[0] ?? ""));
+      const samples = await measureKeystrokes(page, "preview-latency");
+      report("AC-PERF-07 preview-latency", samples);
+      expect(samples).toHaveLength(SAMPLES);
+      return overKeystrokeBudget(samples, 150);
+    } finally {
+      await closeEditor(application, page);
+    }
+  });
 });
 
 test("AC-PERF-10: 20 MB document keystroke latency p95 stays under 100 ms", {
@@ -769,161 +773,89 @@ test("AC-PERF-10: 20 MB document keystroke latency p95 stays under 100 ms", {
   annotation: { type: "AC-PERF-10" },
 }, async () => {
   const firstLine = (await fs.readFile(large20, "utf8")).split("\n")[0] ?? "";
-  const { application, page } = await launchEditor(large20);
-  try {
-    await openPreview(page, firstLine);
-    const samples = await measureKeystrokes(page, "preview-latency");
-    report("AC-PERF-10 preview-latency", samples);
-    expect(samples).toHaveLength(SAMPLES);
-    expect(percentile(samples, 0.95)).toBeLessThan(100);
-  } finally {
-    await closeEditor(application, page);
-  }
+  await expectWithinBudget("AC-PERF-10 keystroke", async () => {
+    const { application, page } = await launchEditor(large20);
+    try {
+      await openPreview(page, firstLine);
+      const samples = await measureKeystrokes(page, "preview-latency");
+      report("AC-PERF-10 preview-latency", samples);
+      expect(samples).toHaveLength(SAMPLES);
+      return overKeystrokeBudget(samples, 100);
+    } finally {
+      await closeEditor(application, page);
+    }
+  });
 });
 
 test("AC-PERF-08: one keystroke patches only the changed block under 8 ms p95", {
   tag: "@AC-PERF-08",
   annotation: { type: "AC-PERF-08" },
 }, async () => {
-  const { application, page } = await launchEditor(large500);
-  try {
-    await openPreview(page, await fs.readFile(large500, "utf8").then((text) =>
-      text.split("\n")[0] ?? ""));
-    const preview = page.getByTestId("preview");
-    // Compare the same set of blocks: the lazy fill adds blocks after the first screen.
-    await expect.poll(() => preview.evaluate(
-      (element) => (element as HTMLElement).dataset["renderComplete"],
-    ), { timeout: 30_000 }).toBe("true");
-    const before = await preview.locator(".preview-block").allTextContents();
-    const samples = await measureKeystrokes(page, "preview-patch");
-    report("AC-PERF-08 preview-patch", samples);
-    const after = await preview.locator(".preview-block").allTextContents();
-    const changed = after.map((text, index) => text === before[index]);
+  await expectWithinBudget("AC-PERF-08 patch", async () => {
+    const { application, page } = await launchEditor(large500);
+    try {
+      await openPreview(page, await fs.readFile(large500, "utf8").then((text) =>
+        text.split("\n")[0] ?? ""));
+      const preview = page.getByTestId("preview");
+      // Compare the same set of blocks: the lazy fill adds blocks after the first screen.
+      await expect.poll(() => preview.evaluate(
+        (element) => (element as HTMLElement).dataset["renderComplete"],
+      ), { timeout: 30_000 }).toBe("true");
+      const before = await preview.locator(".preview-block").allTextContents();
+      const samples = await measureKeystrokes(page, "preview-patch");
+      report("AC-PERF-08 preview-patch", samples);
+      const after = await preview.locator(".preview-block").allTextContents();
+      const changed = after.map((text, index) => text === before[index]);
 
-    expect(samples).toHaveLength(SAMPLES);
-    expect(percentile(samples, 0.95)).toBeLessThan(8);
-    expect(changed.filter((unchanged) => !unchanged)).toHaveLength(1);
-  } finally {
-    await closeEditor(application, page);
-  }
+      expect(samples).toHaveLength(SAMPLES);
+      expect(changed.filter((unchanged) => !unchanged)).toHaveLength(1);
+      return overKeystrokeBudget(samples, 8);
+    } finally {
+      await closeEditor(application, page);
+    }
+  });
 });
 
-interface ScrollProbe {
-  active: boolean;
-  done: boolean;
-  frames: number[];
-  longtasks: number[];
-  loafs: LongAnimationFrame[];
-  scrollSteps: number[];
-}
-
 async function startScrollProbe(page: Page): Promise<void> {
-  await page.evaluate(() => {
-    const probe = {
-      active: true,
-      done: false,
-      frames: [] as number[],
-      longtasks: [] as number[],
-      loafs: [] as LongAnimationFrame[],
-      scrollSteps: [] as number[],
-    };
-    (window as unknown as { __scrollProbe?: ScrollProbe }).__scrollProbe = probe;
-    new PerformanceObserver((list) => {
-      for (const entry of list.getEntries()) {
-        probe.longtasks.push(entry.duration);
-      }
-    }).observe({ type: "longtask" });
-    new PerformanceObserver((list) => {
-      for (const entry of list.getEntries()) {
-        const frame = entry as PerformanceEntry & LongAnimationFrame;
-        probe.loafs.push({
-          start: frame.startTime,
-          duration: frame.duration,
-          blockingDuration: frame.blockingDuration,
-          renderStart: frame.renderStart,
-          styleAndLayoutStart: frame.styleAndLayoutStart,
-          scripts: frame.scripts.map((script) => ({
-            duration: script.duration,
-            forcedStyleAndLayoutDuration: script.forcedStyleAndLayoutDuration,
-            invoker: script.invoker,
-            sourceFunctionName: script.sourceFunctionName,
-            sourceURL: script.sourceURL,
-          })),
-        });
-      }
-    }).observe({ type: "long-animation-frame" });
-    let previous = 0;
-    const tick = (time: number): void => {
-      if (previous > 0) {
-        probe.frames.push(time - previous);
-      }
-      previous = time;
-      if (probe.active) {
-        requestAnimationFrame(tick);
-      }
-    };
-    requestAnimationFrame(tick);
-  });
+  await page.evaluate(installScrollProbe);
 }
 
 async function flingPreview(page: Page): Promise<ScrollProbe> {
   // Drive the fling entirely inside the renderer so protocol round-trips do not
   // show up as missed frames.
-  await page.evaluate(() => {
-    const preview = document.querySelector<HTMLElement>("#preview");
-    const probe = (window as unknown as { __scrollProbe?: ScrollProbe })
-      .__scrollProbe;
-    if (!preview || !probe) {
-      throw new Error("Preview or scroll probe missing");
-    }
-    const started = performance.now();
-    const step = (time: number): void => {
-      if (time - started >= 1_000) {
-        probe.done = true;
-        return;
-      }
-      const stepStarted = performance.now();
-      preview.scrollTop += 400;
-      probe.scrollSteps.push(performance.now() - stepStarted);
-      requestAnimationFrame(step);
-    };
-    requestAnimationFrame(step);
-  });
-  await expect.poll(() => page.evaluate(() => {
-    const probe = (window as unknown as { __scrollProbe?: ScrollProbe })
-      .__scrollProbe;
-    return probe?.done ?? false;
-  }), { timeout: 15_000 }).toBe(true);
-  return page.evaluate(() => {
-    const probe = (window as unknown as { __scrollProbe?: ScrollProbe })
-      .__scrollProbe;
-    if (!probe) {
-      throw new Error("Scroll probe missing");
-    }
-    probe.active = false;
-    return { active: probe.active, done: probe.done, frames: probe.frames,
-      longtasks: probe.longtasks, loafs: probe.loafs, scrollSteps: probe.scrollSteps };
-  });
+  await page.evaluate(startFlingScroll);
+  await expect.poll(() => page.evaluate(isScrollProbeDone), { timeout: 15_000 }).toBe(true);
+  return page.evaluate(readScrollProbe);
 }
 
 async function expectSmoothScroll(page: Page, label: string): Promise<void> {
-  await startScrollProbe(page);
-  const probe = await flingPreview(page);
-  const slowFrames = probe.frames.filter((duration) => duration > 32);
-  console.log(
-    `${label}: frames=${String(probe.frames.length)} ` +
-    `maxFrame=${Math.max(...probe.frames, 0).toFixed(1)}ms ` +
-    `frames>32ms=${String(slowFrames.length)} ` +
-    `longtasks=${String(probe.longtasks.length)} ` +
-    `longtaskDurations=[${distribution(probe.longtasks)}] ` +
-    `maxScrollStep=${Math.max(...probe.scrollSteps, 0).toFixed(1)}ms`,
+  await runSmoothScrollWithinBudget(
+    label,
+    {
+      resetScroll: () => page.getByTestId("preview").evaluate((element) => { element.scrollTop = 0; }),
+      startProbe: () => startScrollProbe(page),
+      runFling: () => flingPreview(page),
+      stopProbe: () => page.evaluate(stopScrollProbe),
+    },
+    (probe) => {
+      const slowFrames = probe.frames.filter((duration) => duration > 32);
+      console.log(
+        `${label}: frames=${String(probe.frames.length)} ` +
+        `maxFrame=${Math.max(...probe.frames, 0).toFixed(1)}ms ` +
+        `frames>32ms=${String(slowFrames.length)} ` +
+        `longtasks=${String(probe.longtasks.length)} ` +
+        `longtaskDurations=[${distribution(probe.longtasks)}] ` +
+        `maxScrollStep=${Math.max(...probe.scrollSteps, 0).toFixed(1)}ms`,
+      );
+      console.log(
+        `${label} LoAF attribution: ` +
+        `${frameDiagnostics({ start: 0, duration: Number.MAX_SAFE_INTEGER }, probe.loafs) || "none"}`,
+      );
+      return slowFrames.length === 0 && probe.longtasks.length === 0
+        ? null
+        : `slow frames [${distribution(slowFrames)}] long tasks [${distribution(probe.longtasks)}]`;
+    },
   );
-  console.log(
-    `${label} LoAF attribution: ` +
-    `${frameDiagnostics({ start: 0, duration: Number.MAX_SAFE_INTEGER }, probe.loafs) || "none"}`,
-  );
-  expect(slowFrames).toEqual([]);
-  expect(probe.longtasks).toEqual([]);
 }
 
 // See docs/acceptance/PERF-response-time.md: macOS waits for a real-Mac measurement.
@@ -973,66 +905,69 @@ test("AC-PERF-11: a 20 MB document is editable and shows its first screen in tim
   annotation: { type: "AC-PERF-11" },
 }, async () => {
   const firstLine = (await fs.readFile(large20, "utf8")).split("\n")[0] ?? "";
-  const { application, page } = await launchEditor();
-  try {
-    await startLongTaskProbe(page);
-    await expect(page.getByTestId("editor").locator(".cm-content")).toBeVisible();
-    await stubOpenDialog(application, large20);
-    await expect.poll(() => application.evaluate(({ Menu }) =>
-      Boolean(Menu.getApplicationMenu()?.getMenuItemById("file-open"))),
-    { timeout: 5_000 }).toBe(true);
-    // The clock starts at the open request, not at launch.
-    await page.evaluate(() => performance.mark("open-20mb-start"));
-    const started = Date.now();
-    const clicked = await application.evaluate(({ Menu }) => {
-      const item = Menu.getApplicationMenu()?.getMenuItemById("file-open");
-      if (!item) {
-        return false;
-      }
-      item.click();
-      return true;
-    });
-    expect(clicked).toBe(true);
-    const editor = page.getByTestId("editor").locator(".cm-content");
-    await expect(editor).toContainText(firstLine, { timeout: 10_000 });
-    await page.evaluate(() => performance.mark("open-20mb-editable"));
-    const editableAfter = Date.now() - started;
-    await expect(page.getByTestId("preview").locator("h1").first()).toHaveText(
-      firstLine.replace(/^#+\s*/u, ""),
-      { timeout: 10_000 },
-    );
-    await page.evaluate(() => performance.mark("open-20mb-first-preview"));
-    const previewAfter = Date.now() - started;
-    const probe = await page.evaluate(() => {
-      const value = (window as unknown as { __longTaskProbe?: LongTaskProbe })
-        .__longTaskProbe;
-      const retainedMarks = performance.getEntriesByType("mark").map((entry) => ({
-        name: entry.name,
-        start: entry.startTime,
-      }));
-      return {
-        longtasks: value?.longtasks ?? [],
-        marks: [...(value?.marks ?? []), ...retainedMarks],
-        frames: value?.frames ?? [],
-      };
-    });
-    console.log(
-      `AC-PERF-11 20MB open: editable=${String(editableAfter)}ms ` +
-      `firstPreview=${String(previewAfter)}ms`,
-    );
-    console.log(`AC-PERF-11 phases: ${phaseSummary(probe.marks)}`);
-    console.log(
-      `AC-PERF-11 LoAF attribution: ` +
-      markedFrameDiagnostics(
-        probe.marks,
-        probe.frames,
-        "open-20mb-start",
-        "open-20mb-first-preview",
-      ),
-    );
-    expect(editableAfter).toBeLessThan(1_500);
-    expect(previewAfter).toBeLessThan(1_000);
-  } finally {
-    await closeEditor(application, page);
-  }
+  await expectWithinBudget("AC-PERF-11 open", async () => {
+    const { application, page } = await launchEditor();
+    try {
+      await startLongTaskProbe(page);
+      await expect(page.getByTestId("editor").locator(".cm-content")).toBeVisible();
+      await stubOpenDialog(application, large20);
+      await expect.poll(() => application.evaluate(({ Menu }) =>
+        Boolean(Menu.getApplicationMenu()?.getMenuItemById("file-open"))),
+      { timeout: 5_000 }).toBe(true);
+      // The clock starts at the open request, not at launch.
+      await page.evaluate(() => performance.mark("open-20mb-start"));
+      const started = Date.now();
+      const clicked = await application.evaluate(({ Menu }) => {
+        const item = Menu.getApplicationMenu()?.getMenuItemById("file-open");
+        if (!item) {
+          return false;
+        }
+        item.click();
+        return true;
+      });
+      expect(clicked).toBe(true);
+      const editor = page.getByTestId("editor").locator(".cm-content");
+      await expect(editor).toContainText(firstLine, { timeout: 10_000 });
+      await page.evaluate(() => performance.mark("open-20mb-editable"));
+      const editableAfter = Date.now() - started;
+      await expect(page.getByTestId("preview").locator("h1").first()).toHaveText(
+        firstLine.replace(/^#+\s*/u, ""),
+        { timeout: 10_000 },
+      );
+      await page.evaluate(() => performance.mark("open-20mb-first-preview"));
+      const previewAfter = Date.now() - started;
+      const probe = await page.evaluate(() => {
+        const value = (window as unknown as { __longTaskProbe?: LongTaskProbe })
+          .__longTaskProbe;
+        const retainedMarks = performance.getEntriesByType("mark").map((entry) => ({
+          name: entry.name,
+          start: entry.startTime,
+        }));
+        return {
+          longtasks: value?.longtasks ?? [],
+          marks: [...(value?.marks ?? []), ...retainedMarks],
+          frames: value?.frames ?? [],
+        };
+      });
+      console.log(
+        `AC-PERF-11 20MB open: editable=${String(editableAfter)}ms ` +
+        `firstPreview=${String(previewAfter)}ms`,
+      );
+      console.log(`AC-PERF-11 phases: ${phaseSummary(probe.marks)}`);
+      console.log(
+        `AC-PERF-11 LoAF attribution: ` +
+        markedFrameDiagnostics(
+          probe.marks,
+          probe.frames,
+          "open-20mb-start",
+          "open-20mb-first-preview",
+        ),
+      );
+      return editableAfter < 1_500 && previewAfter < 1_000
+        ? null
+        : `editable ${String(editableAfter)} ms, first preview ${String(previewAfter)} ms`;
+    } finally {
+      await closeEditor(application, page);
+    }
+  });
 });
