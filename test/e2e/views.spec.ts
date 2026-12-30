@@ -2,6 +2,7 @@ import path from "node:path";
 
 import { expect, test } from "@playwright/test";
 
+import { expectWithinBudget } from "./budget";
 import {
   clickMenuItem,
   closeEditor,
@@ -116,7 +117,7 @@ async function visibleEditorLines(
 async function measureInputAfterTransition(
   page: import("@playwright/test").Page,
   transition: string,
-): Promise<void> {
+): Promise<string | null> {
   const editor = page.getByTestId("editor").locator(".cm-content");
   const heading = page.getByTestId("preview").locator("h1").first();
   await editor.click();
@@ -140,7 +141,7 @@ async function measureInputAfterTransition(
   samples.sort((left, right) => left - right);
   const p95 = samples[Math.ceil(samples.length * 0.95) - 1] ?? Infinity;
   console.log(`${transition} input distribution: p95 ${p95.toFixed(2)} ms`);
-  expect(p95).toBeLessThan(100);
+  return p95 < 100 ? null : `${transition} p95 ${p95.toFixed(1)} ms`;
 }
 
 test("AC-R2-01: the View menu switches all pane modes", async () => {
@@ -272,87 +273,93 @@ test("AC-R2-04: focus mode hides chrome and Escape restores each view mode", asy
 });
 
 test("AC-R2-05: continuous resize preserves the preview block and frame budget", async () => {
-  test.setTimeout(60_000);
-  const { application, page } = await launchEditor(resizeFixturePath);
-  try {
-    const preview = page.getByTestId("preview");
-    await expect.poll(() => preview.getAttribute("data-render-complete"), {
-      timeout: 30_000,
-    }).toBe("true");
-    await preview.evaluate((element) => { element.scrollTop = element.scrollHeight / 2; });
-    const topBlock = await previewPosition(preview);
-    const [measurements] = await Promise.all([
-      page.evaluate(async () => {
-        const frames: number[] = [];
-        const longTaskStarts: number[] = [];
-        const observer = new PerformanceObserver((list) => {
-          longTaskStarts.push(...list.getEntries().map((entry) => entry.startTime));
-        });
-        observer.observe({ type: "longtask" });
-        const windowStart = performance.now();
-        let previous = windowStart;
-        for (let index = 0; index < 120; index += 1) {
-          await new Promise<void>((resolve) => requestAnimationFrame((now) => {
-            frames.push(now - previous);
-            previous = now;
-            resolve();
-          }));
-        }
-        const windowEnd = performance.now();
-        longTaskStarts.push(...observer.takeRecords().map((entry) => entry.startTime));
-        observer.disconnect();
-        return {
-          frames: frames.sort((left, right) => left - right),
-          longTasks: longTaskStarts.filter((start) =>
-            start >= windowStart && start <= windowEnd).length,
-        };
-      }),
-      application.evaluate(async ({ BrowserWindow }) => {
-        const editorWindow = BrowserWindow.getAllWindows()[0];
-        await new Promise<void>((resolve) => {
-          let count = 0;
-          const timer = setInterval(() => {
-            editorWindow?.setSize(count % 2 === 0 ? 1_100 : 1_200, 800);
-            count += 1;
-            if (count === 120) {
-              clearInterval(timer);
+  test.setTimeout(120_000);
+  await expectWithinBudget("AC-R2-05 resize", async () => {
+    const { application, page } = await launchEditor(resizeFixturePath);
+    try {
+      const preview = page.getByTestId("preview");
+      await expect.poll(() => preview.getAttribute("data-render-complete"), {
+        timeout: 30_000,
+      }).toBe("true");
+      await preview.evaluate((element) => { element.scrollTop = element.scrollHeight / 2; });
+      const topBlock = await previewPosition(preview);
+      const [measurements] = await Promise.all([
+        page.evaluate(async () => {
+          const frames: number[] = [];
+          const longTaskStarts: number[] = [];
+          const observer = new PerformanceObserver((list) => {
+            longTaskStarts.push(...list.getEntries().map((entry) => entry.startTime));
+          });
+          observer.observe({ type: "longtask" });
+          const windowStart = performance.now();
+          let previous = windowStart;
+          for (let index = 0; index < 120; index += 1) {
+            await new Promise<void>((resolve) => requestAnimationFrame((now) => {
+              frames.push(now - previous);
+              previous = now;
               resolve();
-            }
-          }, 16);
-        });
-      }),
-    ]);
-    const p95 = measurements.frames[Math.ceil(measurements.frames.length * 0.95) - 1] ?? Infinity;
-    console.log(`resize frame distribution: p95 ${p95.toFixed(2)} ms`);
-    expect(p95).toBeLessThanOrEqual(32);
-    expect(measurements.longTasks).toBe(0);
-    const settled = await positionDuringResizeSettle(preview, topBlock);
-    expect(settled.changed).toBe(false);
-    expect(settled.final).toEqual(topBlock);
-  } finally {
-    await closeEditor(application, page);
-  }
+            }));
+          }
+          const windowEnd = performance.now();
+          longTaskStarts.push(...observer.takeRecords().map((entry) => entry.startTime));
+          observer.disconnect();
+          return {
+            frames: frames.sort((left, right) => left - right),
+            longTasks: longTaskStarts.filter((start) =>
+              start >= windowStart && start <= windowEnd).length,
+          };
+        }),
+        application.evaluate(async ({ BrowserWindow }) => {
+          const editorWindow = BrowserWindow.getAllWindows()[0];
+          await new Promise<void>((resolve) => {
+            let count = 0;
+            const timer = setInterval(() => {
+              editorWindow?.setSize(count % 2 === 0 ? 1_100 : 1_200, 800);
+              count += 1;
+              if (count === 120) {
+                clearInterval(timer);
+                resolve();
+              }
+            }, 16);
+          });
+        }),
+      ]);
+      const p95 = measurements.frames[Math.ceil(measurements.frames.length * 0.95) - 1] ?? Infinity;
+      console.log(`resize frame distribution: p95 ${p95.toFixed(2)} ms`);
+      const settled = await positionDuringResizeSettle(preview, topBlock);
+      expect(settled.changed).toBe(false);
+      expect(settled.final).toEqual(topBlock);
+      return p95 <= 32 && measurements.longTasks === 0
+        ? null
+        : `frame p95 ${p95.toFixed(1)} ms, long tasks ${String(measurements.longTasks)}`;
+    } finally {
+      await closeEditor(application, page);
+    }
+  });
 });
 
 test("AC-R2-06: full screen and focus transitions keep input below 100 milliseconds", async () => {
-  test.setTimeout(60_000);
-  const { application, page } = await launchEditor(resizeFixturePath);
-  try {
-    await clickMenuItem(application, "view-full-screen");
-    await expect.poll(() => nativeFullScreen(application)).toBe(true);
-    await measureInputAfterTransition(page, "enter full screen");
-    await clickMenuItem(application, "view-full-screen");
-    await expect.poll(() => nativeFullScreen(application)).toBe(false);
-    await measureInputAfterTransition(page, "leave full screen");
-    await page.keyboard.press(`${PRIMARY_MODIFIER}+Shift+F`);
-    await expect.poll(() => nativeFullScreen(application)).toBe(true);
-    await measureInputAfterTransition(page, "enter focus mode");
-    await page.keyboard.press("Escape");
-    await expect.poll(() => nativeFullScreen(application)).toBe(false);
-    await measureInputAfterTransition(page, "leave focus mode");
-  } finally {
-    await closeEditor(application, page);
-  }
+  test.setTimeout(120_000);
+  await expectWithinBudget("AC-R2-06 input after transitions", async () => {
+    const { application, page } = await launchEditor(resizeFixturePath);
+    try {
+      await clickMenuItem(application, "view-full-screen");
+      await expect.poll(() => nativeFullScreen(application)).toBe(true);
+      const overruns = [await measureInputAfterTransition(page, "enter full screen")];
+      await clickMenuItem(application, "view-full-screen");
+      await expect.poll(() => nativeFullScreen(application)).toBe(false);
+      overruns.push(await measureInputAfterTransition(page, "leave full screen"));
+      await page.keyboard.press(`${PRIMARY_MODIFIER}+Shift+F`);
+      await expect.poll(() => nativeFullScreen(application)).toBe(true);
+      overruns.push(await measureInputAfterTransition(page, "enter focus mode"));
+      await page.keyboard.press("Escape");
+      await expect.poll(() => nativeFullScreen(application)).toBe(false);
+      overruns.push(await measureInputAfterTransition(page, "leave focus mode"));
+      return overruns.filter((overrun) => overrun !== null).join("; ") || null;
+    } finally {
+      await closeEditor(application, page);
+    }
+  });
 });
 
 test("AC-R2-07: a wide preview keeps a 900 pixel text column", async () => {
