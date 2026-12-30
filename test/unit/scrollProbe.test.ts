@@ -8,7 +8,7 @@ import {
   runSmoothScrollWithinBudget,
   startFlingScroll,
   stopScrollProbe,
-  type ScrollProbe,
+  type ScrollProbeSnapshot,
 } from "../e2e/scrollProbe";
 
 interface FakeObserver {
@@ -120,7 +120,7 @@ describe("scroll probe lifecycle across budget retries", () => {
   it("disconnects observers and cancels rAF chains across consecutive retry attempts", async () => {
     const activeCountsDuringAttempts: number[] = [];
     const activeCountsBetweenAttempts: number[] = [];
-    const observedProbes: ScrollProbe[] = [];
+    const observedProbes: ScrollProbeSnapshot[] = [];
     let attempt = 0;
 
     await runSmoothScrollWithinBudget(
@@ -168,7 +168,8 @@ describe("scroll probe lifecycle across budget retries", () => {
       },
       (probe) => {
         observedProbes.push(probe);
-        const slow = probe.frames.filter((duration) => duration > 32);
+        const intervals = probe.frameTimes.slice(1).map((end, index) => end - (probe.frameTimes[index] ?? 0));
+        const slow = intervals.filter((duration) => duration > 32);
         return slow.length === 0 && probe.longtasks.length === 0
           ? null
           : "over budget";
@@ -185,9 +186,10 @@ describe("scroll probe lifecycle across budget retries", () => {
     expect(env.allObservers.every((observer) => observer.disconnected)).toBe(true);
     expect(env.emit("longtask", { duration: 99 })).toBe(0);
     expect(observedProbes[0]?.longtasks).toEqual([60]);
-    expect(observedProbes[0]?.frames.slice(0, 1)).toEqual([40]);
+    expect(observedProbes[0]?.flingStart).toBe(10_016);
+    expect(observedProbes[0]?.flingEnd).toBe(11_000);
     expect(observedProbes[1]?.longtasks).toEqual([]);
-    expect(observedProbes[1]?.frames.slice(0, 1)).toEqual([16]);
+    expect(observedProbes[1]?.frameTimes.slice(0, 2)).toEqual([20_016, 20_032]);
   });
 
   it("closes observers and cancels both rAF chains when an attempt throws", async () => {

@@ -25,6 +25,7 @@ import {
   type LongAnimationFrame,
   type LongAnimationScript,
   type ScrollProbe,
+  type ScrollProbeSnapshot,
 } from "./scrollProbe";
 
 const run = promisify(execFile);
@@ -820,12 +821,46 @@ async function startScrollProbe(page: Page): Promise<void> {
   await page.evaluate(installScrollProbe);
 }
 
-async function flingPreview(page: Page): Promise<ScrollProbe> {
+async function flingPreview(page: Page): Promise<ScrollProbeSnapshot> {
   // Drive the fling entirely inside the renderer so protocol round-trips do not
   // show up as missed frames.
   await page.evaluate(startFlingScroll);
   await expect.poll(() => page.evaluate(isScrollProbeDone), { timeout: 15_000 }).toBe(true);
   return page.evaluate(readScrollProbe);
+}
+
+function scrollFrameIntervals(frameTimes: readonly number[]) {
+  return frameTimes.slice(1).flatMap((end, index) => {
+    const start = frameTimes[index] as number;
+    return start > 0 ? [{ start, duration: end - start }] : [];
+  });
+}
+
+function slowScrollDiagnostics(
+  slow: readonly { start: number; duration: number }[],
+  probe: Pick<ScrollProbe, "flingStart" | "flingEnd" | "loafs"> & {
+    lastApplyMarks: readonly (number | null)[];
+  },
+): string {
+  const limit = 5;
+  const intervals = slow.slice(0, limit).map(({ start, duration }) => {
+    const end = start + duration;
+    const loafs = probe.loafs.filter((frame) =>
+      frame.start < end && frame.start + frame.duration > start
+    );
+    const details = frameDiagnostics({ start, duration }, loafs.slice(0, 2).map((frame) => ({
+      ...frame,
+      scripts: frame.scripts.slice(0, 3),
+    }))) || "none";
+    const omitted = loafs.length > 2 ? ` (+${String(loafs.length - 2)} more)` : "";
+    return `rAF=[${start.toFixed(1)},${end.toFixed(1)}] ` +
+      `duration=${duration.toFixed(1)}ms LoAF=[${details}]${omitted}`;
+  });
+  const timestamp = (value: number | null): string => value?.toFixed(1) ?? "missing";
+  return `fling=[${timestamp(probe.flingStart)},${timestamp(probe.flingEnd)}] ` +
+    `latestApply=[${probe.lastApplyMarks.map(timestamp).join(",")}]; ` +
+    intervals.join("; ") +
+    (slow.length > limit ? ` (+${String(slow.length - limit)} more intervals)` : "");
 }
 
 async function expectSmoothScroll(page: Page, label: string): Promise<void> {
@@ -838,10 +873,12 @@ async function expectSmoothScroll(page: Page, label: string): Promise<void> {
       stopProbe: () => page.evaluate(stopScrollProbe),
     },
     (probe) => {
-      const slowFrames = probe.frames.filter((duration) => duration > 32);
+      const frames = scrollFrameIntervals(probe.frameTimes);
+      const slow = frames.filter(({ duration }) => duration > 32);
+      const slowFrames = slow.map(({ duration }) => duration);
       console.log(
-        `${label}: frames=${String(probe.frames.length)} ` +
-        `maxFrame=${Math.max(...probe.frames, 0).toFixed(1)}ms ` +
+        `${label}: frames=${String(frames.length)} ` +
+        `maxFrame=${Math.max(...frames.map(({ duration }) => duration), 0).toFixed(1)}ms ` +
         `frames>32ms=${String(slowFrames.length)} ` +
         `longtasks=${String(probe.longtasks.length)} ` +
         `longtaskDurations=[${distribution(probe.longtasks)}] ` +
@@ -851,6 +888,9 @@ async function expectSmoothScroll(page: Page, label: string): Promise<void> {
         `${label} LoAF attribution: ` +
         `${frameDiagnostics({ start: 0, duration: Number.MAX_SAFE_INTEGER }, probe.loafs) || "none"}`,
       );
+      if (slow.length > 0) {
+        console.log(`${label} slow frame attribution: ${slowScrollDiagnostics(slow, probe)}`);
+      }
       return slowFrames.length === 0 && probe.longtasks.length === 0
         ? null
         : `slow frames [${distribution(slowFrames)}] long tasks [${distribution(probe.longtasks)}]`;
