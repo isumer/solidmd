@@ -157,6 +157,7 @@ describe("preload bridge", () => {
         "listWorkspaceChildren",
         "loadSession",
         "loadSettings",
+        "onFullScreenChange",
         "onMenuCommand",
         "onOpenRequest",
         "onSessionCloseRequest",
@@ -172,6 +173,7 @@ describe("preload bridge", () => {
         "saveDocument",
         "saveSettings",
         "sendChanges",
+        "setFullScreen",
         "toggleFullScreen",
       ]
     `);
@@ -193,6 +195,7 @@ describe("preload bridge", () => {
       items: [{ id: "file-open", title: "Open", accelerator: "CmdOrCtrl+O" }],
     });
     await api.toggleFullScreen();
+    await api.setFullScreen({ fullScreen: true });
     electron.invoke.mockResolvedValueOnce({
       ok: true,
       value: { grant: "workspace-root", name: "notes" },
@@ -215,6 +218,7 @@ describe("preload bridge", () => {
         items: [{ id: "file-open", title: "Open", accelerator: "CmdOrCtrl+O" }],
       }],
       ["window:toggle-full-screen", {}],
+      ["window:set-full-screen", { fullScreen: true }],
       ["workspace:choose-root", {}],
       ["workspace:open-file", { path: "notes/daily.md" }],
     ]);
@@ -880,5 +884,18 @@ describe("preload bridge", () => {
     unsubscribeWorkspace();
     port.reply({ op: "workspaceChange", change: created });
     expect(workspaceListener).toHaveBeenCalledTimes(3);
+
+    const fullScreenListener = vi.fn();
+    const unsubscribeFullScreen = api.onFullScreenChange(fullScreenListener);
+    const fullScreenCall = electron.on.mock.calls.find(
+      ([channel]) => channel === "window:full-screen-changed",
+    );
+    fullScreenCall?.[1]({}, { fullScreen: false });
+    expect(fullScreenListener).toHaveBeenCalledWith({ fullScreen: false });
+    unsubscribeFullScreen();
+    expect(electron.removeListener).toHaveBeenCalledWith(
+      "window:full-screen-changed",
+      fullScreenCall?.[1],
+    );
   });
 });

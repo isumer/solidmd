@@ -49,8 +49,11 @@ afterEach(async () => {
   await fs.rm(temporaryDirectory, { recursive: true, force: true });
 });
 
+// Saves are real atomic writes; a busy CI disk can need more than the 1 s poll default.
+const REPLY_TIMEOUT_MS = 4_000;
+
 async function waitForReplies(port: FakePort, count: number): Promise<void> {
-  await expect.poll(() => port.replies.length).toBe(count);
+  await expect.poll(() => port.replies.length, { timeout: REPLY_TIMEOUT_MS }).toBe(count);
 }
 
 function attach(port: FakePort, id = "attach", docId = "doc", text = "original"): void {

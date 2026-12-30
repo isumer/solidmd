@@ -31,6 +31,10 @@ import type {
   SettingsWriteResponse,
 } from "../../shared/ipc/settings";
 import type {
+  FullScreenChangedMessage,
+  SetFullScreenRequest,
+} from "../../shared/ipc/window";
+import type {
   ChooseWorkspaceRootResponse,
   ListWorkspaceChildrenResponse,
   OpenWorkspaceFileResponse,
@@ -76,6 +80,8 @@ interface Api {
   >;
   onWorkspaceChange(listener: (change: WorkspaceChangeMessage) => void): () => void;
   toggleFullScreen(): Promise<Result<void>>;
+  setFullScreen(request: SetFullScreenRequest): Promise<Result<void>>;
+  onFullScreenChange(listener: (message: FullScreenChangedMessage) => void): () => void;
 }
 
 declare global {
