@@ -8,8 +8,35 @@ type DocumentListener = Parameters<Document["addEventListener"]>;
 const registeredListeners: DocumentListener[] = [];
 const addDocumentListener = document.addEventListener.bind(document);
 
+type TestEditor = Parameters<typeof viewsFeature.create>[0]["editor"];
+type MeasureRequest = NonNullable<Parameters<TestEditor["requestMeasure"]>[0]>;
+let frames: FrameRequestCallback[];
+let measures: Array<() => void>;
+
+function editorWithMeasure(scrollDOM: HTMLElement) {
+  const editor = {
+    scrollDOM,
+    requestMeasure(request?: MeasureRequest) {
+      if (!request) return;
+      measures.push(() => {
+        const view = editor as unknown as TestEditor;
+        const measured = request.read(view);
+        request.write?.(measured, view);
+      });
+    },
+  };
+  return editor;
+}
+
+function runFrame(time: number) {
+  for (const frame of frames.splice(0)) frame(time);
+}
+
 beforeEach(() => {
   registeredListeners.length = 0;
+  frames = [];
+  measures = [];
+  vi.stubGlobal("requestAnimationFrame", (frame: FrameRequestCallback) => frames.push(frame));
   document.addEventListener = ((...args: DocumentListener): void => {
     registeredListeners.push(args);
     addDocumentListener(...args);
@@ -24,7 +51,11 @@ beforeEach(() => {
   document.body.className = "";
 });
 
-afterEach(() => {
+afterEach(async () => {
+  frames.length = 0;
+  measures.length = 0;
+  await Promise.resolve();
+  vi.unstubAllGlobals();
   document.addEventListener = addDocumentListener;
   while (registeredListeners.length > 0) {
     const entry = registeredListeners.pop();
@@ -42,12 +73,12 @@ function installViews() {
     throw new Error("Missing view fixture");
   }
   const hooks = viewsFeature.create({
-    editor: { scrollDOM: editor },
+    editor: editorWithMeasure(editor),
     preview,
     showStatus: vi.fn(),
     workspace,
   } as unknown as Parameters<typeof viewsFeature.create>[0]);
-  return { hooks, workspace };
+  return { hooks, workspace, editor };
 }
 
 it("AC-R2-01: exposes mode changes only as command handlers", () => {
@@ -61,6 +92,26 @@ it("AC-R2-01: exposes mode changes only as command handlers", () => {
   expect(workspace.dataset["viewMode"]).toBe("split");
 });
 
+it("AC-R2-01: restores scroll after the measured editor adjustment", async () => {
+  const { hooks, editor } = installViews();
+  editor.scrollTop = 29_567;
+
+  hooks.commands?.["view.preview"]?.();
+  editor.scrollTop = 0;
+  hooks.commands?.["view.split"]?.();
+  runFrame(0);
+  runFrame(16);
+  expect(measures).toHaveLength(1);
+  expect(editor.scrollTop).toBe(29_567);
+
+  for (const measure of measures.splice(0)) measure();
+  // CodeMirror compensates the scroll anchor after running measure writes.
+  editor.scrollTop = 29_658;
+  expect(editor.scrollTop).toBe(29_658);
+  await Promise.resolve();
+  expect(editor.scrollTop).toBe(29_567);
+});
+
 it("AC-R2-01: restores editor contentDOM focus without scrolling after preview mode", () => {
   const workspace = document.querySelector<HTMLElement>("#workspace");
   const preview = document.querySelector<HTMLElement>("#preview");
@@ -70,9 +121,9 @@ it("AC-R2-01: restores editor contentDOM focus without scrolling after preview m
   }
   const focus = vi.fn();
   const fakeEditor = {
+    ...editorWithMeasure(editor),
     contentDOM: { focus },
     hasFocus: true,
-    scrollDOM: editor,
   };
   const hooks = viewsFeature.create({
     editor: fakeEditor,
@@ -97,8 +148,8 @@ it("AC-R2-01: tolerates missing contentDOM when restoring focus after preview mo
     throw new Error("Missing view fixture");
   }
   const fakeEditor = {
+    ...editorWithMeasure(editor),
     hasFocus: true,
-    scrollDOM: editor,
   };
   const hooks = viewsFeature.create({
     editor: fakeEditor,
@@ -129,7 +180,7 @@ it("AC-R2-04: focus mode reports transition failures", async () => {
     throw new Error("Missing view fixture");
   }
   const hooks = viewsFeature.create({
-    editor: { scrollDOM: editor },
+    editor: editorWithMeasure(editor),
     preview,
     showStatus,
     workspace,
@@ -220,7 +271,7 @@ it("AC-R2-04: uses native full-screen IPC when exposed on window.api", async () 
       throw new Error("Missing view fixture");
     }
     const hooks = viewsFeature.create({
-      editor: { scrollDOM: editor },
+      editor: editorWithMeasure(editor),
       preview,
       showStatus,
       workspace,
