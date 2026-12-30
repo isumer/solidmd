@@ -3,6 +3,7 @@ import path from "node:path";
 import { expect, test } from "@playwright/test";
 
 import { expectWithinBudget } from "./budget";
+import { startResizeTrace } from "./resizeTrace";
 import {
   clickMenuItem,
   closeEditor,
@@ -287,6 +288,7 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
   test.setTimeout(120_000);
   await expectWithinBudget("AC-R2-05 resize", async () => {
     const { application, page } = await launchEditor(resizeFixturePath);
+    let stopTrace: (() => Promise<void>) | undefined;
     try {
       const preview = page.getByTestId("preview");
       await expect.poll(() => preview.getAttribute("data-render-complete"), {
@@ -294,6 +296,14 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
       }).toBe("true");
       await preview.evaluate((element) => { element.scrollTop = element.scrollHeight / 2; });
       const topBlock = await previewPosition(preview);
+      const trace = await page.evaluateHandle(startResizeTrace, 128);
+      stopTrace = async () => {
+        try {
+          await trace.evaluate(({ stop }) => stop());
+        } finally {
+          await trace.dispose();
+        }
+      };
       const [measurements] = await Promise.all([
         page.evaluate(async () => {
           const frames: number[] = [];
@@ -338,6 +348,8 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
       const p95 = measurements.frames[Math.ceil(measurements.frames.length * 0.95) - 1] ?? Infinity;
       console.log(`resize frame distribution: p95 ${p95.toFixed(2)} ms`);
       const settled = await positionDuringResizeSettle(preview, topBlock);
+      const probe = await trace.evaluate(({ read }) => read());
+      console.log("R2 diagnostic", JSON.stringify({ settled, probe }));
       const failed = settled.changed || settled.final.blockId !== topBlock.blockId ||
         settled.final.line !== topBlock.line;
       const details = failed
@@ -349,7 +361,11 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
         ? null
         : `frame p95 ${p95.toFixed(1)} ms, long tasks ${String(measurements.longTasks)}`;
     } finally {
-      await closeEditor(application, page);
+      try {
+        await stopTrace?.();
+      } finally {
+        await closeEditor(application, page);
+      }
     }
   });
 });

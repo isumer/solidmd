@@ -553,6 +553,8 @@ describe("view controller", () => {
       page.className = "preview-page";
       const block = document.createElement("div");
       block.className = "preview-block";
+      block.dataset["blockId"] = "visible";
+      const readBlockDetail = vi.spyOn(block, "dataset", "get");
       page.append(block);
       preview.append(page);
       let blockTop = 100;
@@ -585,10 +587,18 @@ describe("view controller", () => {
       vi.advanceTimersByTime(500);
 
       expect(preview.scrollTop).toBe(530);
+      expect(readBlockDetail).not.toHaveBeenCalled();
+      blockTop = 100;
+      const writes: { before: number; detail: unknown }[] = [];
+      window.recordResizeTrace = (event, detail) => {
+        if (event === "restore-write") writes.push({ before: preview.scrollTop, detail });
+      };
       window.dispatchEvent(new Event("resize"));
       vi.advanceTimersByTime(500);
-      expect(preview.scrollTop).toBe(530);
+      expect(writes).toEqual([{ before: 530, detail: { block: "visible", target: 560 } }]);
+      expect(preview.scrollTop).toBe(560);
     } finally {
+      delete window.recordResizeTrace;
       vi.useRealTimers();
     }
   });

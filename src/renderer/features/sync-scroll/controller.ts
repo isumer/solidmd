@@ -1,3 +1,4 @@
+import type {} from "../../core/resizeTrace";
 import {
   previewTopForLine,
   sourceLineForPreviewTop,
@@ -155,11 +156,13 @@ export class SyncScrollController {
       this.editorTargetLine = null;
       this.previewTargetTop = null;
       this.lastPreviewLine = null;
-      this.options.preview.scrollTop = previewTopForLine(
+      const target = previewTopForLine(
         this.anchorsForLine(line),
         line,
         this.previewMaxTop,
       );
+      window.recordResizeTrace?.("editor-sync-write", { epoch, line, target });
+      this.options.preview.scrollTop = target;
       this.previewWriteTop = this.options.preview.scrollTop;
     });
   };

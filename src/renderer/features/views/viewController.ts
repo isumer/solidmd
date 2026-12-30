@@ -1,3 +1,5 @@
+import type {} from "../../core/resizeTrace";
+
 export type ViewMode = "split" | "editor" | "preview";
 
 const STORAGE_KEY = "view.dividerShare";
@@ -238,6 +240,7 @@ export class ViewController {
       this.cancelResizeCleanup();
       this.resizeEpoch += 1;
       this.options.workspace.dataset["resizeEpoch"] = String(this.resizeEpoch);
+      window.recordResizeTrace?.("epoch-start");
     } else {
       window.clearTimeout(this.resizeTimer);
     }
@@ -261,11 +264,13 @@ export class ViewController {
 
   private readonly finishResize = (): void => {
     this.resizeTimer = null;
+    window.recordResizeTrace?.("finish-resize");
     if (this.mode === "split") this.refreshPaneWidths();
     const epoch = this.resizeEpoch;
     const clear = (): void => {
       if (epoch !== this.resizeEpoch) return;
       this.cancelResizeCleanup();
+      window.recordResizeTrace?.("epoch-clear");
       delete this.options.workspace.dataset["resizeEpoch"];
     };
     // Scroll events from the final width write precede rAF, which may be suspended.
@@ -345,7 +350,11 @@ export class ViewController {
     if (anchor === null || !anchor.block.isConnected) return;
     const blockTop = anchor.block.getBoundingClientRect().top;
     const previewTop = anchor.preview.getBoundingClientRect().top;
-    anchor.preview.scrollTop += blockTop - previewTop - anchor.offset;
+    const target = anchor.preview.scrollTop + (blockTop - previewTop - anchor.offset);
+    window.recordResizeTrace?.("restore-write", {
+      block: (anchor.block as HTMLElement).dataset["blockId"], target,
+    });
+    anchor.preview.scrollTop = target;
   }
 
   private refreshPaneWidths(): void {
@@ -368,6 +377,7 @@ export class ViewController {
       this.options.workspace.dataset["stablePaneWidths"] = "true";
       // Flush the single track change before reading the anchor's new position.
       editor.getBoundingClientRect();
+      window.recordResizeTrace?.("width-layout", previewWidth);
     }
     this.restorePreviewAnchor(anchor);
   }

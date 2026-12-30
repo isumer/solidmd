@@ -226,11 +226,22 @@ describe("sync scroll controller", () => {
     const now = vi.spyOn(performance, "now").mockReturnValue(0);
     const { editorScroll, flush, preview, setEditorLine } =
       setup(undefined, 1, undefined, () => "1");
-    setEditorLine(20);
-    editorScroll.dispatchEvent(new WheelEvent("wheel", { deltaY: 80 }));
-    editorScroll.scrollTop = 80;
-    editorScroll.dispatchEvent(new Event("scroll"));
-    flush();
+    const record = vi.fn((event: string, detail?: unknown) => ({
+      event, detail, before: preview.scrollTop,
+    }));
+    window.recordResizeTrace = record;
+    try {
+      setEditorLine(20);
+      editorScroll.dispatchEvent(new WheelEvent("wheel", { deltaY: 80 }));
+      editorScroll.scrollTop = 80;
+      editorScroll.dispatchEvent(new Event("scroll"));
+      flush();
+    } finally {
+      delete window.recordResizeTrace;
+    }
+    expect(record.mock.results.map(({ value }) => value)).toEqual([
+      { event: "editor-sync-write", detail: { epoch: "1", line: 20, target: 300 }, before: 0 },
+    ]);
     expect(preview.scrollTop).toBe(300);
 
     setEditorLine(10);
