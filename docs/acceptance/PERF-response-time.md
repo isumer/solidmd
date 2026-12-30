@@ -50,14 +50,15 @@ Then the preview patch touches only the changed blocks and takes p95 < 8 ms on t
 
 ### AC-PERF-09 — Scrolling the preview keeps every frame within budget
 status: implemented
-platforms: linux, win32
 Given a 500 KB (and a 20 MB) Markdown document is previewed
 When the user flings the preview scroll
 Then no frame exceeds 32 ms and no long task is recorded
 
-macOS is skipped until a real-Mac measurement exists (owner decision, PR #9): the
-GitHub macOS VM's virtual GPU stalls presentation and raster for 40–180 ms while
-the renderer is idle, so its frame times do not show what a Mac does.
+On macOS this test runs with the GPU disabled. The virtual GPU of the hosted
+macOS VM stalls the first scroll after a launch: over 32 ms in 26 of 32 launches
+with it and in 3 of 16 without it, on the same two machines in turn (2026-12-30).
+The frame limit is the same on every platform. Scrolling with a physical Mac GPU
+is not measured in CI.
 
 ### AC-PERF-10 — Keystroke to preview, 20 MB document
 status: implemented

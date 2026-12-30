@@ -3,6 +3,7 @@ import { Text, type EditorState } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 
 import type { Result } from "../shared/ipc/result";
+import type { SessionCloseRequest } from "../shared/ipc/session";
 import { parseHexColor, relativeLuminance } from "../shared/settings/appearance";
 import { formatMessage } from "./core/messages";
 import { DraftScheduler } from "./core/draftScheduler";
@@ -27,18 +28,15 @@ import {
 } from "./editor/editor";
 import type { InstalledFeatures } from "./editor/featureWiring";
 import {
-  applyBackgrounds,
-  resetToThemeDefaults,
-  resolveSystemTheme,
-  watchSystemTheme,
-  type ResolvedTheme,
-} from "./features/background/background";
+  createBackgroundSettingsController,
+} from "./features/background/settingsController";
 import { beginStartup } from "./features/background/startup";
 import {
   featureEditorExtensions,
   installFeatures,
   rewriteFeatureHtml,
 } from "./features/registry";
+import { rewriteAssetFragment } from "./features/preview/rewriteAssets";
 import renderWorkerUrl from "./workers/render/render.worker.ts?worker&url";
 import {
   attachDocument,
@@ -49,6 +47,7 @@ import {
   onSessionCloseRequest,
   readyForOpenRequests,
   sendChanges,
+  saveSettings,
   toggleFullScreen,
 } from "./platform/api";
 import { DocumentClosePrompt } from "./tabs/closePrompt";
@@ -83,6 +82,7 @@ let editor: EditorView;
 let lifecycle: DocumentLifecycle;
 let documentCommands: DocumentCommands | null = null;
 let installedFeatures: InstalledFeatures;
+let flushBackgroundSettings: () => Promise<void> = () => Promise.resolve();
 
 function showStatus(message = ""): void {
   statusFromPreview = false;
@@ -98,8 +98,13 @@ function showPreviewStatus(message = ""): void {
 }
 
 function showPreviewError(message = ""): void {
-  previewError.textContent = message;
-  previewError.hidden = message === "";
+  const hidden = message === "";
+  if (previewError.textContent !== message) {
+    previewError.textContent = message;
+  }
+  if (previewError.hidden !== hidden) {
+    previewError.hidden = hidden;
+  }
 }
 
 function updateTitle(): void {
@@ -127,6 +132,10 @@ const renderController = new RenderController({
   preview,
   restartMessage: formatMessage("preview.workerRestarted", {}),
   rewriteHtml: (html) => rewriteFeatureHtml(html, {
+    windowId,
+    grant: activeDocument?.grant ?? null,
+  }),
+  rewriteFragment: (fragment) => rewriteAssetFragment(fragment, {
     windowId,
     grant: activeDocument?.grant ?? null,
   }),
@@ -419,8 +428,13 @@ documentCommands = new DocumentCommands({
 });
 
 onOpenRequest((request) => lifecycle.handleOpenRequest(request));
+async function handleSessionClose(request: SessionCloseRequest): Promise<void> {
+  await flushBackgroundSettings();
+  await lifecycle.handleSessionClose(request);
+}
+
 onSessionCloseRequest((request) => {
-  void lifecycle.handleSessionClose(request).catch(showUnexpectedError);
+  void handleSessionClose(request).catch(showUnexpectedError);
 });
 
 window.addEventListener("dragover", (event) => {
@@ -431,19 +445,17 @@ window.addEventListener("drop", (event) => {
 });
 
 async function loadBackgroundSettings(): Promise<void> {
-  const settingsResult = await loadSettings();
-  const applyTheme = (theme: ResolvedTheme): void => {
-    const editorText = settingsResult.ok
-      ? applyBackgrounds(
-        { editor: settingsResult.value.editor.background, preview: settingsResult.value.preview.background },
-        theme,
-      )
-      : resetToThemeDefaults(theme);
-    const colour = parseHexColor(editorText);
-    setEditorDarkTheme(editor, colour !== null && relativeLuminance(colour) > 0.5);
-  };
-  applyTheme(resolveSystemTheme());
-  watchSystemTheme(applyTheme);
+  const controller = createBackgroundSettingsController({
+    load: loadSettings,
+    save: saveSettings,
+    reportError: showUnexpectedError,
+    applyEditorTextColour: (editorText) => {
+      const colour = parseHexColor(editorText);
+      setEditorDarkTheme(editor, colour !== null && relativeLuminance(colour) > 0.5);
+    },
+  });
+  flushBackgroundSettings = () => controller.flush();
+  await controller.start();
 }
 
 async function initialize(): Promise<void> {

@@ -32,24 +32,22 @@ async function previewPosition(
 ): Promise<PreviewPosition> {
   return preview.evaluate((element) => {
     const top = element.getBoundingClientRect().top;
-    const findVisibleBlock = (): HTMLElement | null => {
-      const sections = element.querySelectorAll<HTMLElement>(".preview-section");
-      if (sections.length > 0) {
-        for (const section of sections) {
-          if (section.getBoundingClientRect().bottom <= top) continue;
-          for (const page of section.querySelectorAll<HTMLElement>(".preview-page")) {
-            if (page.getBoundingClientRect().bottom <= top) continue;
-            for (const block of page.querySelectorAll<HTMLElement>(".preview-block")) {
-              if (block.getBoundingClientRect().bottom > top) return block;
-            }
-          }
+    const findVisibleBlock = (container: Element): HTMLElement | null => {
+      for (const child of container.children) {
+        if (!(child instanceof HTMLElement) || child.getBoundingClientRect().bottom <= top) {
+          continue;
         }
-        return null;
+        if (child.classList.contains("preview-block")) return child;
+        if (child.matches(
+          ".preview-document, .preview-chapter, .preview-section, .preview-page",
+        )) {
+          const block = findVisibleBlock(child);
+          if (block !== null) return block;
+        }
       }
-      return [...element.querySelectorAll<HTMLElement>(".preview-block")]
-        .find((candidate) => candidate.getBoundingClientRect().bottom > top) ?? null;
+      return null;
     };
-    const block = findVisibleBlock();
+    const block = findVisibleBlock(element);
     return { blockId: block?.dataset["blockId"] ?? "", line: block?.dataset["line"] ?? "" };
   });
 }
@@ -61,24 +59,22 @@ async function positionDuringResizeSettle(
   return preview.evaluate(async (element, expectedPosition) => {
     const read = (): PreviewPosition => {
       const top = element.getBoundingClientRect().top;
-      const findVisibleBlock = (): HTMLElement | null => {
-        const sections = element.querySelectorAll<HTMLElement>(".preview-section");
-        if (sections.length > 0) {
-          for (const section of sections) {
-            if (section.getBoundingClientRect().bottom <= top) continue;
-            for (const page of section.querySelectorAll<HTMLElement>(".preview-page")) {
-              if (page.getBoundingClientRect().bottom <= top) continue;
-              for (const block of page.querySelectorAll<HTMLElement>(".preview-block")) {
-                if (block.getBoundingClientRect().bottom > top) return block;
-              }
-            }
+      const findVisibleBlock = (container: Element): HTMLElement | null => {
+        for (const child of container.children) {
+          if (!(child instanceof HTMLElement) || child.getBoundingClientRect().bottom <= top) {
+            continue;
           }
-          return null;
+          if (child.classList.contains("preview-block")) return child;
+          if (child.matches(
+            ".preview-document, .preview-chapter, .preview-section, .preview-page",
+          )) {
+            const block = findVisibleBlock(child);
+            if (block !== null) return block;
+          }
         }
-        return [...element.querySelectorAll<HTMLElement>(".preview-block")]
-          .find((candidate) => candidate.getBoundingClientRect().bottom > top) ?? null;
+        return null;
       };
-      const block = findVisibleBlock();
+      const block = findVisibleBlock(element);
       return { blockId: block?.dataset["blockId"] ?? "", line: block?.dataset["line"] ?? "" };
     };
     const startedAt = performance.now();
@@ -298,6 +294,8 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
       }).toBe("true");
       await preview.evaluate((element) => { element.scrollTop = element.scrollHeight / 2; });
       const topBlock = await previewPosition(preview);
+      expect(topBlock.blockId).not.toBe("");
+      expect(topBlock.line).not.toBe("");
       const [measurements] = await Promise.all([
         page.evaluate(async () => {
           const frames: number[] = [];
