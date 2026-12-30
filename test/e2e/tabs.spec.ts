@@ -135,6 +135,58 @@ test("two tabs keep their own text, cursor, selection, scroll and undo history",
   }
 });
 
+test("preview-only tab switches preserve each editor scroll position", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "solidmd-hidden-tabs-"));
+  const alpha = path.join(directory, "first.md");
+  const beta = path.join(directory, "second.md");
+  const fixture = path.join(repositoryRoot, "test/fixtures/big/large-50kb.md");
+  await fs.copyFile(fixture, alpha);
+  await fs.copyFile(fixture, beta);
+  const { application, page } = await launchEditor(alpha);
+  try {
+    const scrollTop = () => scroller(page).evaluate((element) => element.scrollTop);
+    const settledScrollTop = () => scroller(page).evaluate(async (element) => {
+      await new Promise<void>((resolve) => requestAnimationFrame(() =>
+        requestAnimationFrame(() => resolve())));
+      return element.scrollTop;
+    });
+    await expect(page.getByTestId("editor").locator(".cm-content")).toBeVisible();
+    await scroller(page).hover();
+    await page.mouse.wheel(0, 6659);
+    await expect.poll(scrollTop).toBeGreaterThan(500);
+    const firstTop = await settledScrollTop();
+    expect(firstTop).toBeGreaterThan(500);
+    await openWithMenu(application, page, beta);
+    await expect(tab(page, "second.md")).toHaveAttribute("aria-selected", "true");
+    await scroller(page).hover();
+    await page.mouse.wheel(0, 3100);
+    await expect.poll(scrollTop).toBeGreaterThan(500);
+    const secondTop = await settledScrollTop();
+    expect(secondTop).toBeGreaterThan(500);
+    expect(secondTop).not.toBe(firstTop);
+
+    await clickMenuItem(application, "view-preview");
+    await expect(scroller(page)).toBeHidden();
+    await tab(page, "first.md").click();
+    await tab(page, "second.md").click();
+    await tab(page, "first.md").click();
+    await clickMenuItem(application, "view-split");
+    await expect.poll(scrollTop).toBe(firstTop);
+
+    await scroller(page).hover();
+    await page.mouse.wheel(0, -800);
+    await expect.poll(scrollTop).toBeLessThan(firstTop - 500);
+    const userScrollTop = await settledScrollTop();
+    await tab(page, "second.md").click();
+    await expect.poll(scrollTop).toBe(secondTop);
+    await tab(page, "first.md").click();
+    await expect.poll(scrollTop).toBe(userScrollTop);
+  } finally {
+    await closeEditor(application, page);
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("switching back reconnects the same preview blocks without appending", {
   tag: "@AC-R4-01",
   annotation: { type: "AC-R4-01" },
