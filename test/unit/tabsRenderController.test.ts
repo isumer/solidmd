@@ -92,6 +92,26 @@ describe("render controller", () => {
     expect(workers).toHaveLength(1);
   });
 
+  it("AC-PERF-03: queues attach and change messages before start and flushes them in order", async () => {
+    const { instance } = await controller(() => null, false);
+
+    instance.attachVersion({ docId: "early", epoch: 1, version: 0 }, "opened text");
+    instance.change({
+      op: "change", docId: "early", epoch: 1, fromVersion: 0, toVersion: 1, changes: [],
+    });
+
+    expect(workers).toHaveLength(0);
+
+    instance.start();
+    instance.start();
+
+    expect(workers).toHaveLength(1);
+    expect(workers[0]?.messages.slice(0, 2)).toEqual([
+      { op: "attach", docId: "early", epoch: 1, version: 0, text: "opened text" },
+      { op: "change", docId: "early", epoch: 1, fromVersion: 0, toVersion: 1, changes: [] },
+    ]);
+  });
+
   it("AC-PERF-11: attach reuses the text the caller supplies", async () => {
     const document = item();
     const { instance } = await controller(() => document);

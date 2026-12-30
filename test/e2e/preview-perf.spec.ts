@@ -706,24 +706,42 @@ async function readKeystrokeTimings(page: Page): Promise<SlowKeystrokeTiming[]> 
     if (probe.measures.length === 0) {
       throw new Error("AC-PERF-02 keystroke probe missed the latency measure");
     }
-    return probe.measures.map((measure) => {
+    const correlationError = (
+      reason: string,
+      index: number,
+      start: number,
+      end: number,
+      renderId?: number,
+    ): Error => {
+      const distance = (time: number): number => Math.max(start - time, time - end, 0);
+      const nearby = <T extends { start: number }>(entries: readonly T[]): T[] =>
+        entries.slice().sort((left, right) => distance(left.start) - distance(right.start))
+          .slice(0, 4);
+      return new Error(`AC-PERF-02 keystroke probe ${reason}: ${JSON.stringify({
+        sample: index + 1,
+        measure: { start, end },
+        renderId,
+        renders: nearby(probe.renders),
+        responses: nearby(probe.responses),
+        applies: nearby(probe.applies),
+      })}`);
+    };
+
+    return probe.measures.map((measure, index) => {
       const end = measure.start + measure.duration;
       const render = probe.renders.find((entry) =>
         entry.start >= measure.start && entry.start <= end);
       if (render === undefined) {
-        throw new Error("AC-PERF-02 keystroke probe missed the render request");
+        throw correlationError("missed the render request", index, measure.start, end);
       }
       const response = probe.responses.find((entry) => entry.id === render.id);
       if (response === undefined) {
-        throw new Error("AC-PERF-02 keystroke probe missed the matching response");
+        throw correlationError("missed the matching response", index, measure.start, end, render.id);
       }
       const apply = probe.applies.find((entry) =>
         entry.start >= measure.start && entry.start <= end && entry.end >= end);
       if (apply === undefined) {
-        throw new Error(
-          `AC-PERF-02 keystroke probe missed the measured apply interval: ` +
-          `measure=${String(measure.start)}..${String(end)}`,
-        );
+        throw correlationError("missed the measured apply interval", index, measure.start, end, render.id);
       }
       return {
         id: render.id,
