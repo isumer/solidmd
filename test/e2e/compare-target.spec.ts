@@ -24,13 +24,16 @@ for (const scenario of ["tab switch", "closed target", "equal text", "second vie
     await Promise.all([fs.writeFile(left, source), fs.writeFile(right, original), fs.writeFile(twin, original)]);
     const { application, page } = await launchEditor(scenario === "equal text" ? twin : left);
     try {
-      const open = async (file: string): Promise<void> => {
+      const tab = (name: string) => page.getByTestId("tabs").locator(`[data-name="${name}.txt"]`);
+      const editor = page.getByTestId("editor").locator(".cm-content");
+      const open = async (file: string, name: string, content: string): Promise<void> => {
         await stubOpenDialog(application, file);
         await clickMenuItem(application, "file-open");
+        await expect(tab(name)).toHaveAttribute("aria-selected", "true");
+        await expect(editor.locator(".cm-line")).toHaveText(content.split("\n"));
       };
-      const tab = (name: string) => page.getByTestId("tabs").locator(`[data-name="${name}.txt"]`);
-      if (scenario === "equal text") await open(left);
-      await open(right);
+      if (scenario === "equal text") await open(left, "left", source);
+      await open(right, "right", original);
       if (scenario === "second view") {
         await tab("right").click({ button: "right" });
         await page.getByRole("button", { name: "Clone to Other View" }).click();
@@ -38,13 +41,18 @@ for (const scenario of ["tab switch", "closed target", "equal text", "second vie
       }
       await clickMenuItem(application, "file-compare-open");
       const compare = page.getByTestId("compare-view");
+      await expect(compare.getByTestId("compare-left-heading")).toHaveText("left.txt");
+      await expect(compare.getByTestId("compare-right-heading")).toHaveText("right.txt");
       const apply = compare.getByTestId("compare-apply-1");
       await expect(apply).toBeVisible();
       if (scenario === "closed target") await tab("right").getByTestId("tab-close").click();
       if (scenario === "tab switch" || scenario === "second view") await tab("left").click();
-      if (scenario === "equal text") await tab("twin").click();
+      if (scenario === "equal text") {
+        await tab("twin").click();
+        await expect(tab("twin")).toHaveAttribute("aria-selected", "true");
+        await expect(editor.locator(".cm-line")).toHaveText(original.split("\n"));
+      }
 
-      const editor = page.getByTestId("editor").locator(".cm-content");
       if (scenario === "history") {
         await apply.click();
         await expect(compare.locator(".compare-overview-marker")).toHaveCount(1);
