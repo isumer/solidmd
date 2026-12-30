@@ -43,15 +43,12 @@ interface RenderChunk {
   startLine: number;
   endLine: number;
   rendered: boolean;
-  // Raw rendered HTML lets reference changes update published chunks.
-  html: string | null;
   labels: Set<string>;
   definitionCandidate: boolean;
 }
 
 interface PreparedBlock {
   block: RenderBlock;
-  html: string;
   labels: Set<string>;
 }
 
@@ -91,6 +88,13 @@ function textReader(document: Text): LineReader {
     length: document.lines,
     line: (index) => document.line(index + 1).text,
   };
+}
+
+function sliceLines(document: Text, startLine: number, endLine: number): string {
+  const from = document.line(startLine + 1).from;
+  const to = document.line(endLine).to;
+  const text = document.sliceString(from, to);
+  return endLine < document.lines ? `${text}\n` : text;
 }
 
 function sourceOf(lines: LineReader, startLine: number, endLine: number): string {
@@ -173,6 +177,7 @@ export class IncrementalRenderState {
   private pendingLineShifts: RenderLineShift[] = [];
   private pendingBlock: PreparedBlock | null = null;
   private references: Record<string, ReferenceDefinition> = {};
+  private hasReferences = false;
   private segments: LineSegment[] = [{ start: 0, base: 0 }];
   private nextId = 1;
   private lineWrites = 0;
@@ -648,7 +653,6 @@ export class IncrementalRenderState {
       startLine,
       endLine,
       rendered: false,
-      html: null,
       labels: new Set(),
       definitionCandidate: false,
     };
@@ -667,7 +671,7 @@ export class IncrementalRenderState {
   private prepare(chunk: RenderChunk, index: number): PreparedBlock {
     const startLine = this.startOf(index);
     const endLine = this.endOf(index);
-    const source = sourceOf(textReader(this.document), startLine, endLine);
+    const source = sliceLines(this.document, startLine, endLine);
     const html = this.renderText(source, this.environment());
     return {
       block: {
@@ -676,7 +680,6 @@ export class IncrementalRenderState {
         endLine,
         html: shiftChunkDataLines(html, startLine),
       },
-      html,
       labels: referenceLabels(source),
     };
   }
@@ -685,13 +688,12 @@ export class IncrementalRenderState {
     chunk.labels = prepared.labels;
     chunk.rendered = true;
     this.unrendered -= 1;
-    chunk.html = prepared.html;
     this.dirty.delete(chunk);
   }
 
   private environment(): RenderEnvironment {
     const environment: RenderEnvironment = { dataLinePrefix: DATA_LINE_PREFIX };
-    if (Object.keys(this.references).length > 0) {
+    if (this.hasReferences) {
       environment.references = { ...this.references };
     }
     return environment;
@@ -723,6 +725,7 @@ export class IncrementalRenderState {
     }
     this.pendingBlock = null;
     this.references = next;
+    this.hasReferences = Object.keys(next).length > 0;
     for (const chunk of this.chunks) {
       if (!chunk.rendered) {
         continue;

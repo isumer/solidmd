@@ -129,22 +129,30 @@ describe("compare worker", () => {
       postMessage: vi.fn(),
     };
     vi.stubGlobal("self", workerScope);
-    vi.resetModules();
-    await import("../../src/renderer/features/compare/compare.worker");
+    try {
+      vi.resetModules();
+      await import("../../src/renderer/features/compare/compare.worker");
 
-    workerScope.onmessage?.({ data: "invalid" } as MessageEvent<unknown>);
-    workerScope.onmessage?.({ data: {
-      id: 2,
-      left: "old",
-      right: "new",
-      highlight: "words",
-    } } as MessageEvent<unknown>);
+      const request = { id: 2, left: "old", right: "new", highlight: "words" };
+      workerScope.onmessage?.({ data: "invalid" } as MessageEvent<unknown>);
+      workerScope.onmessage?.({ data: request } as MessageEvent<unknown>);
+      workerScope.onmessage?.({ data: { comparePhaseRequest: { ...request, extra: true } } } as MessageEvent<unknown>);
+      workerScope.onmessage?.({ data: { comparePhaseRequest: { ...request, id: 3 } } } as MessageEvent<unknown>);
+      workerScope.onmessage?.({ data: { ...request, id: 4 } } as MessageEvent<unknown>);
 
-    expect(workerScope.postMessage).toHaveBeenCalledOnce();
-    expect(workerScope.postMessage).toHaveBeenCalledWith(expect.objectContaining({
-      id: 2,
-      ok: true,
-      state: expect.objectContaining({ changeCount: 1 }),
-    }));
+      expect(workerScope.postMessage).toHaveBeenCalledTimes(3);
+      const plain = workerScope.postMessage.mock.calls[0]?.[0];
+      const traced = workerScope.postMessage.mock.calls[1]?.[0];
+      expect(plain).toMatchObject({ id: 2, ok: true, state: { changeCount: 1 } });
+      expect(plain).not.toHaveProperty("comparePhaseTrace");
+      expect(traced).toMatchObject({
+        id: 3, ok: true, state: { changeCount: 1 },
+        comparePhaseTrace: { timeOrigin: performance.timeOrigin, receiveAt: expect.any(Number), postAt: expect.any(Number) },
+      });
+      expect(traced.comparePhaseTrace.postAt).toBeGreaterThanOrEqual(traced.comparePhaseTrace.receiveAt);
+      expect(workerScope.postMessage.mock.calls[2]?.[0]).not.toHaveProperty("comparePhaseTrace");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

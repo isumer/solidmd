@@ -1,3 +1,5 @@
+import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 
 import { expect, test } from "@playwright/test";
@@ -11,8 +13,10 @@ import {
   fixturePath,
   launchEditor,
   PRIMARY_MODIFIER,
+  readTextOrNull,
   removeProfileDirectory,
   repositoryRoot,
+  stubSaveDialog,
 } from "./helpers";
 
 const largeFixturePath = path.join(repositoryRoot, "test/fixtures/big/large-50kb.md");
@@ -28,24 +32,22 @@ async function previewPosition(
 ): Promise<PreviewPosition> {
   return preview.evaluate((element) => {
     const top = element.getBoundingClientRect().top;
-    const findVisibleBlock = (): HTMLElement | null => {
-      const sections = element.querySelectorAll<HTMLElement>(".preview-section");
-      if (sections.length > 0) {
-        for (const section of sections) {
-          if (section.getBoundingClientRect().bottom <= top) continue;
-          for (const page of section.querySelectorAll<HTMLElement>(".preview-page")) {
-            if (page.getBoundingClientRect().bottom <= top) continue;
-            for (const block of page.querySelectorAll<HTMLElement>(".preview-block")) {
-              if (block.getBoundingClientRect().bottom > top) return block;
-            }
-          }
+    const findVisibleBlock = (container: Element): HTMLElement | null => {
+      for (const child of container.children) {
+        if (!(child instanceof HTMLElement) || child.getBoundingClientRect().bottom <= top) {
+          continue;
         }
-        return null;
+        if (child.classList.contains("preview-block")) return child;
+        if (child.matches(
+          ".preview-document, .preview-chapter, .preview-section, .preview-page",
+        )) {
+          const block = findVisibleBlock(child);
+          if (block !== null) return block;
+        }
       }
-      return [...element.querySelectorAll<HTMLElement>(".preview-block")]
-        .find((candidate) => candidate.getBoundingClientRect().bottom > top) ?? null;
+      return null;
     };
-    const block = findVisibleBlock();
+    const block = findVisibleBlock(element);
     return { blockId: block?.dataset["blockId"] ?? "", line: block?.dataset["line"] ?? "" };
   });
 }
@@ -57,24 +59,22 @@ async function positionDuringResizeSettle(
   return preview.evaluate(async (element, expectedPosition) => {
     const read = (): PreviewPosition => {
       const top = element.getBoundingClientRect().top;
-      const findVisibleBlock = (): HTMLElement | null => {
-        const sections = element.querySelectorAll<HTMLElement>(".preview-section");
-        if (sections.length > 0) {
-          for (const section of sections) {
-            if (section.getBoundingClientRect().bottom <= top) continue;
-            for (const page of section.querySelectorAll<HTMLElement>(".preview-page")) {
-              if (page.getBoundingClientRect().bottom <= top) continue;
-              for (const block of page.querySelectorAll<HTMLElement>(".preview-block")) {
-                if (block.getBoundingClientRect().bottom > top) return block;
-              }
-            }
+      const findVisibleBlock = (container: Element): HTMLElement | null => {
+        for (const child of container.children) {
+          if (!(child instanceof HTMLElement) || child.getBoundingClientRect().bottom <= top) {
+            continue;
           }
-          return null;
+          if (child.classList.contains("preview-block")) return child;
+          if (child.matches(
+            ".preview-document, .preview-chapter, .preview-section, .preview-page",
+          )) {
+            const block = findVisibleBlock(child);
+            if (block !== null) return block;
+          }
         }
-        return [...element.querySelectorAll<HTMLElement>(".preview-block")]
-          .find((candidate) => candidate.getBoundingClientRect().bottom > top) ?? null;
+        return null;
       };
-      const block = findVisibleBlock();
+      const block = findVisibleBlock(element);
       return { blockId: block?.dataset["blockId"] ?? "", line: block?.dataset["line"] ?? "" };
     };
     const startedAt = performance.now();
@@ -145,6 +145,7 @@ async function measureInputAfterTransition(
 }
 
 test("AC-R2-01: the View menu switches all pane modes", async () => {
+  const expectedText = await fs.readFile(largeFixturePath, "utf8");
   const { application, page } = await launchEditor(largeFixturePath);
   try {
     const editor = page.getByTestId("editor");
@@ -181,6 +182,16 @@ test("AC-R2-01: the View menu switches all pane modes", async () => {
     expect(await editor.locator(".cm-scroller").evaluate((element) => element.scrollTop))
       .toBe(editorScroll);
     expect(await preview.evaluate((element) => element.scrollTop)).toBe(previewScroll);
+    // CodeMirror's DOM is virtualized. Save As captures the whole document.
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "solidmd-view-document-"));
+    try {
+      const savedPath = path.join(directory, "document.md");
+      await stubSaveDialog(application, savedPath);
+      await clickMenuItem(application, "file-save-as");
+      await expect.poll(() => readTextOrNull(savedPath)).toBe(expectedText);
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
     await page.keyboard.press(DOCUMENT_START);
     await expect(editor.locator(".cm-content")).toContainText(firstLine ?? "");
   } finally {
@@ -283,6 +294,8 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
       }).toBe("true");
       await preview.evaluate((element) => { element.scrollTop = element.scrollHeight / 2; });
       const topBlock = await previewPosition(preview);
+      expect(topBlock.blockId).not.toBe("");
+      expect(topBlock.line).not.toBe("");
       const [measurements] = await Promise.all([
         page.evaluate(async () => {
           const frames: number[] = [];
