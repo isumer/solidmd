@@ -4,12 +4,24 @@ import {
   type PageGeometry,
   type SyncAnchor,
 } from "./mapping";
+import { resizeScrollDirection } from "./resizeInput";
 
 const ENABLED_STORAGE_KEY = "syncScroll.enabled";
+const RESIZE_INPUT_MS = 50;
+type SyncPane = "editor" | "preview";
+
+interface ResizeScrollPermit {
+  readonly epoch: string;
+  readonly pane: SyncPane;
+  readonly expiresAt: number;
+  readonly scrollTop: number;
+  readonly direction: number;
+}
 
 export interface SyncScrollControllerOptions {
   readonly blockLine: (element: HTMLElement) => number;
   readonly editorScroll: HTMLElement;
+  readonly getResizeEpoch?: () => string | undefined;
   readonly isActive?: () => boolean;
   readonly preview: HTMLElement;
   readonly requestFrame?: (callback: FrameRequestCallback) => number;
@@ -33,8 +45,11 @@ export class SyncScrollController {
   private pageGeometry: PageGeometry[] = [];
   private previewMaxTop = 0;
   private previewTargetTop: number | null = null;
+  private previewTargetEpoch: string | undefined;
   private lastPreviewLine: number | null = null;
   private previewCanDriveEditor = true;
+  private resizeInput: ResizeScrollPermit | null = null;
+  private disposed = false;
   private readonly requestFrame: (callback: FrameRequestCallback) => number;
   private readonly isActive: () => boolean;
   private readonly mutationObserver: MutationObserver;
@@ -44,12 +59,17 @@ export class SyncScrollController {
     this.requestFrame = options.requestFrame ?? ((callback) => requestAnimationFrame(callback));
     this.isActive = options.isActive ?? (() => true);
     this.documentRoot = options.preview.firstElementChild;
+    window.addEventListener("pagehide", this.onPageHide, { once: true });
     options.editorScroll.addEventListener("scroll", this.onEditorScroll, { passive: true });
-    options.editorScroll.addEventListener("keydown", this.onEditorInput);
+    options.editorScroll.addEventListener("keydown", this.onEditorInput, true);
+    options.editorScroll.addEventListener("wheel", this.onEditorInput, { passive: true });
     options.editorScroll.addEventListener("pointerdown", this.onEditorInput, { passive: true });
+    options.editorScroll.addEventListener("pointermove", this.onEditorInput, { passive: true });
     options.preview.addEventListener("scroll", this.onPreviewScroll, { passive: true });
     options.preview.addEventListener("pointerdown", this.onPreviewInput, { passive: true });
+    options.preview.addEventListener("pointermove", this.onPreviewInput, { passive: true });
     options.preview.addEventListener("wheel", this.onPreviewInput, { passive: true });
+    options.preview.addEventListener("keydown", this.onPreviewInput, true);
     options.preview.addEventListener(
       "contentvisibilityautostatechange",
       this.onContentVisibilityChange,
@@ -95,12 +115,19 @@ export class SyncScrollController {
   }
 
   dispose(): void {
+    this.disposed = true;
+    this.resizeInput = null;
+    window.removeEventListener("pagehide", this.onPageHide);
     this.options.editorScroll.removeEventListener("scroll", this.onEditorScroll);
-    this.options.editorScroll.removeEventListener("keydown", this.onEditorInput);
+    this.options.editorScroll.removeEventListener("keydown", this.onEditorInput, true);
+    this.options.editorScroll.removeEventListener("wheel", this.onEditorInput);
     this.options.editorScroll.removeEventListener("pointerdown", this.onEditorInput);
+    this.options.editorScroll.removeEventListener("pointermove", this.onEditorInput);
     this.options.preview.removeEventListener("scroll", this.onPreviewScroll);
     this.options.preview.removeEventListener("pointerdown", this.onPreviewInput);
+    this.options.preview.removeEventListener("pointermove", this.onPreviewInput);
     this.options.preview.removeEventListener("wheel", this.onPreviewInput);
+    this.options.preview.removeEventListener("keydown", this.onPreviewInput, true);
     this.options.preview.removeEventListener(
       "contentvisibilityautostatechange",
       this.onContentVisibilityChange,
@@ -111,12 +138,18 @@ export class SyncScrollController {
     if (this.anchorTimer !== null) clearTimeout(this.anchorTimer);
   }
 
+  private readonly onPageHide = (): void => this.dispose();
+
   private readonly onEditorScroll = (): void => {
     if (!this.enabled || !this.isActive() || this.editorFrame) return;
+    const epoch = this.options.getResizeEpoch?.();
+    if (epoch !== undefined &&
+      !this.consumeResizeInput("editor", epoch, this.options.editorScroll.scrollTop)) return;
     this.editorFrame = true;
     this.requestFrame(() => {
       this.editorFrame = false;
-      if (!this.isActive()) return;
+      if (this.disposed || !this.enabled || !this.isActive() ||
+        this.options.getResizeEpoch?.() !== epoch) return;
       const line = this.options.sourceLineAtEditorTop();
       if (this.editorTargetLine !== null && Math.abs(line - this.editorTargetLine) <= 1) return;
       this.editorTargetLine = null;
@@ -131,13 +164,39 @@ export class SyncScrollController {
     });
   };
 
-  private readonly onEditorInput = (): void => {
-    this.previewCanDriveEditor = false;
+  private readonly onEditorInput = (event: Event): void => {
+    const permit = this.recordResizeInput("editor", event);
+    if (event.type !== "pointermove" || permit) this.previewCanDriveEditor = false;
   };
 
-  private readonly onPreviewInput = (): void => {
-    this.previewCanDriveEditor = true;
+  private readonly onPreviewInput = (event: Event): void => {
+    const permit = this.recordResizeInput("preview", event);
+    if (event.type !== "pointermove" || permit) this.previewCanDriveEditor = true;
   };
+
+  private recordResizeInput(pane: SyncPane, event: Event): boolean {
+    const epoch = this.options.getResizeEpoch?.();
+    if (epoch === undefined) return false;
+    if (event.type === "pointermove" && (!(event instanceof MouseEvent) || event.buttons !== 1)) {
+      return false;
+    }
+    const element = pane === "editor" ? this.options.editorScroll : this.options.preview;
+    const direction = resizeScrollDirection(event, element, pane === "preview");
+    this.resizeInput = direction === null ? null : {
+      epoch, pane, direction, scrollTop: element.scrollTop,
+      expiresAt: performance.now() + RESIZE_INPUT_MS,
+    };
+    return direction !== null;
+  }
+
+  private consumeResizeInput(pane: SyncPane, epoch: string, top: number): boolean {
+    const permit = this.resizeInput;
+    if (permit?.epoch !== epoch || permit.pane !== pane) return false;
+    const delta = top - permit.scrollTop;
+    this.resizeInput = null;
+    return performance.now() <= permit.expiresAt && delta !== 0 &&
+      (permit.direction === 0 || Math.sign(delta) === permit.direction);
+  }
 
   private readonly onPreviewScroll = (): void => {
     if (this.anchorTimer !== null) this.scheduleDelayedRefresh(true, 250);
@@ -148,7 +207,13 @@ export class SyncScrollController {
       this.previewFrame || !this.hasAnchors()) {
       return;
     }
+    const epoch = this.options.getResizeEpoch?.();
+    if (epoch !== undefined && !this.consumeResizeInput("preview", epoch, top)) {
+      this.previewTargetTop = null;
+      return;
+    }
     this.previewTargetTop = top;
+    this.previewTargetEpoch = epoch;
     this.previewFrame = true;
     this.requestFrame(() => {
       this.previewFrame = false;
@@ -166,8 +231,10 @@ export class SyncScrollController {
   };
 
   private applyPreviewTarget(skipUnchanged: boolean): void {
-    if (!this.enabled || this.previewTargetTop === null || !this.hasAnchors()) return;
-    if (!this.isActive() || !this.previewCanDriveEditor) {
+    if (this.disposed || !this.enabled || this.previewTargetTop === null || !this.hasAnchors()) return;
+    const epoch = this.options.getResizeEpoch?.();
+    if (!this.isActive() || !this.previewCanDriveEditor || epoch !== this.previewTargetEpoch ||
+      (skipUnchanged && epoch !== undefined)) {
       this.previewTargetTop = null;
       return;
     }
@@ -181,7 +248,7 @@ export class SyncScrollController {
   }
 
   private refreshAndReapply(): void {
-    if (!this.isActive()) return;
+    if (this.disposed || !this.isActive()) return;
     this.refreshAnchors();
     this.applyPreviewTarget(true);
   }

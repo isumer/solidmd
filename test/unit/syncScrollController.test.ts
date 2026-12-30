@@ -4,6 +4,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SyncScrollController } from "../../src/renderer/features/sync-scroll/controller";
+import { resizeScrollDirection } from "../../src/renderer/features/sync-scroll/resizeInput";
 
 function rect(top: number, height: number): DOMRect {
   return {
@@ -21,7 +22,8 @@ function setup(initial: readonly PageFixture[] = [
   { line: 1, height: 100 },
   { line: 10, height: 200 },
   { line: 20, height: 240 },
-], initialBlockCount = 1, isActive: () => boolean = () => true) {
+], initialBlockCount = 1, isActive: () => boolean = () => true,
+getResizeEpoch?: () => string | undefined) {
   document.body.innerHTML = `<div id="editor"></div><div id="preview"></div>`;
   const editorScroll = document.querySelector<HTMLElement>("#editor");
   const preview = document.querySelector<HTMLElement>("#preview");
@@ -85,6 +87,7 @@ function setup(initial: readonly PageFixture[] = [
     blockLine: (element) => Number(element.dataset["line"]),
     editorScroll,
     isActive,
+    ...(getResizeEpoch === undefined ? {} : { getResizeEpoch }),
     preview,
     requestFrame: (callback) => {
       frames.push(callback);
@@ -122,10 +125,173 @@ function setup(initial: readonly PageFixture[] = [
   };
 }
 
+describe("resize scroll input", () => {
+  it("only treats vertical wheels and viewport navigation keys as scroll input", () => {
+    const pane = document.createElement("section");
+    expect(resizeScrollDirection(new WheelEvent("wheel", { deltaX: 80 }), pane, false)).toBeNull();
+    expect(resizeScrollDirection(new WheelEvent("wheel", { deltaY: 60, ctrlKey: true }), pane, false))
+      .toBeNull();
+    expect(resizeScrollDirection(new KeyboardEvent("keydown", { key: "PageUp" }), pane, false))
+      .toBe(-1);
+    expect(resizeScrollDirection(new KeyboardEvent("keydown", { key: "Home", altKey: true }),
+      pane, false)).toBeNull();
+    const prevented = new KeyboardEvent("keydown", { key: "End", cancelable: true });
+    prevented.preventDefault();
+    expect(resizeScrollDirection(prevented, pane, false)).toBeNull();
+    expect(resizeScrollDirection(new KeyboardEvent("keydown", { key: " " }), pane, false))
+      .toBeNull();
+  });
+
+  it("recognizes preview space scrolling without treating a button activation as scroll", () => {
+    const pane = document.createElement("section");
+    const button = document.createElement("button");
+    pane.append(button);
+    let direction: number | null | undefined;
+    pane.addEventListener("keydown", (event) => {
+      direction = resizeScrollDirection(event, pane, true);
+    });
+    pane.dispatchEvent(new KeyboardEvent("keydown", { key: " " }));
+    expect(direction).toBe(1);
+    pane.dispatchEvent(new KeyboardEvent("keydown", { key: " ", shiftKey: true }));
+    expect(direction).toBe(-1);
+    button.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
+    expect(direction).toBeNull();
+  });
+});
+
 describe("sync scroll controller", () => {
   beforeEach(() => {
     localStorage.clear();
     vi.useRealTimers();
+  });
+
+  it("ignores layout scroll events and queued writes during window resize", () => {
+    let epoch: string | undefined;
+    const { editorScroll, flush, preview, scrollEditorToLine, setEditorLine } =
+      setup(undefined, 1, undefined, () => epoch);
+    setEditorLine(20);
+    editorScroll.dispatchEvent(new Event("scroll"));
+    epoch = "1";
+    preview.scrollTop = 100;
+    preview.dispatchEvent(new Event("scroll"));
+    flush();
+    expect(preview.scrollTop).toBe(100);
+    expect(scrollEditorToLine).not.toHaveBeenCalled();
+    editorScroll.dispatchEvent(new Event("scroll"));
+    epoch = undefined;
+    flush();
+    expect(preview.scrollTop).toBe(100);
+  });
+
+  it("keeps user scrolling synchronized in both directions during a window resize", () => {
+    let epoch = "1";
+    const { editorScroll, flush, preview, scrollEditorToLine, setEditorLine } =
+      setup(undefined, 1, undefined, () => epoch);
+    setEditorLine(20);
+    editorScroll.dispatchEvent(new WheelEvent("wheel", { deltaY: 80 }));
+    editorScroll.scrollTop = 80;
+    editorScroll.dispatchEvent(new Event("scroll"));
+    flush();
+    expect(preview.scrollTop).toBe(300);
+    preview.dispatchEvent(new WheelEvent("wheel", { deltaY: -200 }));
+    preview.scrollTop = 100;
+    preview.dispatchEvent(new Event("scroll"));
+    flush();
+    expect(scrollEditorToLine).toHaveBeenCalledExactlyOnceWith(10);
+    epoch = "2";
+    preview.scrollTop = 200;
+    preview.dispatchEvent(new Event("scroll"));
+    flush();
+    expect(scrollEditorToLine).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not let a non-scroll key or content click authorize later resize scroll events", () => {
+    const { editorScroll, flush, preview, scrollEditorToLine, setEditorLine } =
+      setup(undefined, 1, undefined, () => "1");
+    setEditorLine(20);
+    editorScroll.dispatchEvent(new KeyboardEvent("keydown", { key: "a" }));
+    editorScroll.scrollTop = 100;
+    editorScroll.dispatchEvent(new Event("scroll"));
+    flush();
+    expect(preview.scrollTop).toBe(0);
+
+    preview.dispatchEvent(new MouseEvent("pointerdown", { button: 0, clientX: 30 }));
+    preview.scrollTop = 100;
+    preview.dispatchEvent(new Event("scroll"));
+    flush();
+    expect(scrollEditorToLine).not.toHaveBeenCalled();
+  });
+
+  it("consumes a resize wheel permit after one scroll and expires unused permits", () => {
+    const now = vi.spyOn(performance, "now").mockReturnValue(0);
+    const { editorScroll, flush, preview, setEditorLine } =
+      setup(undefined, 1, undefined, () => "1");
+    setEditorLine(20);
+    editorScroll.dispatchEvent(new WheelEvent("wheel", { deltaY: 80 }));
+    editorScroll.scrollTop = 80;
+    editorScroll.dispatchEvent(new Event("scroll"));
+    flush();
+    expect(preview.scrollTop).toBe(300);
+
+    setEditorLine(10);
+    editorScroll.scrollTop = 100;
+    editorScroll.dispatchEvent(new Event("scroll"));
+    flush();
+    expect(preview.scrollTop).toBe(300);
+
+    editorScroll.dispatchEvent(new WheelEvent("wheel", { deltaY: 80 }));
+    now.mockReturnValue(100);
+    editorScroll.scrollTop = 180;
+    editorScroll.dispatchEvent(new Event("scroll"));
+    flush();
+    expect(preview.scrollTop).toBe(300);
+  });
+
+  it("synchronizes a navigation key and a native scrollbar gesture during resize", () => {
+    const { editorScroll, flush, preview, scrollEditorToLine, setEditorLine } =
+      setup(undefined, 1, undefined, () => "1");
+    setEditorLine(20);
+    editorScroll.dispatchEvent(new KeyboardEvent("keydown", { key: "PageDown" }));
+    editorScroll.scrollTop = 80;
+    editorScroll.dispatchEvent(new Event("scroll"));
+    flush();
+    expect(preview.scrollTop).toBe(300);
+
+    Object.defineProperties(preview, {
+      clientWidth: { value: 780 },
+      offsetWidth: { value: 800 },
+    });
+    preview.dispatchEvent(new MouseEvent("pointerdown", { clientX: 790 }));
+    preview.scrollTop = 100;
+    preview.dispatchEvent(new Event("scroll"));
+    flush();
+    expect(scrollEditorToLine).toHaveBeenCalledExactlyOnceWith(10);
+
+    preview.scrollTop = 200;
+    preview.dispatchEvent(new Event("scroll"));
+    flush();
+    expect(scrollEditorToLine).toHaveBeenCalledTimes(1);
+
+    preview.dispatchEvent(new MouseEvent("pointermove", { clientX: 790, buttons: 0 }));
+    preview.scrollTop = 300;
+    preview.dispatchEvent(new Event("scroll"));
+    flush();
+    expect(scrollEditorToLine).toHaveBeenCalledTimes(1);
+
+    preview.dispatchEvent(new MouseEvent("pointermove", { clientX: 790, buttons: 1 }));
+    preview.scrollTop = 200;
+    preview.dispatchEvent(new Event("scroll"));
+    flush();
+    expect(scrollEditorToLine).toHaveBeenCalledTimes(2);
+  });
+
+  it("dispose prevents queued sync writes", () => {
+    const { editorScroll, flush, preview, setEditorLine } = setup();
+    setEditorLine(20);
+    editorScroll.dispatchEvent(new Event("scroll"));
+    window.dispatchEvent(new Event("pagehide"));
+    flush();
+    expect(preview.scrollTop).toBe(0);
   });
 
   it("AC-R3-01: maps the editor top line to the preview once per frame", () => {

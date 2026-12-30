@@ -96,10 +96,18 @@ test("AC-R3-02: preview scrolling brings the matching line into the editor", asy
 test("AC-R3-01 AC-R3-02: final-page headings synchronize in both directions", async () => {
   const { application, page } = await launchEditor(finalPageFixture);
   try {
+    const workspace = page.locator("#workspace");
+    await expect(workspace).toHaveAttribute("data-stable-pane-widths", "true");
+    const initialEditorWidth = await workspace.evaluate((element) =>
+      element.style.getPropertyValue("--editor-resize-width"));
     await application.evaluate(({ BrowserWindow }) => {
       BrowserWindow.getAllWindows()[0]?.setSize(900, 300);
     });
-    await expect.poll(() => page.evaluate(() => window.innerHeight)).toBeLessThan(300);
+    // Wait for viewport setup before driving programmatic scrolls in either pane.
+    await expect.poll(() => workspace.evaluate((element, initialWidth) =>
+      window.innerHeight < 300 &&
+      element.style.getPropertyValue("--editor-resize-width") !== initialWidth &&
+      !element.hasAttribute("data-resize-epoch"), initialEditorWidth)).toBe(true);
     const preview = page.getByTestId("preview");
     const finalPage = preview.locator(".preview-page").last();
     await expect(finalPage.getByRole("heading", { name: "Final Heading 08" })).toBeAttached();

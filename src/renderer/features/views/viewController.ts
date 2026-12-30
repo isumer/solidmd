@@ -6,6 +6,7 @@ const MIN_SHARE = 0.2;
 const MAX_SHARE = 0.8;
 const SIDEBAR_WIDTH = 220;
 const RESIZE_SETTLE_MS = 500;
+const RESIZE_CLEANUP_FALLBACK_MS = 100;
 
 export interface ViewControllerOptions {
   readonly divider: HTMLElement;
@@ -105,6 +106,11 @@ export class ViewController {
   private restoreEditorFocus = false;
   private restoreGeneration = 0;
   private resizeTimer: number | null = null;
+  private resizeEpoch = 0;
+  private resizeCleanupFrame: number | null = null;
+  private resizeCleanupTimer: number | null = null;
+  private disposed = false;
+  private readonly unsubscribeFullScreen?: () => void;
   private readonly enterFullScreen: () => Promise<void>;
   private readonly leaveFullScreen: () => Promise<void>;
 
@@ -127,6 +133,7 @@ export class ViewController {
     window.addEventListener("pointermove", this.drag);
     window.addEventListener("pointerup", this.endDrag);
     window.addEventListener("resize", this.resize);
+    window.addEventListener("pagehide", this.dispose, { once: true });
     for (const pane of [options.editorScroll, options.preview]) {
       if (pane === undefined) continue;
       pane.addEventListener("keydown", this.cancelScrollRestore, true);
@@ -135,7 +142,7 @@ export class ViewController {
     }
     if (options.onFullScreenChange !== undefined) {
       // OS full-screen exits (green button, menu, shortcut) must also drop focus mode.
-      options.onFullScreenChange(this.nativeFullScreenChanged);
+      this.unsubscribeFullScreen = options.onFullScreenChange(this.nativeFullScreenChanged);
     } else {
       // Esc can leave the OS full screen without a keydown reaching the page.
       document.addEventListener("fullscreenchange", this.fullScreenChanged);
@@ -227,7 +234,13 @@ export class ViewController {
   };
 
   private readonly resize = (): void => {
-    if (this.resizeTimer !== null) window.clearTimeout(this.resizeTimer);
+    if (this.resizeTimer === null) {
+      this.cancelResizeCleanup();
+      this.resizeEpoch += 1;
+      this.options.workspace.dataset["resizeEpoch"] = String(this.resizeEpoch);
+    } else {
+      window.clearTimeout(this.resizeTimer);
+    }
     this.resizeTimer = window.setTimeout(this.finishResize, RESIZE_SETTLE_MS);
   };
 
@@ -249,6 +262,43 @@ export class ViewController {
   private readonly finishResize = (): void => {
     this.resizeTimer = null;
     if (this.mode === "split") this.refreshPaneWidths();
+    const epoch = this.resizeEpoch;
+    const clear = (): void => {
+      if (epoch !== this.resizeEpoch) return;
+      this.cancelResizeCleanup();
+      delete this.options.workspace.dataset["resizeEpoch"];
+    };
+    // Scroll events from the final width write precede rAF, which may be suspended.
+    this.resizeCleanupFrame = requestAnimationFrame(clear);
+    this.resizeCleanupTimer = window.setTimeout(clear, RESIZE_CLEANUP_FALLBACK_MS);
+  };
+
+  private cancelResizeCleanup(): void {
+    if (this.resizeCleanupFrame !== null) cancelAnimationFrame(this.resizeCleanupFrame);
+    if (this.resizeCleanupTimer !== null) window.clearTimeout(this.resizeCleanupTimer);
+    this.resizeCleanupFrame = null;
+    this.resizeCleanupTimer = null;
+  }
+
+  private readonly dispose = (): void => {
+    this.disposed = true;
+    this.resizeEpoch += 1;
+    this.cancelScrollRestore();
+    if (this.resizeTimer !== null) window.clearTimeout(this.resizeTimer);
+    this.cancelResizeCleanup();
+    delete this.options.workspace.dataset["resizeEpoch"];
+    this.options.divider.removeEventListener("pointerdown", this.startDrag);
+    this.options.divider.removeEventListener("dblclick", this.resetDivider);
+    window.removeEventListener("pointermove", this.drag);
+    window.removeEventListener("pointerup", this.endDrag);
+    window.removeEventListener("resize", this.resize);
+    document.removeEventListener("fullscreenchange", this.fullScreenChanged);
+    this.unsubscribeFullScreen?.();
+    for (const pane of [this.options.editorScroll, this.options.preview]) {
+      pane?.removeEventListener("keydown", this.cancelScrollRestore, true);
+      pane?.removeEventListener("wheel", this.cancelScrollRestore);
+      pane?.removeEventListener("pointerdown", this.cancelScrollRestore);
+    }
   };
 
   private readonly cancelScrollRestore = (): void => {
@@ -299,6 +349,7 @@ export class ViewController {
   }
 
   private refreshPaneWidths(): void {
+    if (this.disposed) return;
     const editor = this.options.divider.previousElementSibling;
     const preview = this.options.preview;
     if (!(editor instanceof HTMLElement) || preview === undefined) return;
