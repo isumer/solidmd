@@ -249,6 +249,7 @@ const callbacks: EditorCallbacks = {
     }
     stateViews.set(document.id, 1);
     document.state = state;
+    window.recordCloneInputPhase?.("source-change");
     syncPeerEditor(document, 1, changes);
     queueDocumentChange(document, changes);
   },
@@ -268,6 +269,7 @@ const secondaryCallbacks: EditorCallbacks = {
     if (!document) return;
     stateViews.set(document.id, 2);
     document.state = state;
+    window.recordCloneInputPhase?.("source-change");
     syncPeerEditor(document, 2, changes);
     queueDocumentChange(document, changes);
   },
@@ -357,11 +359,13 @@ function syncPeerEditor(
   mirroring = true;
   peerDocumentState.applyingDocument = true;
   try {
+    window.recordCloneInputPhase?.("peer-dispatch-start");
     peer.dispatch({
       annotations: Transaction.addToHistory.of(false),
       changes,
       filter: false,
     });
+    window.recordCloneInputPhase?.("peer-dispatch-end");
   } finally {
     peerDocumentState.applyingDocument = false;
     mirroring = false;

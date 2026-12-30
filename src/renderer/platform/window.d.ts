@@ -78,6 +78,7 @@ interface Api {
 declare global {
   interface Window {
     api: Api;
+    recordCloneInputPhase?: (phase: string) => void;
   }
 }
 

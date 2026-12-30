@@ -432,34 +432,59 @@ test("AC-R4-11: cloned-view keystroke updates stay under 16 ms at p95", {
     await cloneAlpha(page);
     await editor(page, 1).click();
     await page.keyboard.press(DOCUMENT_START);
-    const measured: number[] = [];
+    const traceFlag = process.env["SOLIDMD_CLONE_INPUT_TRACE"];
+    const trace = traceFlag === undefined ? process.platform === "darwin" : traceFlag === "1";
+    const measured: Array<{ duration: number; trace: Array<[string, number]> }> = [];
     let prefix = "";
     for (let index = 0; index < SAMPLES + WARM_UP_SAMPLES; index += 1) {
       const value = String(index % 10);
       prefix += value;
-      const duration = await page.evaluate(async (input) => {
+      measured.push(await page.evaluate(async (input) => {
         const peer = document.querySelector("#editor-two .cm-content");
-        if (!peer) {
-          throw new Error("The cloned editor is missing.");
-        }
-        return new Promise<number>((resolve) => {
-          const started = performance.now();
-          const observer = new MutationObserver(() => {
-            if (peer.textContent?.startsWith(input.expected)) {
+        if (!peer) throw new Error("The cloned editor is missing.");
+        const trace: Array<[string, number]> = [];
+        const traceWindow = window as Window & { recordCloneInputPhase?: (phase: string) => void };
+        const record = (phase: string): void => {
+          if (trace.length < 12) trace.push([phase, performance.now()]);
+        };
+        if (input.trace) traceWindow.recordCloneInputPhase = record;
+        try {
+          return await new Promise<{ duration: number; trace: typeof trace }>((resolve) => {
+            const started = performance.now();
+            if (input.trace) trace.push(["start", started]);
+            const observer = new MutationObserver(() => {
+              if (!peer.textContent?.startsWith(input.expected)) return;
               observer.disconnect();
-              resolve(performance.now() - started);
-            }
+              const observed = performance.now();
+              if (input.trace) trace.push(["peer-observer", observed]);
+              resolve({ duration: observed - started, trace });
+            });
+            observer.observe(peer, { characterData: true, childList: true, subtree: true });
+            document.execCommand("insertText", false, input.value);
+            if (input.trace) record("exec-return");
           });
-          observer.observe(peer, { characterData: true, childList: true, subtree: true });
-          document.execCommand("insertText", false, input.value);
-        });
-      }, { expected: prefix, value });
-      measured.push(duration);
+        } finally {
+          if (input.trace) delete traceWindow.recordCloneInputPhase;
+        }
+      }, { expected: prefix, value, trace: trace && index >= WARM_UP_SAMPLES }));
     }
-    const samples = measured.slice(WARM_UP_SAMPLES);
+    const samples = measured.slice(WARM_UP_SAMPLES).map(({ duration }) => duration);
     const p95 = percentile(samples, 0.95);
     console.log(`AC-R4-11 clone keystroke: n=${String(samples.length)} p95=${p95.toFixed(2)} ms ` +
       `distribution=[${samples.map((value) => value.toFixed(2)).join(", ")}]`);
+    if (trace) {
+      const traces = measured.slice(WARM_UP_SAMPLES);
+      console.log("AC-PERF-12 phase data", JSON.stringify(traces));
+      for (const sample of traces) {
+        const phases = sample.trace.map(([phase]) => phase);
+        // Some platforms deliver the source editor update after execCommand returns.
+        expect(phases.filter((phase) => phase !== "exec-return")).toEqual([
+          "start", "source-change", "peer-dispatch-start", "peer-dispatch-end", "peer-observer",
+        ]);
+        expect(phases.filter((phase) => phase === "exec-return")).toHaveLength(1);
+        expect(phases.at(-1)).toBe("peer-observer");
+      }
+    }
     expect(samples).toHaveLength(SAMPLES);
     expect(p95).toBeLessThan(16);
   } finally {
