@@ -27,8 +27,24 @@ async function previewPosition(
 ): Promise<PreviewPosition> {
   return preview.evaluate((element) => {
     const top = element.getBoundingClientRect().top;
-    const block = [...element.querySelectorAll<HTMLElement>(".preview-block")]
-      .find((candidate) => candidate.getBoundingClientRect().bottom > top);
+    const findVisibleBlock = (): HTMLElement | null => {
+      const sections = element.querySelectorAll<HTMLElement>(".preview-section");
+      if (sections.length > 0) {
+        for (const section of sections) {
+          if (section.getBoundingClientRect().bottom <= top) continue;
+          for (const page of section.querySelectorAll<HTMLElement>(".preview-page")) {
+            if (page.getBoundingClientRect().bottom <= top) continue;
+            for (const block of page.querySelectorAll<HTMLElement>(".preview-block")) {
+              if (block.getBoundingClientRect().bottom > top) return block;
+            }
+          }
+        }
+        return null;
+      }
+      return [...element.querySelectorAll<HTMLElement>(".preview-block")]
+        .find((candidate) => candidate.getBoundingClientRect().bottom > top) ?? null;
+    };
+    const block = findVisibleBlock();
     return { blockId: block?.dataset["blockId"] ?? "", line: block?.dataset["line"] ?? "" };
   });
 }
@@ -40,8 +56,24 @@ async function positionDuringResizeSettle(
   return preview.evaluate(async (element, expectedPosition) => {
     const read = (): PreviewPosition => {
       const top = element.getBoundingClientRect().top;
-      const block = [...element.querySelectorAll<HTMLElement>(".preview-block")]
-        .find((candidate) => candidate.getBoundingClientRect().bottom > top);
+      const findVisibleBlock = (): HTMLElement | null => {
+        const sections = element.querySelectorAll<HTMLElement>(".preview-section");
+        if (sections.length > 0) {
+          for (const section of sections) {
+            if (section.getBoundingClientRect().bottom <= top) continue;
+            for (const page of section.querySelectorAll<HTMLElement>(".preview-page")) {
+              if (page.getBoundingClientRect().bottom <= top) continue;
+              for (const block of page.querySelectorAll<HTMLElement>(".preview-block")) {
+                if (block.getBoundingClientRect().bottom > top) return block;
+              }
+            }
+          }
+          return null;
+        }
+        return [...element.querySelectorAll<HTMLElement>(".preview-block")]
+          .find((candidate) => candidate.getBoundingClientRect().bottom > top) ?? null;
+      };
+      const block = findVisibleBlock();
       return { blockId: block?.dataset["blockId"] ?? "", line: block?.dataset["line"] ?? "" };
     };
     const startedAt = performance.now();
@@ -62,6 +94,23 @@ async function nativeFullScreen(
 ): Promise<boolean> {
   return application.evaluate(({ BrowserWindow }) =>
     BrowserWindow.getAllWindows()[0]?.isFullScreen() ?? false);
+}
+
+async function visibleEditorLines(
+  editor: import("@playwright/test").Locator,
+): Promise<string[]> {
+  return editor.evaluate((element) => {
+    const scroller = element.querySelector(".cm-scroller");
+    const viewport = scroller?.getBoundingClientRect();
+    if (viewport === undefined) return [];
+    return [...element.querySelectorAll(".cm-line")]
+      .filter((line) => {
+        const bounds = line.getBoundingClientRect();
+        return bounds.height > 0 &&
+          bounds.bottom > viewport.top && bounds.top < viewport.bottom;
+      })
+      .map((line) => line.textContent ?? "");
+  });
 }
 
 async function measureInputAfterTransition(
@@ -99,10 +148,18 @@ test("AC-R2-01: the View menu switches all pane modes", async () => {
   try {
     const editor = page.getByTestId("editor");
     const preview = page.getByTestId("preview");
+    const firstLine = await editor.locator(".cm-line").first().textContent();
     await editor.locator(".cm-content").click();
     await page.keyboard.press(DOCUMENT_END);
+    await expect.poll(() => editor.locator(".cm-scroller")
+      .evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+    const activeEditorLine = editor.locator(".cm-activeLine");
+    await expect(activeEditorLine).toBeInViewport();
     await preview.evaluate((element) => { element.scrollTop = 120; });
-    const text = await editor.locator(".cm-content").textContent();
+    // CodeMirror virtualises off-screen lines, so compare the visible viewport
+    // lines rather than the off-screen buffer around .cm-content.
+    const visibleLines = await visibleEditorLines(editor);
+    expect(visibleLines.length).toBeGreaterThan(0);
     const activeLine = await editor.locator(".cm-activeLine").textContent();
     const editorScroll = await editor.locator(".cm-scroller")
       .evaluate((element) => element.scrollTop);
@@ -118,11 +175,13 @@ test("AC-R2-01: the View menu switches all pane modes", async () => {
 
     await expect(editor).toBeVisible();
     await expect(preview).toBeVisible();
-    await expect(editor.locator(".cm-content")).toHaveText(text ?? "");
+    await expect.poll(() => visibleEditorLines(editor)).toEqual(visibleLines);
     await expect(editor.locator(".cm-activeLine")).toHaveText(activeLine ?? "");
     expect(await editor.locator(".cm-scroller").evaluate((element) => element.scrollTop))
       .toBe(editorScroll);
     expect(await preview.evaluate((element) => element.scrollTop)).toBe(previewScroll);
+    await page.keyboard.press(DOCUMENT_START);
+    await expect(editor.locator(".cm-content")).toContainText(firstLine ?? "");
   } finally {
     await closeEditor(application, page);
   }

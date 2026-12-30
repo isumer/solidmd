@@ -71,12 +71,15 @@ jobs:
         if: runner.os == 'Linux'
         run: npm run check:coverage
       - name: Build the app for end-to-end tests
+        id: build
         run: npm run build
       - name: Run performance end-to-end tests
         env:
           PLAYWRIGHT_JUNIT_OUTPUT_FILE: reports/perf-e2e-junit.xml
         run: node scripts/run-e2e.cjs test/e2e/preview-perf.spec.ts test/e2e/io-worker.spec.ts
       - name: Run remaining end-to-end tests
+        # A performance overrun must not hide the results of the other tests; the job still fails.
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: node scripts/run-e2e.cjs '^(?!.*(?:preview-perf|io-worker)\.spec\.ts$).*'
       - name: Merge end-to-end test reports
         shell: bash

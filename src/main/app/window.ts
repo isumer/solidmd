@@ -6,6 +6,7 @@ import {
   registerTrustedWindow,
   unregisterTrustedWindow,
 } from "../ipc/handle";
+import { WINDOW_CHANNELS } from "../../shared/ipc/window";
 import { APP_ENTRY_URL } from "./appProtocol";
 
 let mainWindow: BrowserWindow | null = null;
@@ -99,6 +100,18 @@ export function createWindow(
     if (!window.isDestroyed()) {
       window.show();
     }
+  });
+  const sendFullScreenChanged = (fullScreen: boolean): void => {
+    if (window.isDestroyed() || window.webContents.mainFrame.url !== APP_ENTRY_URL) {
+      return;
+    }
+    window.webContents.send(WINDOW_CHANNELS.fullScreenChanged, { fullScreen });
+  };
+  window.on("enter-full-screen", () => {
+    sendFullScreenChanged(true);
+  });
+  window.on("leave-full-screen", () => {
+    sendFullScreenChanged(false);
   });
   let closeAllowed = false;
   window.on("close", (event) => {
