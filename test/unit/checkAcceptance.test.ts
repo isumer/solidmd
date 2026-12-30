@@ -140,4 +140,26 @@ describe("acceptance report", () => {
     }
   });
 
+  it("keeps a current E2E failure when a split report has a stale pass", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "solidmd-acceptance-"));
+    const content = "### AC-PERF-07 — Fast preview\nstatus: implemented\nGiven a large document\n";
+    const testCase = '<testcase name="fast preview @AC-PERF-07">';
+    try {
+      await fs.mkdir(path.join(root, "reports"));
+      await Promise.all([
+        fs.writeFile(path.join(root, "reports", "e2e-junit.xml"),
+          testCase + "<failure /></testcase>"),
+        fs.writeFile(path.join(root, "reports", "perf-e2e-junit.xml"),
+          testCase + "</testcase>"),
+      ]);
+      const tests = await readAcceptanceTests(root);
+      const report = buildAcceptanceReport(
+        parseCriterionFiles([{ path: "PERF.md", content }]), tests,
+      );
+      expect(report.ok).toBe(false);
+      expect(report.missing).toEqual(["AC-PERF-07"]);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
 });

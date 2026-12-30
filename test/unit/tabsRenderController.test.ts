@@ -151,6 +151,65 @@ describe("render controller", () => {
     expect(preview.childElementCount).toBe(0);
   });
 
+  it("AC-R1-12: a restart releases an in-flight render request", async () => {
+    const document = item();
+    const { instance } = await controller(() => document);
+
+    instance.start();
+    expect(workers[0]?.messages).toContainEqual({
+      op: "render", id: 1, docId: "doc", epoch: 1, version: 1,
+    });
+    await vi.advanceTimersByTimeAsync(1_500);
+
+    expect(workers[1]?.messages).toContainEqual({
+      op: "render", id: 2, docId: "doc", epoch: 1, version: 1,
+    });
+  });
+
+  it("AC-PERF-02: schedule, dispatch, and response fire the render phase marks", async () => {
+    const document = item();
+    const { instance } = await controller(() => document);
+    for (const mark of ["preview-scheduled", "preview-dispatch", "preview-response"]) {
+      performance.clearMarks(mark);
+    }
+
+    instance.start();
+    // Fake timers swap in a no-op performance object, so assert the marks
+    // with the real performance restored.
+    vi.useRealTimers();
+    try {
+      instance.schedule();
+      workers[0]?.onmessage?.({
+        data: { op: "resync", id: 1, docId: "doc", epoch: 1, version: 1 },
+      } as MessageEvent<RenderResponse>);
+      expect(performance.getEntriesByName("preview-scheduled", "mark").length)
+        .toBeGreaterThan(0);
+      expect(performance.getEntriesByName("preview-dispatch", "mark").length)
+        .toBeGreaterThan(0);
+      expect(performance.getEntriesByName("preview-response", "mark").length)
+        .toBeGreaterThan(0);
+    } finally {
+      vi.useFakeTimers();
+    }
+  });
+
+  it("AC-PERF-03: an empty startup render does not block the opened document", async () => {
+    let document: DocumentRecord | null = null;
+    const { instance } = await controller(() => document);
+
+    instance.start();
+    document = item();
+    instance.schedule();
+
+    expect(workers[0]?.messages).toContainEqual({
+      op: "render",
+      id: 2,
+      docId: "doc",
+      epoch: 1,
+      version: 1,
+    });
+  });
+
   it("AC-R1-07: an epoch resync attaches only the current document", async () => {
     const document = item("doc", 3, 5);
     const { instance } = await controller(() => document);

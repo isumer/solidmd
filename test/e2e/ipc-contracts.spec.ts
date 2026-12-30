@@ -227,6 +227,7 @@ test("the preload exposes only the fixed named API", {
         "listWorkspaceChildren",
         "loadSession",
         "loadSettings",
+        "onFullScreenChange",
         "onMenuCommand",
         "onOpenRequest",
         "onSessionCloseRequest",
@@ -240,6 +241,8 @@ test("the preload exposes only the fixed named API", {
         "saveDocument",
         "saveSettings",
         "sendChanges",
+        "setFullScreen",
+        "toggleFullScreen",
       ],
       legacyGlobal: false,
     });

@@ -126,7 +126,9 @@ export async function readAcceptanceTests(repositoryRoot) {
   const unitTests = await readJUnitFile(
     path.join(repositoryRoot, "reports", "unit-junit.xml"),
   );
-  return [...e2eTests, ...performanceTests, ...unitTests];
+  const e2eNames = new Set(e2eTests.map((test) => test.name));
+  const splitPerfTests = performanceTests.filter((test) => !e2eNames.has(test.name));
+  return [...e2eTests, ...splitPerfTests, ...unitTests];
 }
 
 async function readJUnitFile(filePath) {
