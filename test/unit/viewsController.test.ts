@@ -357,6 +357,22 @@ describe("view controller", () => {
     expect(editorScroll.scrollTop).toBe(2300);
   });
 
+  it.each(["programmatic", "wheel"] as const)(
+    "handles %s scroll while the tab activation frame is pending",
+    (input) => {
+      const { divider, workspace } = fixture();
+      const editorScroll = document.createElement("div");
+      const frames: FrameRequestCallback[] = [];
+      vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => frames.push(callback));
+      const controller = new ViewController({ divider, editorScroll, workspace });
+      controller.editorDocumentActivated(0);
+      if (input === "wheel") editorScroll.dispatchEvent(new WheelEvent("wheel", { deltaY: 3100 }));
+      editorScroll.scrollTop = 3100;
+      for (const frame of frames.splice(0)) frame(16);
+      expect(editorScroll.scrollTop).toBe(input === "wheel" ? 3100 : 0);
+    },
+  );
+
   it("AC-R2-01: discards a stale second-frame scroll restoration", () => {
     const { divider, workspace } = fixture();
     const editorScroll = document.createElement("div");
