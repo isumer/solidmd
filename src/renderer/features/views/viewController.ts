@@ -257,10 +257,12 @@ export class ViewController {
 
   private updateShare(clientX: number): void {
     const bounds = this.options.workspace.getBoundingClientRect();
-    const paneWidth = bounds.width - SIDEBAR_WIDTH;
+    const sidebarWidth = this.options.workspace.classList.contains("sidebar-closed")
+      ? 0 : SIDEBAR_WIDTH;
+    const paneWidth = bounds.width - sidebarWidth;
     if (paneWidth <= 0) return;
     // The share is a fraction of the pane area, so the divider follows the pointer.
-    const share = (clientX - bounds.left - SIDEBAR_WIDTH) / paneWidth;
+    const share = (clientX - bounds.left - sidebarWidth) / paneWidth;
     this.share = Math.min(MAX_SHARE, Math.max(MIN_SHARE, share));
     this.applyShare();
   }

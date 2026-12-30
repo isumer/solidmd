@@ -178,6 +178,10 @@ describe("view controller", () => {
     expect(workspace.style.getPropertyValue("--editor-share")).toBe("20%");
     window.dispatchEvent(new MouseEvent("pointermove", { clientX: 1_000 }));
     expect(workspace.style.getPropertyValue("--editor-share")).toBe("80%");
+
+    workspace.classList.add("sidebar-closed");
+    window.dispatchEvent(new MouseEvent("pointermove", { clientX: 600 }));
+    expect(workspace.style.getPropertyValue("--editor-share")).toBe("60%");
   });
 
   it("AC-R2-01: restores pane scroll after layout", () => {

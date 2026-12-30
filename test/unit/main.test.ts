@@ -525,7 +525,6 @@ describe("main process", () => {
       "file:open-requests-ready",
       "menu:contribute",
       "workspace:choose-root",
-      "workspace:list-children",
       "workspace:open-file",
       "window:toggle-full-screen",
       "window:set-full-screen",
@@ -1069,12 +1068,20 @@ describe("main process", () => {
       }
 
       electron.appHandlers.get("before-quit")?.();
-      window.windowHandlers.get("close")?.({ preventDefault: vi.fn() });
+      const preventDefault = vi.fn();
+      window.windowHandlers.get("close")?.({ preventDefault });
+      expect(preventDefault).toHaveBeenCalledOnce();
+      expect(window.webContents.send).toHaveBeenCalledWith("session:request-close", { id: 1 });
       await expect(invoke("session:close-result", {
         allow: false,
         documents: [],
         id: 1,
       })).resolves.toEqual({ ok: true, value: undefined });
+
+      // The close handler consumes the IPC decision after its setImmediate handoff.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(window.close).not.toHaveBeenCalled();
+      expect(window.isDestroyed()).toBe(false);
 
       electron.appHandlers.get("window-all-closed")?.();
 

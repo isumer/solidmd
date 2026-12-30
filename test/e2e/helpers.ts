@@ -54,6 +54,7 @@ export interface LaunchEditorOptions {
   onPage?: (editor: LaunchedEditor) => void;
   // Test-only override; the real bound is ARGV_TITLE_TIMEOUT_MS.
   titleTimeoutMs?: number;
+  environment?: Readonly<Record<string, string>>;
   // Extra Chromium switches for this launch.
   switches?: readonly string[];
 }
@@ -145,7 +146,7 @@ export async function launchEditor(
         ...(filePath ? [filePath] : []),
       ],
       cwd: repositoryRoot,
-      env: launchEnvironment(),
+      env: { ...launchEnvironment(), ...options.environment },
     });
   } catch (error) {
     await removeProfileDirectory(profileDirectory);
