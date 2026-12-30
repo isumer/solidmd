@@ -157,4 +157,27 @@ export function rewriteAssetUrls(
   );
 }
 
+export function rewriteAssetFragment(
+  fragment: DocumentFragment,
+  context: AssetRewriteContext,
+): void {
+  if (context.windowId === null || context.grant === null || context.grant === "") {
+    return;
+  }
+  const prefix = `doc-asset://${String(context.windowId)}/${context.grant}/`;
+  for (const image of fragment.querySelectorAll("img")) {
+    const src = image.getAttribute("src");
+    if (src !== null && isRelativeUrl(src)) {
+      image.setAttribute("src", assetUrl(prefix, src.trim()));
+    }
+    const srcset = image.getAttribute("srcset");
+    if (srcset !== null) {
+      const rewritten = rewriteSrcset(srcset, prefix);
+      if (rewritten !== srcset) {
+        image.setAttribute("srcset", rewritten);
+      }
+    }
+  }
+}
+
 export const rewriteAssets = rewriteAssetUrls;
