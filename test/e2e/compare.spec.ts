@@ -2,7 +2,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { expect, test } from "@playwright/test";
+import { expect, test, type Locator } from "@playwright/test";
 
 import {
   clickMenuItem,
@@ -64,9 +64,12 @@ test("dirty text compares with saved and read-only clipboard text", {
   tag: ["@AC-R14-04"],
   annotation: [{ type: "AC-R14-04" }],
 }, async () => {
+  const temporaryDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "solidmd-compare-saved-"));
+  const savedPath = path.join(temporaryDirectory, "right.txt");
+  await fs.copyFile(rightPath, savedPath);
   const { application, page } = await launchEditor(leftPath);
   try {
-    await stubOpenDialog(application, rightPath);
+    await stubOpenDialog(application, savedPath);
     await clickMenuItem(application, "file-open");
     const editor = page.getByTestId("editor").locator(".cm-content");
     await editor.click();
@@ -78,6 +81,7 @@ test("dirty text compares with saved and read-only clipboard text", {
         value: { readText: async () => "Clipboard comparison line" },
       });
     });
+    await fs.writeFile(savedPath, "External disk edit after opening\n");
     await clickMenuItem(application, "file-compare-open");
     const compare = page.getByTestId("compare-view");
 
@@ -89,6 +93,7 @@ test("dirty text compares with saved and read-only clipboard text", {
       "right.txt (saved)",
     );
     await expect(compare).toContainText("Unsaved comparison line");
+    await expect(compare).toContainText("External disk edit after opening");
 
     await compare.getByRole("button", { name: "Compare with Clipboard" }).click();
     await expect(page.getByTestId("compare-right-heading")).toHaveText("Clipboard");
@@ -96,32 +101,93 @@ test("dirty text compares with saved and read-only clipboard text", {
     await expect(compare.locator(".compare-apply")).toHaveCount(0);
   } finally {
     await closeEditor(application, page);
+    await fs.rm(temporaryDirectory, { recursive: true, force: true });
   }
 });
+
+async function measureChunkApply(compare: Locator): Promise<number> {
+  const timing = await compare.evaluateHandle((view) => {
+    const arrow = view.querySelector<HTMLButtonElement>('[data-testid="compare-apply-1"]');
+    const overview = view.querySelector(".compare-overview");
+    if (!arrow || !overview) throw new Error("Missing compare action or result view");
+    const before = overview.childElementCount;
+    let start: number | undefined;
+    let frame: number | undefined;
+    const onClick = (event: MouseEvent): void => { start = event.timeStamp; };
+    arrow.addEventListener("click", onClick, { capture: true, once: true });
+    let release = (): void => {};
+    const duration = new Promise<number>((resolve) => {
+      const observer = new MutationObserver(() => {
+        const started = start;
+        if (started === undefined || overview.childElementCount !== before - 1) return;
+        observer.disconnect();
+        frame = requestAnimationFrame(() => resolve(performance.now() - started));
+      });
+      observer.observe(overview, { childList: true });
+      release = () => {
+        observer.disconnect();
+        arrow.removeEventListener("click", onClick, true);
+        if (frame !== undefined) cancelAnimationFrame(frame);
+      };
+    });
+    return { duration, release };
+  });
+  try {
+    await compare.getByTestId("compare-apply-1").click();
+    await expect(compare.locator(".compare-overview-marker")).toHaveCount(2);
+    return await timing.evaluate(({ duration }) => duration);
+  } finally {
+    await timing.evaluate(({ release }) => release());
+    await timing.dispose();
+  }
+}
 
 test("a chunk arrow applies one change and Undo restores it", {
   tag: ["@AC-R14-05"],
   annotation: [{ type: "AC-R14-05" }],
 }, async () => {
-  const { application, page } = await launchEditor(leftPath);
+  const samples = 30;
+  const warmups = 3;
+  test.setTimeout(60_000);
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "solidmd-compare-apply-"));
+  const leftFile = path.join(directory, "left.txt");
+  const rightFile = path.join(directory, "right.txt");
+  await Promise.all([
+    fs.writeFile(leftFile, "north\nshared a\nblue\nshared b\nlong\n"),
+    fs.writeFile(rightFile, "south\nshared a\ngreen\nshared b\nshort\n"),
+  ]);
+  const { application, page } = await launchEditor(leftFile);
   try {
-    await stubOpenDialog(application, rightPath);
+    await stubOpenDialog(application, rightFile);
     await clickMenuItem(application, "file-open");
     await clickMenuItem(application, "file-compare-open");
     const compare = page.getByTestId("compare-view");
-    await expect(compare.locator(".compare-overview-marker")).toHaveCount(5);
+    const markers = compare.locator(".compare-overview-marker");
+    const rightLines = compare.locator(".compare-row > .compare-cell:nth-child(2) .compare-line-content");
+    const rightText = async (): Promise<string> => (await rightLines.allTextContents()).join("\n");
+    const original = "south\nshared a\ngreen\nshared b\nshort\n";
+    const applied = "south\nshared a\nblue\nshared b\nshort\n";
+    const durations: number[] = [];
+    await expect(markers).toHaveCount(3);
+    for (let sample = 0; sample < warmups + samples; sample += 1) {
+      const duration = await measureChunkApply(compare);
+      expect(await rightText()).toBe(applied);
+      if (sample >= warmups) durations.push(duration);
 
-    await page.getByTestId("compare-apply-1").click();
-    await expect(compare.locator(".compare-overview-marker")).toHaveCount(4);
-
-    await compare.getByRole("button", { name: "Close compare" }).click();
-    const editor = page.getByTestId("editor").locator(".cm-content");
-    await editor.click();
-    await page.keyboard.press(`${PRIMARY_MODIFIER}+z`);
-    await clickMenuItem(application, "file-compare-open");
-    await expect(compare.locator(".compare-overview-marker")).toHaveCount(5);
+      await compare.getByRole("button", { name: "Close compare" }).click();
+      await page.getByTestId("editor").locator(".cm-content").focus();
+      await page.keyboard.press(`${PRIMARY_MODIFIER}+z`);
+      await clickMenuItem(application, "file-compare-open");
+      await expect(markers).toHaveCount(3);
+      expect(await rightText()).toBe(original);
+    }
+    const sorted = [...durations].sort((a, b) => a - b);
+    const p95 = sorted[Math.ceil(samples * 0.95) - 1] ?? Infinity;
+    console.log(`AC-R14-05 click to updated frame (ms): ${JSON.stringify(durations)}; p95=${p95.toFixed(2)}`);
+    expect(p95).toBeLessThan(50);
   } finally {
     await closeEditor(application, page);
+    await fs.rm(directory, { recursive: true, force: true });
   }
 });
 

@@ -1,12 +1,14 @@
 import "./compare.css";
 
+import type { ReadDocumentResponse } from "../../../shared/ipc/io";
+import type { Result } from "../../../shared/ipc/result";
 import type {
   CompareState,
   CompareWorkerRequest,
   CompareWorkerResponse,
   HighlightMode,
 } from "../../../shared/workers/compare";
-import type { DocumentRecord } from "../../core/document";
+import { messageParams, type DocumentRecord } from "../../core/document";
 import { formatMessage } from "../../core/messages";
 import { applyChangeToRight, moveDifference } from "./state";
 import { CompareView } from "./view";
@@ -25,6 +27,7 @@ export interface CompareControllerOptions {
   isActive?(document: DocumentRecord): boolean;
   preview: HTMLElement;
   readClipboard?(): Promise<string>;
+  readSaved(grant: string): Promise<Result<ReadDocumentResponse>>;
   showStatus(message?: string): void;
   workspace: HTMLElement;
   workerFactory?: () => WorkerPort;
@@ -41,6 +44,7 @@ export class CompareController {
   private worker: WorkerPort;
   private readonly view: CompareView;
   private requestId = 0;
+  private sourceReadId = 0;
   private state: CompareState | null = null;
   private pair: readonly [DocumentRecord, DocumentRecord] | null = null;
   private source: "documents" | "saved" | "clipboard" = "documents";
@@ -53,7 +57,7 @@ export class CompareController {
       applyChange: (changeIndex) => this.applyChange(changeIndex),
       close: () => this.close(),
       compareClipboard: () => { void this.compareClipboard(); },
-      compareSaved: () => this.compareSaved(),
+      compareSaved: () => { void this.compareSaved(); },
       highlight: (mode) => this.setHighlight(mode),
       move: (direction) => this.move(direction),
     });
@@ -72,6 +76,7 @@ export class CompareController {
       documents[documents.length - 1] as DocumentRecord;
     const other = [...documents].reverse().find((document) => document !== active);
     if (!other) return;
+    this.sourceReadId += 1;
     this.pair = [other, active];
     this.source = "documents";
     this.sourceText = null;
@@ -87,6 +92,7 @@ export class CompareController {
 
   close(): void {
     this.requestId += 1;
+    this.sourceReadId += 1;
     this.pair = null;
     this.state = null;
     this.view.hide();
@@ -127,22 +133,47 @@ export class CompareController {
     this.request(highlight);
   }
 
-  private compareSaved(): void {
+  private async compareSaved(): Promise<void> {
     if (!this.pair) return;
-    this.source = "saved";
-    this.sourceText = this.pair[1].saved.text.toString();
-    this.request(this.state?.highlight ?? "words");
+    const id = ++this.sourceReadId;
+    const document = this.pair[1];
+    const grant = document.grant;
+    const isCurrent = (): boolean => id === this.sourceReadId && document.grant === grant;
+    if (grant === null) {
+      this.options.showStatus(formatMessage("compare.savedFailed", {}));
+      return;
+    }
+    try {
+      const result = await this.options.readSaved(grant);
+      if (!isCurrent()) return;
+      if (!result.ok) {
+        this.options.showStatus(formatMessage(
+          result.error.messageKey, messageParams(result.error.params, document.name),
+        ));
+        return;
+      }
+      this.source = "saved";
+      this.sourceText = result.value.text;
+      this.request(this.state?.highlight ?? "words");
+    } catch {
+      if (isCurrent()) this.options.showStatus(formatMessage("compare.savedFailed", {}));
+    }
   }
 
   private async compareClipboard(): Promise<void> {
     if (!this.pair) return;
+    const id = ++this.sourceReadId;
     try {
       const read = this.options.readClipboard ?? (() => navigator.clipboard.readText());
-      this.sourceText = await read();
+      const text = await read();
+      if (id !== this.sourceReadId) return;
+      this.sourceText = text;
       this.source = "clipboard";
       this.request(this.state?.highlight ?? "words");
     } catch {
-      this.options.showStatus(formatMessage("compare.clipboardFailed", {}));
+      if (id === this.sourceReadId) {
+        this.options.showStatus(formatMessage("compare.clipboardFailed", {}));
+      }
     }
   }
 

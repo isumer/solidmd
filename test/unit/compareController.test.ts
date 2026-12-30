@@ -33,6 +33,7 @@ class FakeWorker {
 function record(name: string | null, text: string): DocumentRecord {
   return {
     name,
+    grant: null,
     saved: { text: Text.of(text.split("\n")) },
     state: EditorState.create({ doc: text }),
   } as DocumentRecord;
@@ -50,6 +51,7 @@ describe("compare controller", () => {
     const worker = new FakeWorker();
     const showStatus = vi.fn();
     const controller = new CompareController({
+      readSaved: vi.fn(),
       documents: () => documents,
       editor,
       preview,
@@ -102,6 +104,7 @@ describe("compare controller", () => {
     workspace.append(editor, preview);
     const showStatus = vi.fn();
     const controller = new CompareController({
+      readSaved: vi.fn(),
       documents: () => [record("one.txt", "one")],
       editor,
       preview,
@@ -126,6 +129,7 @@ describe("compare controller", () => {
     const second = new FakeWorker();
     const showStatus = vi.fn();
     const controller = new CompareController({
+      readSaved: vi.fn(),
       documents: () => [record("left.txt", "left"), record("right.txt", "right")],
       editor,
       preview,
@@ -153,6 +157,7 @@ describe("compare controller", () => {
     const first = new FakeWorker();
     const second = new FakeWorker();
     const controller = new CompareController({
+      readSaved: vi.fn(),
       documents: () => [record("left.txt", "left"), record("right.txt", "right")],
       editor,
       preview,
@@ -186,6 +191,7 @@ describe("compare controller", () => {
     preview.setAttribute("hidden", "until-found");
     workspace.append(editor, preview);
     const controller = new CompareController({
+      readSaved: vi.fn(),
       documents: () => [record("left.txt", "left"), record("right.txt", "right")],
       editor,
       preview,
@@ -207,6 +213,7 @@ describe("compare controller", () => {
     const workspace = document.createElement("main");
     const worker = new FakeWorker();
     new CompareController({
+      readSaved: vi.fn(),
       documents: () => [
         record("left.txt", "one\nsame\ntwo\nsame again\nthree"),
         record("right.txt", "ONE\nsame\nTWO\nsame again\nTHREE"),
@@ -245,6 +252,7 @@ describe("compare controller", () => {
     const worker = new FakeWorker();
     const showStatus = vi.fn();
     const controller = new CompareController({
+      readSaved: vi.fn(),
       documents: () => [record("left.txt", "left"), record("right.txt", "right")],
       editor,
       preview,
@@ -276,6 +284,7 @@ describe("compare controller", () => {
     const workerUrl = new URL("https://example.test/compare.js");
 
     new CompareController({
+      readSaved: vi.fn(),
       documents: () => [],
       editor: document.createElement("section"),
       preview: document.createElement("section"),
@@ -290,6 +299,7 @@ describe("compare controller", () => {
 
   it("requires a worker or worker URL", () => {
     expect(() => new CompareController({
+      readSaved: vi.fn(),
       documents: () => [],
       editor: document.createElement("section"),
       preview: document.createElement("section"),
@@ -302,6 +312,7 @@ describe("compare controller", () => {
     const workspace = document.createElement("main");
     const worker = new FakeWorker();
     const controller = new CompareController({
+      readSaved: vi.fn(),
       documents: () => [record(null, "left"), record(null, "right")],
       editor: document.createElement("section"),
       preview: document.createElement("section"),
@@ -325,8 +336,13 @@ describe("compare controller", () => {
     const workspace = document.createElement("main");
     const worker = new FakeWorker();
     const dirty = record("dirty.txt", "current text");
+    dirty.grant = "saved-grant";
+    const readSaved = vi.fn().mockResolvedValue({
+      ok: true, value: { canonicalPath: "/dirty.txt", name: "dirty.txt", text: "disk text" },
+    });
     dirty.saved = { ...dirty.saved, text: Text.of(["saved text"]) };
     const controller = new CompareController({
+      readSaved,
       documents: () => [record("other.txt", "other"), dirty],
       editor: document.createElement("section"),
       preview: document.createElement("section"),
@@ -343,14 +359,16 @@ describe("compare controller", () => {
     });
 
     workspace.querySelector<HTMLButtonElement>(".compare-saved")?.click();
+    await Promise.resolve();
+    expect(readSaved).toHaveBeenCalledWith("saved-grant");
     expect(worker.requests[1]).toMatchObject({
       left: "current text",
-      right: "saved text",
+      right: "disk text",
     });
     worker.respond({
       id: 2,
       ok: true,
-      state: createCompareState("current text", "saved text", "words"),
+      state: createCompareState("current text", "disk text", "words"),
     });
     expect(workspace.querySelector(".compare-headings")?.textContent)
       .toBe("dirty.txt (current)dirty.txt (saved)");
@@ -363,11 +381,147 @@ describe("compare controller", () => {
     });
   });
 
+  it("keeps the current comparison when the saved file has been removed", async () => {
+    const workspace = document.createElement("main");
+    const worker = new FakeWorker();
+    const dirty = record("dirty.txt", "current text");
+    dirty.grant = "saved-grant";
+    const showStatus = vi.fn();
+    const controller = new CompareController({
+      readSaved: vi.fn().mockResolvedValue({
+        ok: false, error: {
+          code: "NOT_FOUND", messageKey: "file.notFound", params: {}, retryable: false,
+        },
+      }),
+      documents: () => [record("other.txt", "other"), dirty],
+      editor: document.createElement("section"),
+      preview: document.createElement("section"),
+      showStatus,
+      workerFactory: () => worker,
+      workspace,
+    });
+    controller.open();
+    worker.respond({ id: 1, ok: true, state: createCompareState("other", "current text", "words") });
+    workspace.querySelector<HTMLButtonElement>(".compare-saved")?.click();
+    await Promise.resolve();
+
+    expect(showStatus).toHaveBeenCalledOnce();
+    expect(showStatus.mock.calls[0]?.[0]).toContain("dirty.txt");
+    expect(worker.requests).toHaveLength(1);
+    expect(workspace.querySelector(".compare-headings")?.textContent).toBe("other.txtdirty.txt");
+  });
+
+  it("reports missing grants and rejected saved-file reads without posting a diff", async () => {
+    const workspace = document.createElement("main");
+    const worker = new FakeWorker();
+    const dirty = record("dirty.txt", "current text");
+    const readSaved = vi.fn().mockRejectedValue(new Error("transport unavailable"));
+    const showStatus = vi.fn();
+    const controller = new CompareController({
+      readSaved,
+      documents: () => [record("other.txt", "other"), dirty],
+      editor: document.createElement("section"),
+      preview: document.createElement("section"),
+      showStatus,
+      workerFactory: () => worker,
+      workspace,
+    });
+    controller.open();
+    const button = workspace.querySelector<HTMLButtonElement>(".compare-saved");
+    button?.click();
+    expect(readSaved).not.toHaveBeenCalled();
+    expect(showStatus).toHaveBeenCalledExactlyOnceWith("SolidMD could not read the saved file.");
+
+    dirty.grant = "saved-grant";
+    button?.click();
+    await Promise.resolve();
+    expect(readSaved).toHaveBeenCalledExactlyOnceWith("saved-grant");
+    expect(showStatus).toHaveBeenCalledTimes(2);
+    expect(worker.requests).toHaveLength(1);
+  });
+
+  it("ignores a pending clipboard read when the user switches to the saved file", async () => {
+    const workspace = document.createElement("main");
+    const worker = new FakeWorker();
+    const dirty = record("dirty.txt", "current text");
+    dirty.grant = "saved-grant";
+    let finishClipboard = (): void => { throw new Error("Clipboard read did not start"); };
+    const controller = new CompareController({
+      readSaved: async () => ({
+        ok: true, value: { canonicalPath: "/dirty.txt", name: "dirty.txt", text: "new disk" },
+      }),
+      readClipboard: () => new Promise((resolve) => {
+        finishClipboard = () => resolve("stale clipboard");
+      }),
+      documents: () => [record("other.txt", "other"), dirty],
+      editor: document.createElement("section"),
+      preview: document.createElement("section"),
+      showStatus: vi.fn(),
+      workerFactory: () => worker,
+      workspace,
+    });
+    controller.open();
+    workspace.querySelector<HTMLButtonElement>(".compare-clipboard")?.click();
+    workspace.querySelector<HTMLButtonElement>(".compare-saved")?.click();
+    finishClipboard();
+    await Promise.resolve();
+
+    expect(worker.requests.map(({ right }) => right)).toEqual(["current text", "new disk"]);
+  });
+
+  it.each(["clipboard", "close", "reopen", "grant change"])(
+    "ignores a pending disk read after %s",
+    async (next) => {
+      const workspace = document.createElement("main");
+      const worker = new FakeWorker();
+      const dirty = record("dirty.txt", "current text");
+      dirty.grant = "saved-grant";
+      let finishRead = (): void => { throw new Error("Read did not start"); };
+      const readSaved = vi.fn(() => new Promise<{
+        ok: true; value: { canonicalPath: string; name: string; text: string };
+      }>((resolve) => {
+        finishRead = () => resolve({
+          ok: true, value: { canonicalPath: "/dirty.txt", name: "dirty.txt", text: "stale disk" },
+        });
+      }));
+      const showStatus = vi.fn();
+      const controller = new CompareController({
+        readSaved,
+        readClipboard: async () => "new clipboard",
+        documents: () => [record("other.txt", "other"), dirty],
+        editor: document.createElement("section"),
+        preview: document.createElement("section"),
+        showStatus,
+        workerFactory: () => worker,
+        workspace,
+      });
+      controller.open();
+      worker.respond({
+        id: 1, ok: true, state: createCompareState("other", "current text", "words"),
+      });
+      workspace.querySelector<HTMLButtonElement>(".compare-saved")?.click();
+
+      if (next === "clipboard") workspace.querySelector<HTMLButtonElement>(".compare-clipboard")?.click();
+      if (next === "close") controller.close();
+      if (next === "reopen") controller.open();
+      if (next === "grant change") dirty.grant = "replacement-grant";
+      finishRead();
+      await Promise.resolve();
+
+      expect(worker.requests.map(({ right }) => right)).toEqual(
+        next === "clipboard" ? ["current text", "new clipboard"]
+          : next === "reopen" ? ["current text", "current text"] : ["current text"],
+      );
+      expect(showStatus).not.toHaveBeenCalled();
+    },
+  );
+
   it("AC-R14-05: a chunk arrow applies one change in one editor transaction", () => {
     const workspace = document.createElement("main");
     const worker = new FakeWorker();
     const applyRight = vi.fn();
     const controller = new CompareController({
+      readSaved: vi.fn(),
       applyRight,
       documents: () => [
         record("left.txt", "left first\nsame\nleft second"),
@@ -410,6 +564,7 @@ describe("compare controller", () => {
       value: { readText },
     });
     const controller = new CompareController({
+      readSaved: vi.fn(),
       documents: () => [record("left.txt", "left"), record("right.txt", "right")],
       editor: document.createElement("section"),
       preview: document.createElement("section"),
@@ -434,6 +589,7 @@ describe("compare controller", () => {
     const documentRecord = record("same.txt", "same");
     const worker = new FakeWorker();
     const controller = new CompareController({
+      readSaved: vi.fn(),
       documents: () => [documentRecord, documentRecord],
       editor: document.createElement("section"),
       preview: document.createElement("section"),
@@ -450,8 +606,13 @@ describe("compare controller", () => {
   it("uses word highlighting when a source changes before the first result", async () => {
     const workspace = document.createElement("main");
     const worker = new FakeWorker();
+    const right = record("right.txt", "right");
+    right.grant = "right-grant";
     const controller = new CompareController({
-      documents: () => [record("left.txt", "left"), record("right.txt", "right")],
+      readSaved: vi.fn().mockResolvedValue({
+        ok: true, value: { canonicalPath: "/right.txt", name: "right.txt", text: "disk" },
+      }),
+      documents: () => [record("left.txt", "left"), right],
       editor: document.createElement("section"),
       preview: document.createElement("section"),
       readClipboard: async () => "clipboard",
@@ -462,6 +623,7 @@ describe("compare controller", () => {
     controller.open();
 
     workspace.querySelector<HTMLButtonElement>(".compare-saved")?.click();
+    await Promise.resolve();
     workspace.querySelector<HTMLButtonElement>(".compare-clipboard")?.click();
     await Promise.resolve();
 
