@@ -148,7 +148,7 @@ function updateBlock(
   if (measurePhases) {
     performance.mark("preview-sanitize-start");
   }
-  const sanitized = block.trusted ? block.html : sanitizeRenderedHtml(block.html);
+  const sanitized = sanitizeRenderedHtml(block.html);
   if (measurePhases) {
     performance.mark("preview-sanitize-end");
     performance.mark("preview-rewrite-start");

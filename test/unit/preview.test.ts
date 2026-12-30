@@ -56,6 +56,34 @@ function blocks(preview: HTMLElement): HTMLElement[] {
 }
 
 describe("preview render flow", () => {
+  it("applies the same URI policy to a full render and an incremental update", () => {
+    const version = { docId: "doc", epoch: 1, version: 1 };
+    const { worker, preview } = wiring({ version });
+    const block = {
+      id: "links", startLine: 0, endLine: 1,
+      html: '<p><a href="https://example.test/docs">Docs</a> ' +
+        '<a href="fixture-only:reference">Reference</a></p>',
+    };
+    vi.stubGlobal("requestAnimationFrame", () => 1);
+    try {
+      send(worker, { id: 1, ...version, ok: true, mode: "replace", blocks: [block], complete: true });
+      const fullHtml = blocks(preview)[0]?.innerHTML;
+      const [allowed, restricted] = preview.querySelectorAll("a");
+      expect(allowed?.getAttribute("href")).toBe("https://example.test/docs");
+      expect(restricted?.textContent).toBe("Reference");
+      expect(restricted?.hasAttribute("href")).toBe(false);
+
+      version.version = 2;
+      send(worker, {
+        id: 2, ...version, ok: true, mode: "patch", removed: [], complete: true,
+        blocks: [{ after: null, block: { ...block, trusted: true } }],
+      });
+      expect(blocks(preview)[0]?.innerHTML).toBe(fullHtml);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("AC-PERF-10: a slow clock applies one block in each task", () => {
     vi.useFakeTimers();
     const frames: FrameRequestCallback[] = [];
