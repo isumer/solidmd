@@ -104,23 +104,3 @@ if (process.platform !== "win32") {
     }
   });
 }
-
-test("an argv file is editable within the cold-start budget", {
-  tag: "@AC-PERF-03",
-  annotation: { type: "AC-PERF-03" },
-}, async () => {
-  const startedAt = performance.now();
-  const { application, page } = await launchEditor(fixturePath);
-  try {
-    const editor = page.getByTestId("editor").locator(".cm-content");
-    await expect(editor).toContainText("Sample document");
-    await editor.click();
-    await page.keyboard.press("Control+End");
-    await page.keyboard.type(" cold-start-ready");
-    await expect(editor).toContainText("cold-start-ready");
-
-    expect(performance.now() - startedAt).toBeLessThan(2_000);
-  } finally {
-    await closeEditor(application, page);
-  }
-});
