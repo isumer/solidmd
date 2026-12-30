@@ -98,10 +98,16 @@ function queueDetachedChapter(
   }
 }
 
+interface ChapterFlushMeasurement {
+  chapters: number;
+  milliseconds: number;
+}
+
 function flushPendingChapters(
   preview: HTMLElement,
   layout: BlockLayout,
   includeCurrentChapter: boolean,
+  measurement?: ChapterFlushMeasurement,
 ): boolean {
   if (includeCurrentChapter) {
     queueDetachedChapter(preview, layout);
@@ -109,7 +115,14 @@ function flushPendingChapters(
   if (layout.pendingChapters.length === 0) {
     return false;
   }
-  preview.append(...layout.pendingChapters);
+  if (measurement === undefined) {
+    preview.append(...layout.pendingChapters);
+  } else {
+    const start = performance.now();
+    preview.append(...layout.pendingChapters);
+    measurement.milliseconds += performance.now() - start;
+    measurement.chapters += layout.pendingChapters.length;
+  }
   layout.pendingChapters.length = 0;
   return true;
 }
@@ -132,6 +145,7 @@ function placeBlock(
   wiring: RenderWorkerWiring,
   layout: BlockLayout,
   deferChapterAttach = false,
+  measurement?: ChapterFlushMeasurement,
 ): boolean {
   let flushed = false;
   if (layout.page === null || layout.blocksInPage >= PAGE_BLOCK_LIMIT) {
@@ -140,7 +154,7 @@ function placeBlock(
         if (deferChapterAttach) {
           queueDetachedChapter(wiring.preview, layout);
         } else {
-          flushed = flushPendingChapters(wiring.preview, layout, true);
+          flushed = flushPendingChapters(wiring.preview, layout, true, measurement);
         }
         layout.chapter = appendContainer(
           wiring.preview,
@@ -294,6 +308,7 @@ function appendBlocks(
   layout: BlockLayout,
   budget?: { milliseconds: number; now: () => number },
   deferChapterAttach = false,
+  measurement?: ChapterFlushMeasurement,
 ): AppendOutcome {
   const start = performance.now();
   const taskStartedAt = budget?.now() ?? 0;
@@ -334,7 +349,7 @@ function appendBlocks(
           element = createBlock(block, version, shifts, wiring);
         }
         elements.set(block.id, element);
-        if (placeBlock(element, wiring, layout, deferChapterAttach)) {
+        if (placeBlock(element, wiring, layout, deferChapterAttach, measurement)) {
           flushedChapters = true;
         }
         appendedBlockCount += 1;
@@ -348,7 +363,7 @@ function appendBlocks(
     for (const block of blocks) {
       const element = createBlock(block, version, shifts, wiring);
       elements.set(block.id, element);
-      if (placeBlock(element, wiring, layout, deferChapterAttach)) {
+      if (placeBlock(element, wiring, layout, deferChapterAttach, measurement)) {
         flushedChapters = true;
       }
       appendedBlockCount += 1;
@@ -374,6 +389,7 @@ function replaceBlocks(
   elements: BlockElements,
   layout: BlockLayout,
   budget: { milliseconds: number; now: () => number },
+  measurement?: ChapterFlushMeasurement,
 ): AppendOutcome {
   elements.clear();
   wiring.preview.replaceChildren();
@@ -381,7 +397,7 @@ function replaceBlocks(
   // Record only the first block. Per-block marks would add work to large fills.
   for (const mark of PREVIEW_PHASE_MARKS) performance.clearMarks(mark);
   measureNextPreviewBlock = blocks.length > 0;
-  return appendBlocks(blocks, version, shifts, wiring, elements, layout, budget);
+  return appendBlocks(blocks, version, shifts, wiring, elements, layout, budget, false, measurement);
 }
 
 function removeElement(element: HTMLDivElement, layout: BlockLayout): void {
@@ -487,6 +503,7 @@ function applyBlocks(
   layout: BlockLayout,
   appendBudget: { milliseconds: number; now: () => number },
   deferFinalRenderComplete: boolean,
+  measurement?: ChapterFlushMeasurement,
 ): ApplyBlocksOutcome {
   let outcome: AppendOutcome = { appendedBlockCount: 0, flushedChapters: false };
   if (result.mode === "replace") {
@@ -504,6 +521,7 @@ function applyBlocks(
       elements,
       layout,
       appendBudget,
+      measurement,
     );
   } else if (result.mode === "append") {
     outcome = appendBlocks(
@@ -515,9 +533,10 @@ function applyBlocks(
       layout,
       appendBudget,
       elements.size > INCREMENTAL_CHAPTER_BLOCK_LIMIT,
+      measurement,
     );
   } else {
-    flushPendingChapters(wiring.preview, layout, true);
+    flushPendingChapters(wiring.preview, layout, true, measurement);
     for (const shift of result.lineShifts ?? []) {
       shifts.push({ ...shift, version: result.version });
     }
@@ -535,7 +554,7 @@ function applyBlocks(
     outcome.appendedBlockCount === result.blocks.length;
   let flushedFinalChapters = false;
   if (result.complete && appliedCompleteResult) {
-    flushedFinalChapters = flushPendingChapters(wiring.preview, layout, true);
+    flushedFinalChapters = flushPendingChapters(wiring.preview, layout, true, measurement);
     if (flushedFinalChapters) {
       outcome.flushedChapters = true;
     }
@@ -566,6 +585,7 @@ function applyRenderResult(
   layout: BlockLayout,
   appendBudget: { milliseconds: number; now: () => number },
   deferFinalRenderComplete: boolean,
+  measurement?: ChapterFlushMeasurement,
 ): AppliedRenderResult {
   let outcome: ApplyBlocksOutcome = {
     appendedBlockCount: 0,
@@ -585,6 +605,7 @@ function applyRenderResult(
           layout,
           appendBudget,
           deferFinalRenderComplete,
+          measurement,
         );
         wiring.showError();
         wiring.showStatus();
@@ -741,7 +762,7 @@ export function wireRenderWorker(
   ): AppliedRenderResult => {
     performance.clearMarks("preview-apply-start");
     performance.clearMarks("preview-apply-end");
-    performance.mark("preview-apply-start");
+    const start = performance.mark("preview-apply-start");
     const documentPreview = previews.getOrCreate(response.docId, response.epoch);
     // A response for a document that is not shown must not touch the status
     // line or the error banner the shown document owns.
@@ -754,6 +775,11 @@ export function wireRenderWorker(
         showError: () => undefined,
       };
     const previousSection = documentPreview.layout.section;
+    const scope = window as Window & { measurePreviewApply?: boolean };
+    const measurement = scope.measurePreviewApply && response.ok
+      ? { chapters: 0, milliseconds: 0 }
+      : undefined;
+    const before = measurement === undefined ? 0 : documentPreview.elements.size;
     const applied = applyRenderResult(
       response,
       documentPreview.shifts,
@@ -762,8 +788,24 @@ export function wireRenderWorker(
       documentPreview.layout,
       { milliseconds: APPEND_TASK_BUDGET_MS, now },
       display,
+      measurement,
     );
-    performance.mark("preview-apply-end");
+    if (measurement !== undefined && response.ok && applied.accepted) {
+      performance.mark("preview-apply-end", {
+        detail: {
+          start: start.startTime,
+          id: response.id,
+          mode: response.mode,
+          complete: response.complete,
+          before,
+          received: response.blocks.length,
+          applied: response.mode === "patch" ? response.blocks.length : applied.appliedBlockCount,
+          flush: measurement.chapters === 0 ? undefined : measurement,
+        },
+      });
+    } else {
+      performance.mark("preview-apply-end");
+    }
     if (applied.accepted) {
       cancelPendingComplete(response.docId);
     }

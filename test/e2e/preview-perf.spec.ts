@@ -78,7 +78,20 @@ async function openPreview(
   );
 }
 
+interface PreviewApplySample {
+  start: number;
+  end: number;
+  id: number;
+  mode: string;
+  complete: boolean;
+  before: number;
+  received: number;
+  applied: number;
+  flush?: { chapters: number; milliseconds: number };
+}
+
 interface LongTaskProbe {
+  applies: PreviewApplySample[];
   longtasks: { start: number; duration: number }[];
   marks: { name: string; start: number }[];
   frames: LongAnimationFrame[];
@@ -321,15 +334,28 @@ async function installKeystrokeProbe(page: Page): Promise<void> {
   });
 }
 
-function beginLongTaskProbe(): void {
-  const probe: LongTaskProbe = { longtasks: [], marks: [], frames: [] };
-  (window as unknown as { __longTaskProbe?: LongTaskProbe }).__longTaskProbe = probe;
+function beginLongTaskProbe(measurePreviewApply: boolean): void {
+  const probe: LongTaskProbe = { longtasks: [], marks: [], frames: [], applies: [] };
+  const scope = window as Window & {
+    __longTaskProbe?: LongTaskProbe;
+    measurePreviewApply?: boolean;
+  };
+  scope.__longTaskProbe = probe;
+  if (measurePreviewApply) scope.measurePreviewApply = true;
+  let nextApply = 0;
   new PerformanceObserver((list) => {
     for (const entry of list.getEntries()) {
       if (entry.entryType === "longtask") {
         probe.longtasks.push({ start: entry.startTime, duration: entry.duration });
       } else if (entry.entryType === "mark") {
         probe.marks.push({ name: entry.name, start: entry.startTime });
+        if (measurePreviewApply && entry.name === "preview-apply-end") {
+          const detail = (entry as PerformanceMark).detail as Omit<PreviewApplySample, "end"> | null;
+          if (detail !== null) {
+            probe.applies[nextApply] = { ...detail, end: entry.startTime };
+            nextApply = (nextApply + 1) % 512;
+          }
+        }
       } else if (entry.entryType === "long-animation-frame") {
         const frame = entry as PerformanceEntry & LongAnimationFrame;
         probe.frames.push({
@@ -351,8 +377,20 @@ function beginLongTaskProbe(): void {
   }).observe({ entryTypes: ["longtask", "mark", "long-animation-frame"] });
 }
 
-async function startLongTaskProbe(page: Page): Promise<void> {
-  await page.evaluate(beginLongTaskProbe);
+async function startLongTaskProbe(page: Page, measurePreviewApply = false): Promise<void> {
+  await page.evaluate(beginLongTaskProbe, measurePreviewApply);
+}
+
+function failingApplyDiagnostics(
+  tasks: readonly { start: number; duration: number }[],
+  applies: readonly PreviewApplySample[],
+): string {
+  if (tasks.length === 0) return "";
+  const overlaps = applies.filter(({ start, end }) =>
+    tasks.some((task) => start < task.start + task.duration && end > task.start)
+  );
+  overlaps.sort((left, right) => left.start - right.start);
+  return ` preview applies=${JSON.stringify(overlaps)}`;
 }
 
 function frameDiagnostics(
@@ -483,7 +521,7 @@ test("AC-PERF-10: opening a 20 MB document keeps every main-thread task under 10
   const firstLine = (await fs.readFile(large20, "utf8")).split("\n")[0] ?? "";
   const { application, page } = await launchEditor();
   try {
-    await startLongTaskProbe(page);
+    await startLongTaskProbe(page, true);
     await expect(page.getByTestId("editor").locator(".cm-content")).toBeVisible();
     await openLargeThroughMenu(application, page, large20);
     await expect(page.getByTestId("editor").locator(".cm-content")).toContainText(
@@ -503,6 +541,7 @@ test("AC-PERF-10: opening a 20 MB document keeps every main-thread task under 10
         longtasks: scope.__longTaskProbe?.longtasks ?? [],
         marks: scope.__longTaskProbe?.marks ?? [],
         frames: scope.__longTaskProbe?.frames ?? [],
+        applies: scope.__longTaskProbe?.applies ?? [],
         blocks: document.querySelectorAll("#preview .preview-block").length,
       };
     });
@@ -516,9 +555,11 @@ test("AC-PERF-10: opening a 20 MB document keeps every main-thread task under 10
     );
     console.log(`AC-PERF-10 open attribution: ${diagnostics}`);
     expect(probe.blocks).toBeGreaterThan(1);
+    const failures = afterOpen.filter((entry) => entry.duration >= 100);
     expect(
-      afterOpen.filter((entry) => entry.duration >= 100),
-      `AC-PERF-10 open task failed. ${diagnostics}`,
+      failures,
+      `AC-PERF-10 open task failed. ${diagnostics}` +
+        failingApplyDiagnostics(failures, probe.applies),
     ).toEqual([]);
   } finally {
     await rememberMacProcessTree(application.process().pid);
