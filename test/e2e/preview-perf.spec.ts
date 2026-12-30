@@ -858,15 +858,16 @@ async function expectSmoothScroll(page: Page, label: string): Promise<void> {
   );
 }
 
-// See docs/acceptance/PERF-response-time.md: macOS waits for a real-Mac measurement.
-const AC_PERF_09_MAC_SKIP = "AC-PERF-09 is skipped on the macOS CI VM until a real-Mac measurement (PR #9)";
+// The virtual GPU of the hosted macOS VM stalls the first scroll after a launch.
+// Software drawing, which the measurement in PERF-response-time.md compares,
+// leaves the frames of the application itself.
+const SCROLL_LAUNCH = process.platform === "darwin" ? { switches: ["--disable-gpu"] } : {};
 
 test("AC-PERF-09: fling-scrolling the 500 KB preview has no frame over 32 ms", {
   tag: "@AC-PERF-09",
   annotation: { type: "AC-PERF-09" },
 }, async () => {
-  test.skip(process.platform === "darwin", AC_PERF_09_MAC_SKIP);
-  const { application, page } = await launchEditor(large500);
+  const { application, page } = await launchEditor(large500, SCROLL_LAUNCH);
   try {
     await openPreview(page, await fs.readFile(large500, "utf8").then((text) =>
       text.split("\n")[0] ?? ""));
@@ -883,16 +884,14 @@ test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
   tag: "@AC-PERF-09",
   annotation: { type: "AC-PERF-09" },
 }, async () => {
-  test.skip(process.platform === "darwin", AC_PERF_09_MAC_SKIP);
   const firstLine = (await fs.readFile(large20, "utf8")).split("\n")[0] ?? "";
-  const { application, page } = await launchEditor(large20);
+  const { application, page } = await launchEditor(large20, SCROLL_LAUNCH);
   try {
     const started = Date.now();
     await openPreview(page, firstLine);
     await expect.poll(() => page.getByTestId("preview").evaluate(
       (element) => (element as HTMLElement).dataset["renderComplete"],
     ), { timeout: 360_000 }).toBe("true");
-    // Bounded fill batches need about 4.4 minutes for 114,567 blocks on this machine.
     console.log(`AC-PERF-09 20MB render complete after ${String(Date.now() - started)}ms`);
     await expectSmoothScroll(page, "AC-PERF-09 20MB scroll");
   } finally {
