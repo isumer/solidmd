@@ -787,6 +787,7 @@ interface ScrollProbe {
   longtasks: number[];
   loafs: LongAnimationFrame[];
   scrollSteps: number[];
+  stop: () => void;
 }
 
 async function startScrollProbe(page: Page): Promise<void> {
@@ -798,14 +799,20 @@ async function startScrollProbe(page: Page): Promise<void> {
       longtasks: [] as number[],
       loafs: [] as LongAnimationFrame[],
       scrollSteps: [] as number[],
+      stop: (): void => {
+        probe.active = false;
+        longtaskObserver.disconnect();
+        frameObserver.disconnect();
+      },
     };
     (window as unknown as { __scrollProbe?: ScrollProbe }).__scrollProbe = probe;
-    new PerformanceObserver((list) => {
+    const longtaskObserver = new PerformanceObserver((list) => {
       for (const entry of list.getEntries()) {
         probe.longtasks.push(entry.duration);
       }
-    }).observe({ type: "longtask" });
-    new PerformanceObserver((list) => {
+    });
+    longtaskObserver.observe({ type: "longtask" });
+    const frameObserver = new PerformanceObserver((list) => {
       for (const entry of list.getEntries()) {
         const frame = entry as PerformanceEntry & LongAnimationFrame;
         probe.loafs.push({
@@ -823,7 +830,8 @@ async function startScrollProbe(page: Page): Promise<void> {
           })),
         });
       }
-    }).observe({ type: "long-animation-frame" });
+    });
+    frameObserver.observe({ type: "long-animation-frame" });
     let previous = 0;
     const tick = (time: number): void => {
       if (previous > 0) {
@@ -838,7 +846,7 @@ async function startScrollProbe(page: Page): Promise<void> {
   });
 }
 
-async function flingPreview(page: Page): Promise<ScrollProbe> {
+async function flingPreview(page: Page): Promise<Omit<ScrollProbe, "stop">> {
   // Drive the fling entirely inside the renderer so protocol round-trips do not
   // show up as missed frames.
   await page.evaluate(() => {
@@ -872,7 +880,8 @@ async function flingPreview(page: Page): Promise<ScrollProbe> {
     if (!probe) {
       throw new Error("Scroll probe missing");
     }
-    probe.active = false;
+    // A repeated measurement must not carry the load of the previous observers.
+    probe.stop();
     return { active: probe.active, done: probe.done, frames: probe.frames,
       longtasks: probe.longtasks, loafs: probe.loafs, scrollSteps: probe.scrollSteps };
   });
@@ -902,14 +911,10 @@ async function expectSmoothScroll(page: Page, label: string): Promise<void> {
   });
 }
 
-// See docs/acceptance/PERF-response-time.md: macOS waits for a real-Mac measurement.
-const AC_PERF_09_MAC_SKIP = "AC-PERF-09 is skipped on the macOS CI VM until a real-Mac measurement (PR #9)";
-
 test("AC-PERF-09: fling-scrolling the 500 KB preview has no frame over 32 ms", {
   tag: "@AC-PERF-09",
   annotation: { type: "AC-PERF-09" },
 }, async () => {
-  test.skip(process.platform === "darwin", AC_PERF_09_MAC_SKIP);
   const { application, page } = await launchEditor(large500);
   try {
     await openPreview(page, await fs.readFile(large500, "utf8").then((text) =>
@@ -927,7 +932,6 @@ test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
   tag: "@AC-PERF-09",
   annotation: { type: "AC-PERF-09" },
 }, async () => {
-  test.skip(process.platform === "darwin", AC_PERF_09_MAC_SKIP);
   const firstLine = (await fs.readFile(large20, "utf8")).split("\n")[0] ?? "";
   const { application, page } = await launchEditor(large20);
   try {
@@ -936,7 +940,6 @@ test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
     await expect.poll(() => page.getByTestId("preview").evaluate(
       (element) => (element as HTMLElement).dataset["renderComplete"],
     ), { timeout: 360_000 }).toBe("true");
-    // Bounded fill batches need about 4.4 minutes for 114,567 blocks on this machine.
     console.log(`AC-PERF-09 20MB render complete after ${String(Date.now() - started)}ms`);
     await expectSmoothScroll(page, "AC-PERF-09 20MB scroll");
   } finally {
