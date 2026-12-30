@@ -1,8 +1,10 @@
 export type ResizeTraceDetail = number | {
-  readonly epoch?: string;
+  readonly epoch?: string | undefined;
   readonly line?: number;
   readonly block?: string;
-  readonly target: number;
+  readonly target?: number;
+  readonly trusted?: boolean;
+  readonly inputType?: string;
 };
 
 declare global {

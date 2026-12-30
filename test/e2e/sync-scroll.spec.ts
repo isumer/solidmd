@@ -200,18 +200,23 @@ test("AC-R3-05: sync scroll keeps both panes within the frame budget", {
         if (preview === null) throw new Error("Preview is missing");
         const editorFrames: number[] = [];
         const previewFrames: number[] = [];
-        const editorDispatch: number[] = [];
+        const dispatchStart: number[] = [];
+        const dispatchEnd: number[] = [];
+        const scrollWrite: number[] = [];
         const editorFrameWait: number[] = [];
         const maximum = editor.scrollHeight - editor.clientHeight;
         for (let index = 0; index < 30; index += 1) {
           const editorStart = performance.now();
           editor.scrollTop = maximum * ((index + 1) / 30);
+          const startedDispatchAt = performance.now();
           editor.dispatchEvent(new Event("scroll"));
           const dispatchedAt = performance.now();
           await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
           const editorFrameAt = performance.now();
           editorFrames.push(editorFrameAt - editorStart);
-          editorDispatch.push(dispatchedAt - editorStart);
+          scrollWrite.push(startedDispatchAt - editorStart);
+          dispatchStart.push(startedDispatchAt);
+          dispatchEnd.push(dispatchedAt);
           editorFrameWait.push(editorFrameAt - dispatchedAt);
           const previewStart = performance.now();
           await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
@@ -228,7 +233,8 @@ test("AC-R3-05: sync scroll keeps both panes within the frame budget", {
         const previewLine = Number([...preview.querySelectorAll<HTMLElement>(".preview-block")]
           .find((block) => block.getBoundingClientRect().bottom > previewTop)
           ?.dataset["line"] ?? -1) + 1;
-        return { editorFrames, previewFrames, editorDispatch, editorFrameWait, editorText, previewLine };
+        return { editorFrames, previewFrames, dispatchStart, dispatchEnd, scrollWrite,
+          editorFrameWait, editorText, previewLine };
       });
     const editorLine = sourceLineForText(
       (await fs.readFile(large20, "utf8")).split("\n"),
@@ -240,7 +246,8 @@ test("AC-R3-05: sync scroll keeps both panes within the frame budget", {
     );
     const largest = measurements.editorFrames.indexOf(Math.max(...measurements.editorFrames));
     console.log("R3 diagnostic", JSON.stringify({
-      sample: largest + 1, dispatch: measurements.editorDispatch[largest],
+      sample: largest + 1, scrollWrite: measurements.scrollWrite[largest],
+      dispatchStart: measurements.dispatchStart[largest], dispatchEnd: measurements.dispatchEnd[largest],
       editorFrameWait: measurements.editorFrameWait[largest],
       followingPreviewFrame: measurements.previewFrames[largest],
     }));

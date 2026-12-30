@@ -141,14 +141,16 @@ export class SyncScrollController {
 
   private readonly onPageHide = (): void => this.dispose();
 
-  private readonly onEditorScroll = (): void => {
+  private readonly onEditorScroll = (event: Event): void => {
     if (!this.enabled || !this.isActive() || this.editorFrame) return;
     const epoch = this.options.getResizeEpoch?.();
     if (epoch !== undefined &&
       !this.consumeResizeInput("editor", epoch, this.options.editorScroll.scrollTop)) return;
+    window.recordResizeTrace?.("editor-scroll-accepted", { epoch, trusted: event.isTrusted });
     this.editorFrame = true;
     this.requestFrame(() => {
       this.editorFrame = false;
+      window.recordResizeTrace?.("editor-sync-frame", { epoch: this.options.getResizeEpoch?.() });
       if (this.disposed || !this.enabled || !this.isActive() ||
         this.options.getResizeEpoch?.() !== epoch) return;
       const line = this.options.sourceLineAtEditorTop();
@@ -168,11 +170,21 @@ export class SyncScrollController {
   };
 
   private readonly onEditorInput = (event: Event): void => {
+    if (event.isTrusted && event.type !== "pointermove") {
+      window.recordResizeTrace?.("editor-input", {
+        epoch: this.options.getResizeEpoch?.(), inputType: event.type,
+      });
+    }
     const permit = this.recordResizeInput("editor", event);
     if (event.type !== "pointermove" || permit) this.previewCanDriveEditor = false;
   };
 
   private readonly onPreviewInput = (event: Event): void => {
+    if (event.isTrusted && event.type !== "pointermove") {
+      window.recordResizeTrace?.("preview-input", {
+        epoch: this.options.getResizeEpoch?.(), inputType: event.type,
+      });
+    }
     const permit = this.recordResizeInput("preview", event);
     if (event.type !== "pointermove" || permit) this.previewCanDriveEditor = true;
   };
@@ -201,7 +213,7 @@ export class SyncScrollController {
       (permit.direction === 0 || Math.sign(delta) === permit.direction);
   }
 
-  private readonly onPreviewScroll = (): void => {
+  private readonly onPreviewScroll = (event: Event): void => {
     if (this.anchorTimer !== null) this.scheduleDelayedRefresh(true, 250);
     const top = this.options.preview.scrollTop;
     if (this.previewWriteTop !== null && Math.abs(top - this.previewWriteTop) <= 1) return;
@@ -217,9 +229,11 @@ export class SyncScrollController {
     }
     this.previewTargetTop = top;
     this.previewTargetEpoch = epoch;
+    window.recordResizeTrace?.("preview-scroll-accepted", { epoch, trusted: event.isTrusted });
     this.previewFrame = true;
     this.requestFrame(() => {
       this.previewFrame = false;
+      window.recordResizeTrace?.("preview-sync-frame", { epoch: this.options.getResizeEpoch?.() });
       this.applyPreviewTarget(false);
     });
   };

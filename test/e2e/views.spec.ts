@@ -296,7 +296,7 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
       }).toBe("true");
       await preview.evaluate((element) => { element.scrollTop = element.scrollHeight / 2; });
       const topBlock = await previewPosition(preview);
-      const trace = await page.evaluateHandle(startResizeTrace, 128);
+      const trace = await page.evaluateHandle(startResizeTrace, 512);
       stopTrace = async () => {
         try {
           await trace.evaluate(({ stop }) => stop());
@@ -304,7 +304,7 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
           await trace.dispose();
         }
       };
-      const [measurements] = await Promise.all([
+      const [measurements, nativeResize] = await Promise.all([
         page.evaluate(async () => {
           const frames: number[] = [];
           const longTaskStarts: number[] = [];
@@ -332,9 +332,12 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
         }),
         application.evaluate(async ({ BrowserWindow }) => {
           const editorWindow = BrowserWindow.getAllWindows()[0];
+          const { performance } = process.getBuiltinModule("node:perf_hooks");
+          const requests: number[] = [];
           await new Promise<void>((resolve) => {
             let count = 0;
             const timer = setInterval(() => {
+              requests.push(performance.now());
               editorWindow?.setSize(count % 2 === 0 ? 1_100 : 1_200, 800);
               count += 1;
               if (count === 120) {
@@ -343,13 +346,15 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
               }
             }, 16);
           });
+          return { timeOrigin: performance.timeOrigin, requests };
         }),
       ]);
       const p95 = measurements.frames[Math.ceil(measurements.frames.length * 0.95) - 1] ?? Infinity;
       console.log(`resize frame distribution: p95 ${p95.toFixed(2)} ms`);
       const settled = await positionDuringResizeSettle(preview, topBlock);
       const probe = await trace.evaluate(({ read }) => read());
-      console.log("R2 diagnostic", JSON.stringify({ settled, probe }));
+      // Compare main timeOrigin + request with renderer timeOrigin + startedAt + elapsedMs.
+      console.log("R2 diagnostic", JSON.stringify({ settled, probe, nativeResize }));
       const failed = settled.changed || settled.final.blockId !== topBlock.blockId ||
         settled.final.line !== topBlock.line;
       const details = failed

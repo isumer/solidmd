@@ -240,6 +240,8 @@ describe("sync scroll controller", () => {
       delete window.recordResizeTrace;
     }
     expect(record.mock.results.map(({ value }) => value)).toEqual([
+      { event: "editor-scroll-accepted", detail: { epoch: "1", trusted: false }, before: 0 },
+      { event: "editor-sync-frame", detail: { epoch: "1" }, before: 0 },
       { event: "editor-sync-write", detail: { epoch: "1", line: 20, target: 300 }, before: 0 },
     ]);
     expect(preview.scrollTop).toBe(300);

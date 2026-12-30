@@ -14,7 +14,7 @@ export function startResizeTrace(limit: number) {
   };
   window.recordResizeTrace = record;
   return {
-    read: () => ({ entries: entries.slice(), dropped }),
+    read: () => ({ timeOrigin: performance.timeOrigin, startedAt, entries: entries.slice(), dropped }),
     stop: () => {
       if (window.recordResizeTrace === record) delete window.recordResizeTrace;
       entries.length = 0;
