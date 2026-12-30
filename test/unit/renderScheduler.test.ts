@@ -8,7 +8,7 @@ import {
 interface Harness {
   scheduler: RenderScheduler;
   requests: ScheduledRender[];
-  latencies: number[];
+  latencies: { id: number; latency: number }[];
   setNow(value: number): void;
   runFrame(): void;
   runTimers(): void;
@@ -18,7 +18,7 @@ function harness(): Harness {
   let now = 0;
   let nextHandle = 1;
   const requests: ScheduledRender[] = [];
-  const latencies: number[] = [];
+  const latencies: { id: number; latency: number }[] = [];
   const frames = new Map<number, () => void>();
   const timers = new Map<number, { callback: () => void; dueAt: number }>();
   const scheduler = new RenderScheduler((request) => requests.push(request), {
@@ -38,7 +38,7 @@ function harness(): Harness {
       return handle;
     },
     clearTimer: (handle) => timers.delete(handle),
-    onApplied: (latency) => latencies.push(latency),
+    onApplied: (latency, id) => latencies.push({ id, latency }),
   });
   return {
     scheduler,
@@ -143,7 +143,7 @@ describe("RenderScheduler", () => {
     testHarness.setNow(30);
     testHarness.scheduler.applyResult(1, "result", () => undefined);
 
-    expect(testHarness.latencies).toEqual([30]);
+    expect(testHarness.latencies).toEqual([{ id: 1, latency: 30 }]);
   });
 
   it("AC-R1-02: uses the window animation frame and timer when no options are given", () => {
