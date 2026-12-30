@@ -10,9 +10,23 @@ import {
   dialogCallCount,
   DOCUMENT_START,
   launchEditor,
+  removeProfileDirectory,
   repositoryRoot,
   stubSaveDialog,
 } from "./helpers";
+
+import { finishPdfExport, runPdfExportSteps, stopPdfTestProcess } from "./pdfExportSteps";
+
+const pdfTimingTest = test.extend<{ registerPdfCleanup: (cleanup: () => Promise<void>) => void }>({
+  registerPdfCleanup: async ({}, use) => {
+    let cleanup: (() => Promise<void>) | undefined;
+    try {
+      await use((callback) => { cleanup = callback; });
+    } finally {
+      await cleanup?.();
+    }
+  },
+});
 
 const KEYSTROKE_SAMPLES = 30;
 const WARMUP_SAMPLES = 5;
@@ -57,11 +71,13 @@ async function installPdfWindowObserver(application: ElectronApplication): Promi
     const state: PdfWindowState = { created: 0, active: 0, closed: 0 };
     (globalThis as unknown as { __pdfWindowState?: PdfWindowState }).__pdfWindowState = state;
     app.on("browser-window-created", (_event, win) => {
+      const createdAt = performance.now();
       state.created += 1;
       state.active += 1;
       win.once("closed", () => {
         state.active -= 1;
         state.closed += 1;
+        console.log("AC-R6-05 PDF window lifetime ms:", performance.now() - createdAt);
       });
     });
   });
@@ -254,24 +270,70 @@ test("PDF export applies options and writes the file", {
   }
 });
 
-test("a 500 KB PDF export keeps keystroke-to-paint latency below one frame", {
+pdfTimingTest("a 500 KB PDF export keeps keystroke-to-paint latency below one frame", {
   tag: ["@AC-R6-05", "@AC-PERF"],
   annotation: { type: "AC-R6-05" },
-}, async () => {
+}, async ({ registerPdfCleanup }) => {
   const temporaryDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "solidmd-export-responsive-"));
   const sourcePath = path.join(repositoryRoot, "test/fixtures/big/large-500kb.md");
   const exportPath = path.join(temporaryDirectory, "export.pdf");
   expect((await fs.stat(sourcePath)).size).toBeGreaterThanOrEqual(500 * 1024);
-  const { application, page } = await launchEditor(sourcePath);
-  try {
+  let editor: Awaited<ReturnType<typeof launchEditor>> | undefined;
+  let exportRequested = false;
+  let pdfWindowClosed = false;
+  registerPdfCleanup(async () => {
+    try {
+      if (editor) {
+        const { application, page, userDataDir } = editor;
+        const child = application.process();
+        await finishPdfExport(
+          test.info().errors.length === 0 && (!exportRequested || pdfWindowClosed),
+          () => closeEditor(application, page),
+          () => stopPdfTestProcess(child),
+          async () => {
+            await removeProfileDirectory(userDataDir);
+            await expect(fs.stat(userDataDir)).rejects.toMatchObject({ code: "ENOENT" });
+            console.log("AC-R6-05 cleanup: process exited and profile removed");
+          },
+        );
+      }
+    } finally {
+      await fs.rm(temporaryDirectory, { recursive: true, force: true });
+      await expect(fs.stat(temporaryDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+    }
+  });
+  editor = await launchEditor(sourcePath);
+  const { application, page } = editor;
+  application.on("console", (message) => {
+    if (message.text().startsWith("AC-R6-05 PDF window lifetime ms:")) console.log(message.text());
+  });
+  await runPdfExportSteps(async () => {
+    await page.evaluate(() => {
+      const preview = document.querySelector('[data-testid="preview"]');
+      if (!preview || preview.getAttribute("data-render-complete") === "true") return;
+      const observer = new MutationObserver(() => {
+        if (preview.getAttribute("data-render-complete") !== "true") return;
+        performance.mark("pdf-test-preview-ready");
+        observer.disconnect();
+      });
+      observer.observe(preview, { attributeFilter: ["data-render-complete"] });
+    });
+    const pollStarted = performance.now();
     await expect.poll(
       () => page.getByTestId("preview").getAttribute("data-render-complete"),
       { timeout: 10_000 },
     ).toBe("true");
+    const previewPollMs = performance.now() - pollStarted;
+    const readyToReadMs = await page.evaluate(() => {
+      const mark = performance.getEntriesByName("pdf-test-preview-ready")[0];
+      return mark ? performance.now() - mark.startTime : null;
+    });
+    console.log("AC-R6-05 preview:", { previewPollMs, readyToReadMs });
     await installPdfWindowObserver(application);
     await installKeystrokePaintProbe(page);
     await stubSaveDialog(application, exportPath);
     await clickMenuItem(application, "file-export-pdf");
+    exportRequested = true;
     await page.getByTestId("export-dialog").getByRole("button", { name: "Export" }).click();
 
     await expect.poll(async () => {
@@ -321,10 +383,10 @@ test("a 500 KB PDF export keeps keystroke-to-paint latency below one frame", {
 
     reportLatency(paintSamples, domSamples);
     expect(paintSamples).toHaveLength(KEYSTROKE_SAMPLES);
-    expect(percentile95(paintSamples)).toBeLessThan(16);
-
-    // The export must finish before close: quitting during printToPDF holds
-    // shutdown and the process outlives the close wait.
+    // Record the latency failure before waiting for print or editor close.
+    expect.soft(percentile95(paintSamples)).toBeLessThan(16);
+  }, async () => {
+    if (!exportRequested) return;
     await expect.poll(async () => {
       const statusText = await readStatusText(page);
       if (statusText !== "") {
@@ -333,15 +395,15 @@ test("a 500 KB PDF export keeps keystroke-to-paint latency below one frame", {
       return (await fs.readFile(exportPath).catch(() => Buffer.alloc(0)))
         .subarray(0, 5).toString();
     }, { timeout: 10_000 }).toBe("%PDF-");
+  }, async () => {
+    if (!exportRequested) return;
     await expect.poll(() => readPdfWindowState(application)).toEqual({
       created: 1,
       active: 0,
       closed: 1,
     });
-  } finally {
-    await closeEditor(application, page);
-    await fs.rm(temporaryDirectory, { recursive: true, force: true });
-  }
+    pdfWindowClosed = true;
+  });
 });
 
 test("the keystroke-to-paint probe catches a controlled main-thread stall above 16 ms", async () => {

@@ -98,6 +98,28 @@ describe("io-worker supervisor", () => {
     await expect(write).resolves.toEqual({ ok: true, value: {} });
   });
 
+  it.each(["register", "write"] as const)(
+    "revalidates export %s after the worker generation becomes ready",
+    async (step) => {
+      const { supervisor, children } = createHarness();
+      supervisor.start();
+      let authorized = true;
+      const assertAuthorized = vi.fn(() => {
+        if (!authorized) throw new Error("Export owner was closed");
+      });
+      const operation = step === "register"
+        ? supervisor.registerGrant(3, "grant", "/tmp/mock-target.html", false, assertAuthorized)
+        : supervisor.writeExport(3, "grant", new Uint8Array(), assertAuthorized);
+      await Promise.resolve();
+      expect(assertAuthorized).not.toHaveBeenCalled();
+      authorized = false;
+      children[0]?.emit("spawn");
+      await expect(operation).rejects.toThrow("Export owner was closed");
+      expect(assertAuthorized).toHaveBeenCalledOnce();
+      expect(children[0]?.posts).toEqual([]);
+    },
+  );
+
   it("AC-R6-01: refuses an export write while the worker is stopped", async () => {
     const harness = createHarness();
 

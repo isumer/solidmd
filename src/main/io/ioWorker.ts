@@ -132,8 +132,10 @@ export class IoWorkerSupervisor {
     handle: string,
     filePath: string,
     mustExist: boolean,
+    assertAuthorized?: () => void,
   ): Promise<Result<RegisteredGrant>> {
     await this.generationReady;
+    assertAuthorized?.();
     return this.child && !this.stopped
       ? this.sendControl<RegisteredGrant>({
           type: "registerGrant",
@@ -201,11 +203,12 @@ export class IoWorkerSupervisor {
     windowId: number,
     grant: string,
     bytes: Uint8Array,
+    assertAuthorized?: () => void,
   ): Promise<Result<void>> {
     await this.generationReady;
-    return this.child && !this.stopped
-      ? this.sendControl<void>({ type: "writeExport", windowId, grant, bytes })
-      : failedControl();
+    if (!this.child || this.stopped) return failedControl();
+    assertAuthorized?.();
+    return this.sendControl<void>({ type: "writeExport", windowId, grant, bytes });
   }
 
   async revokeWindow(windowId: number): Promise<void> {

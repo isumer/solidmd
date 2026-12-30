@@ -53,6 +53,13 @@ import {
   createUpdateCheck,
   scheduleStartupUpdateCheck,
 } from "./update/updateCheck";
+import {
+  AppImageDurabilityError,
+  applyStagedUpdate,
+  launchUpdate,
+  resolveUpdateTarget,
+  UpdateManager,
+} from "./update/updateInstall";
 import { SESSION_CHANNELS } from "../shared/ipc/session";
 import type { Settings } from "../shared/settings/settings";
 
@@ -98,6 +105,35 @@ function writeUpdateSettings(settings: Settings): Promise<void> {
     : settingsStore.write(settings);
 }
 
+const updateManager = new UpdateManager({
+  currentVersion: () => app.getVersion(),
+  resolveTarget: (version) => resolveUpdateTarget({
+    ...(process.env.APPIMAGE ? { appImagePath: process.env.APPIMAGE } : {}),
+    arch: process.arch,
+    executablePath: process.execPath,
+    packaged: app.isPackaged,
+    platform: process.platform,
+    stageDirectory: app.getPath("temp"),
+    version,
+  }),
+  fetchUpdate: (url) => net.fetch(url),
+  apply: (update, restart) => applyStagedUpdate(update, restart, launchUpdate),
+  quit: () => app.quit(),
+  exit: () => app.exit(),
+  reportFailure: async (error) => {
+    const replaced = error instanceof AppImageDurabilityError;
+    await dialog.showMessageBox({
+      type: "error",
+      title: "Update failed",
+      message: replaced ? "The AppImage file was replaced." : "The update could not be installed.",
+      detail: replaced
+        ? "The replacement could not be confirmed durable. SolidMD did not restart automatically."
+        : "The running version is unchanged. Try again later.",
+      buttons: ["OK"],
+    });
+  },
+});
+
 const checkForUpdates = createUpdateCheck({
   currentVersion: () => app.getVersion(),
   fetchFeed: (url) => net.fetch(url),
@@ -109,6 +145,7 @@ const checkForUpdates = createUpdateCheck({
   openExternal: (url) => shell.openExternal(url),
   readSettings: readUpdateSettings,
   writeSettings: writeUpdateSettings,
+  update: updateManager,
 });
 const checkForStartupUpdates = createStartupUpdateCheck({
   check: checkForUpdates,
@@ -144,6 +181,8 @@ const closeRequests = new CloseRequestBroker(
   },
 );
 
+app.on("will-quit", (event) => updateManager.handleQuit(event));
+
 function requireWindow(windowId: number): BrowserWindow | null {
   const windows = BrowserWindow.getAllWindows()
     .filter((candidate) => candidate.id === windowId);
@@ -173,6 +212,7 @@ function createApplicationWindow(): void {
         const allow = await closeRequests.request(window.id);
         if (!allow) {
           applicationEvents.cancelQuit();
+          updateManager.cancelRestart();
         }
         return allow;
       },
