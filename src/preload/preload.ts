@@ -48,7 +48,11 @@ import type {
   WORKSPACE_CHANNELS as SharedWorkspaceChannels,
   WorkspacePathRequest,
 } from "../shared/ipc/workspace";
-import type { WINDOW_CHANNELS as SharedWindowChannels } from "../shared/ipc/window";
+import type {
+  FullScreenChangedMessage,
+  SetFullScreenRequest,
+  WINDOW_CHANNELS as SharedWindowChannels,
+} from "../shared/ipc/window";
 
 const FILE_CHANNELS = {
   openFile: "file:open",
@@ -84,6 +88,8 @@ const WORKSPACE_CHANNELS = {
 } as const satisfies typeof SharedWorkspaceChannels;
 const WINDOW_CHANNELS = {
   toggleFullScreen: "window:toggle-full-screen",
+  setFullScreen: "window:set-full-screen",
+  fullScreenChanged: "window:full-screen-changed",
 } as const satisfies typeof SharedWindowChannels;
 
 interface RendererPort {
@@ -325,6 +331,8 @@ interface Api {
     Result<OpenWorkspaceFileResponse>
   >;
   toggleFullScreen(): Promise<Result<void>>;
+  setFullScreen(request: SetFullScreenRequest): Promise<Result<void>>;
+  onFullScreenChange(listener: (message: FullScreenChangedMessage) => void): () => void;
 }
 
 const openRequestListeners = new Set<(request: Result<DocumentReference>) => void>();
@@ -442,6 +450,20 @@ const api: Api = {
     WINDOW_CHANNELS.toggleFullScreen,
     {},
   ) as Promise<Result<void>>,
+  setFullScreen: (request) => ipcRenderer.invoke(
+    WINDOW_CHANNELS.setFullScreen,
+    request,
+  ) as Promise<Result<void>>,
+  onFullScreenChange: (listener) => {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      message: FullScreenChangedMessage,
+    ) => {
+      listener(message);
+    };
+    ipcRenderer.on(WINDOW_CHANNELS.fullScreenChanged, handler);
+    return () => ipcRenderer.removeListener(WINDOW_CHANNELS.fullScreenChanged, handler);
+  },
   onOpenRequest: (listener) => {
     const handler = (
       _event: Electron.IpcRendererEvent,
