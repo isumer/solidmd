@@ -65,6 +65,8 @@ export interface DocumentCommandsOptions {
   merge(): void;
   open(): Promise<void>;
   save(saveAs: boolean): Promise<void>;
+  increaseFontSize?(): void;
+  decreaseFontSize?(): void;
   toggleFullScreen(): Promise<void>;
 }
 
@@ -128,6 +130,16 @@ export class DocumentCommands {
       id: "redo",
       titleKey: "menu.redo",
       run: () => dispatchRedo(this.options.editor),
+    });
+    this.commands.register({
+      id: "view.increaseFontSize",
+      titleKey: "menu.increaseFontSize",
+      run: () => this.options.increaseFontSize?.(),
+    });
+    this.commands.register({
+      id: "view.decreaseFontSize",
+      titleKey: "menu.decreaseFontSize",
+      run: () => this.options.decreaseFontSize?.(),
     });
     for (const item of viewMenu.items) {
       this.commands.register({

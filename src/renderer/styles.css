@@ -456,6 +456,7 @@ body.focus-mode #workspace[data-divider-custom="true"] #divider {
 #editor .cm-editor {
   background: var(--custom-background, var(--editor-background));
   color: var(--custom-text-color, var(--editor-text-color));
+  font-size: var(--editor-font-size, 14px);
 }
 
 #editor .cm-editor.cm-focused {
