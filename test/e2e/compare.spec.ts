@@ -105,37 +105,98 @@ test("dirty text compares with saved and read-only clipboard text", {
   }
 });
 
-async function measureChunkApply(compare: Locator): Promise<number> {
+interface ChunkApplyTiming {
+  readonly duration: number;
+  readonly inputToHandler: number;
+  readonly handlerToWorkerPost: number | null;
+  readonly editorUpdate: number | null;
+  readonly workerRoundTrip: number | null;
+  readonly workerReplyToDom: number | null;
+  readonly domToFrame: number;
+}
+
+async function measureChunkApply(compare: Locator): Promise<ChunkApplyTiming> {
   const timing = await compare.evaluateHandle((view) => {
     const arrow = view.querySelector<HTMLButtonElement>('[data-testid="compare-apply-1"]');
     const overview = view.querySelector(".compare-overview");
     if (!arrow || !overview) throw new Error("Missing compare action or result view");
     const before = overview.childElementCount;
     let start: number | undefined;
+    let handlerAt = 0;
     let frame: number | undefined;
-    const onClick = (event: MouseEvent): void => { start = event.timeStamp; };
+    let postedAt: number | null = null;
+    let replyAt: number | null = null;
+    let watchedWorker: Worker | undefined;
+    let requestId: number | undefined;
+    const post = Worker.prototype.postMessage;
+    const onReply = (event: MessageEvent<{ id?: number }>): void => {
+      if (event.data?.id !== requestId || replyAt !== null) return;
+      replyAt = performance.now();
+    };
+    Worker.prototype.postMessage = function (this: Worker, ...args: [unknown, ...unknown[]]): void {
+      const [message] = args;
+      if (start !== undefined && postedAt === null && message !== null &&
+        typeof message === "object" && "highlight" in message && "id" in message &&
+        typeof message.id === "number") {
+        postedAt = performance.now();
+        requestId = message.id;
+        watchedWorker = this;
+        this.addEventListener("message", onReply, true);
+      }
+      Reflect.apply(post, this, args);
+    };
+    const onClick = (event: MouseEvent): void => {
+      start = event.timeStamp;
+      handlerAt = performance.now();
+    };
     arrow.addEventListener("click", onClick, { capture: true, once: true });
     let release = (): void => {};
-    const duration = new Promise<number>((resolve) => {
+    const result = new Promise<ChunkApplyTiming>((resolve) => {
       const observer = new MutationObserver(() => {
         const started = start;
         if (started === undefined || overview.childElementCount !== before - 1) return;
+        const domAt = performance.now();
         observer.disconnect();
-        frame = requestAnimationFrame(() => resolve(performance.now() - started));
+        frame = requestAnimationFrame(() => {
+          const frameAt = performance.now();
+          const handledAt = handlerAt;
+          const sentAt = postedAt;
+          const receivedAt = replyAt;
+          // Give the measured frame a paint opportunity before querying marks.
+          frame = requestAnimationFrame(() => {
+            const marksDuringDispatch = (name: string): readonly PerformanceEntry[] =>
+              sentAt === null ? [] : performance.getEntriesByName(name, "mark")
+                .filter(({ startTime }) => startTime >= handledAt && startTime <= sentAt);
+            const updateStart = marksDuringDispatch("editor-update-start")[0]?.startTime;
+            const updateEnd = marksDuringDispatch("editor-update-end").at(-1)?.startTime;
+            resolve({
+              duration: frameAt - started,
+              inputToHandler: handledAt - started,
+              handlerToWorkerPost: sentAt === null ? null : sentAt - handledAt,
+              editorUpdate: updateStart === undefined || updateEnd === undefined
+                ? null : updateEnd - updateStart,
+              workerRoundTrip: sentAt === null || receivedAt === null ? null : receivedAt - sentAt,
+              workerReplyToDom: receivedAt === null ? null : domAt - receivedAt,
+              domToFrame: frameAt - domAt,
+            });
+          });
+        });
       });
       observer.observe(overview, { childList: true });
       release = () => {
         observer.disconnect();
         arrow.removeEventListener("click", onClick, true);
         if (frame !== undefined) cancelAnimationFrame(frame);
+        watchedWorker?.removeEventListener("message", onReply, true);
+        Worker.prototype.postMessage = post;
       };
     });
-    return { duration, release };
+    return { result, release };
   });
   try {
     await compare.getByTestId("compare-apply-1").click();
     await expect(compare.locator(".compare-overview-marker")).toHaveCount(2);
-    return await timing.evaluate(({ duration }) => duration);
+    return await timing.evaluate(({ result }) => result);
   } finally {
     await timing.evaluate(({ release }) => release());
     await timing.dispose();
@@ -167,12 +228,12 @@ test("a chunk arrow applies one change and Undo restores it", {
     const rightText = async (): Promise<string> => (await rightLines.allTextContents()).join("\n");
     const original = "south\nshared a\ngreen\nshared b\nshort\n";
     const applied = "south\nshared a\nblue\nshared b\nshort\n";
-    const durations: number[] = [];
+    const timings: ChunkApplyTiming[] = [];
     await expect(markers).toHaveCount(3);
     for (let sample = 0; sample < warmups + samples; sample += 1) {
-      const duration = await measureChunkApply(compare);
+      const timing = await measureChunkApply(compare);
       expect(await rightText()).toBe(applied);
-      if (sample >= warmups) durations.push(duration);
+      if (sample >= warmups) timings.push(timing);
 
       await compare.getByRole("button", { name: "Close compare" }).click();
       await page.getByTestId("editor").locator(".cm-content").focus();
@@ -181,9 +242,12 @@ test("a chunk arrow applies one change and Undo restores it", {
       await expect(markers).toHaveCount(3);
       expect(await rightText()).toBe(original);
     }
+    const durations = timings.map(({ duration }) => duration);
     const sorted = [...durations].sort((a, b) => a - b);
     const p95 = sorted[Math.ceil(samples * 0.95) - 1] ?? Infinity;
     console.log(`AC-R14-05 click to updated frame (ms): ${JSON.stringify(durations)}; p95=${p95.toFixed(2)}`);
+    console.log(`AC-R14-05 renderer phases (ms): ${JSON.stringify(timings, (_key, value: unknown) =>
+      typeof value === "number" ? Math.round(value * 100) / 100 : value)}`);
     expect(p95).toBeLessThan(50);
   } finally {
     await closeEditor(application, page);
