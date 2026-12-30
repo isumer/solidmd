@@ -205,6 +205,54 @@ describe("sync scroll controller", () => {
     expect(scrollEditorToLine).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["editor", "preview"] as const)(
+    "ignores the repeated blocked %s position after resize but accepts a new programmatic position",
+    (pane) => {
+      let epoch: string | undefined = "1";
+      const state = setup(undefined, 1, undefined, () => epoch);
+      const scroller = pane === "editor" ? state.editorScroll : state.preview;
+      state.setEditorLine(20);
+      scroller.scrollTop = 80;
+      scroller.dispatchEvent(new Event("scroll"));
+      state.flush();
+      expect(state.preview.scrollTop).toBe(pane === "editor" ? 0 : 80);
+      expect(state.scrollEditorToLine).not.toHaveBeenCalled();
+
+      epoch = undefined;
+      scroller.dispatchEvent(new Event("scroll"));
+      state.flush();
+      expect(state.preview.scrollTop).toBe(pane === "editor" ? 0 : 80);
+      expect(state.scrollEditorToLine).not.toHaveBeenCalled();
+
+      scroller.scrollTop = 100;
+      scroller.dispatchEvent(new Event("scroll"));
+      state.flush();
+      if (pane === "editor") expect(state.preview.scrollTop).toBe(300);
+      else expect(state.scrollEditorToLine).toHaveBeenCalledExactlyOnceWith(10);
+    },
+  );
+
+  it.each(["editor", "preview"] as const)("lets a new %s wheel reach the blocked resize offset", (pane) => {
+    let epoch: string | undefined = "1";
+    const state = setup(undefined, 1, undefined, () => epoch);
+    const scroller = pane === "editor" ? state.editorScroll : state.preview;
+    state.setEditorLine(20);
+    scroller.scrollTop = 100;
+    scroller.dispatchEvent(new Event("scroll"));
+    state.flush();
+    expect(state.scrollEditorToLine).not.toHaveBeenCalled();
+    expect(state.preview.scrollTop).toBe(pane === "editor" ? 0 : 100);
+
+    epoch = undefined;
+    scroller.scrollTop = 50;
+    scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: 50 }));
+    scroller.scrollTop = 100;
+    scroller.dispatchEvent(new Event("scroll"));
+    state.flush();
+    if (pane === "editor") expect(state.preview.scrollTop).toBe(300);
+    else expect(state.scrollEditorToLine).toHaveBeenCalledExactlyOnceWith(10);
+  });
+
   it("does not let a non-scroll key or content click authorize later resize scroll events", () => {
     const { editorScroll, flush, preview, scrollEditorToLine, setEditorLine } =
       setup(undefined, 1, undefined, () => "1");
@@ -875,26 +923,94 @@ describe("sync scroll controller", () => {
     expect(state.layoutReads()).toBe(readsBeforeRefresh);
   });
 
-  it.each([
-    [-30, true], [30, true], [-30, false], [30, false],
-  ] as const)("keeps a native preview correction (%s px, separate echo: %s) out of editor sync", (delta, separate) => {
+  it.each(["wheel", "programmatic", "disable", "document", "dispose"] as const)(
+    "releases preview scroll anchoring ownership on %s",
+    async (release) => {
+      const state = setup();
+      state.editorScroll.dispatchEvent(new Event("scroll"));
+      state.flush();
+      expect(state.preview.dataset["syncScrollOwner"]).toBe("editor");
+      state.preview.dispatchEvent(new Event("scroll"));
+      expect(state.preview.dataset["syncScrollOwner"]).toBe("editor");
+
+      switch (release) {
+        case "wheel":
+          state.preview.dispatchEvent(new WheelEvent("wheel", { deltaY: 80 }));
+          break;
+        case "programmatic":
+          state.preview.scrollTop += 80;
+          state.preview.dispatchEvent(new Event("scroll"));
+          state.flush();
+          expect(state.scrollEditorToLine).toHaveBeenCalledOnce();
+          break;
+        case "disable":
+          state.controller.setEnabled(false);
+          break;
+        case "document":
+          state.root.replaceWith(state.root.cloneNode(true));
+          await Promise.resolve();
+          break;
+        case "dispose":
+          state.controller.dispose();
+          break;
+      }
+      expect(state.preview.dataset["syncScrollOwner"]).toBeUndefined();
+    },
+  );
+
+  it("accepts a programmatic preview position when geometry changes in the same turn", () => {
     const state = setup();
     vi.spyOn(state.root, "getBoundingClientRect").mockImplementation(() => rect(-state.preview.scrollTop, 1000));
     state.setEditorLine(12);
     state.editorScroll.dispatchEvent(new Event("scroll"));
     state.flush();
-    const writtenTop = state.preview.scrollTop;
-    expect(writtenTop).toBeGreaterThan(0);
+    state.pages[0]!.height += 120;
+    state.preview.scrollTop += 30;
+    state.preview.dispatchEvent(new Event("scroll"));
+    state.flush();
+    expect(state.scrollEditorToLine).toHaveBeenCalledOnce();
+    expect(state.preview.dataset["syncScrollOwner"]).toBeUndefined();
+  });
+
+  it.each([
+    { initial: 250, owned: false, expected: undefined },
+    { initial: 200, owned: false, expected: "editor" },
+    { initial: 250, owned: true, expected: "editor" },
+  ])("preserves preview ownership when a write from $initial is clamped to 250 (owned: $owned)", ({
+    initial, owned, expected,
+  }) => {
+    const state = setup();
+    let top = initial;
+    const writeTop = vi.fn((value: number) => { top = Math.min(250, value); });
+    Object.defineProperties(state.preview, {
+      scrollHeight: { value: 450 },
+      scrollTop: { get: () => top, set: writeTop },
+    });
+    if (owned) state.preview.dataset["syncScrollOwner"] = "editor";
+    state.setEditorLine(20);
+    state.editorScroll.dispatchEvent(new Event("scroll"));
+    state.flush();
+
+    expect(writeTop).toHaveBeenCalledExactlyOnceWith(300);
+    expect(state.preview.scrollTop).toBe(250);
+    expect(state.preview.dataset["syncScrollOwner"]).toBe(expected);
+  });
+
+  it.each([true, false])("ignores a native clamp after the scroll range shrinks (separate echo: %s)", (separate) => {
+    const state = setup();
+    state.setEditorLine(20);
+    state.editorScroll.dispatchEvent(new Event("scroll"));
+    state.flush();
+    expect(state.preview.scrollTop).toBe(300);
     if (separate) state.preview.dispatchEvent(new Event("scroll"));
 
-    state.pages[0]!.height += delta;
-    state.preview.scrollTop = writtenTop + delta;
+    Object.defineProperty(state.preview, "scrollHeight", { value: 450 });
+    state.preview.scrollTop = 250;
     state.preview.dispatchEvent(new Event("scroll"));
     state.flush();
     expect(state.scrollEditorToLine).not.toHaveBeenCalled();
 
-    // An explicit move changes the visible offset and can drive the editor.
-    state.preview.scrollTop += 60;
+    state.preview.scrollTop = 200;
     state.preview.dispatchEvent(new Event("scroll"));
     state.flush();
     expect(state.scrollEditorToLine).toHaveBeenCalledOnce();
@@ -938,7 +1054,7 @@ describe("sync scroll controller", () => {
     },
   );
 
-  it("bounds anchor capture to a binary search in the document hierarchy", async () => {
+  it("uses cached geometry for large-document editor writes", async () => {
     const state = setup([]);
     for (let index = 0; index < 64; index += 1) {
       state.addPage({ line: index * 20 + 1, height: 100 }, 20);
@@ -952,9 +1068,8 @@ describe("sync scroll controller", () => {
     state.setEditorLine(640);
     state.editorScroll.dispatchEvent(new Event("scroll"));
     state.flush();
-    expect(state.pageRects() - pageReads).toBeGreaterThan(0);
-    expect(state.pageRects() - pageReads).toBeLessThanOrEqual(7);
-    expect(state.blockRects() - blockReads).toBeLessThanOrEqual(6);
+    expect(state.pageRects()).toBe(pageReads);
+    expect(state.blockRects()).toBe(blockReads);
   });
 
   it("AC-R2-01: an editor interaction ignores a non-interactive preview scroll", () => {

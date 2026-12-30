@@ -531,6 +531,10 @@ body.focus-mode #workspace[data-divider-custom="true"] #divider {
   color: var(--custom-text-color, var(--preview-text-color));
 }
 
+#preview[data-sync-scroll-owner="editor"] {
+  overflow-anchor: none;
+}
+
 #preview > :first-child,
 .preview-block > :first-child {
   margin-top: 0;

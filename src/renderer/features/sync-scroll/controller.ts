@@ -1,5 +1,4 @@
 import type {} from "../../core/resizeTrace";
-import { visiblePreviewBlock } from "../../core/visiblePreviewBlock";
 import {
   previewTopForLine,
   sourceLineForPreviewTop,
@@ -39,7 +38,6 @@ export class SyncScrollController {
   private refreshFrame = false;
   private editorWriteTop: number | null = null;
   private editorTargetLine: number | null = null;
-  private previewWriteAnchor: { block: Element; offset: number } | null = null;
   private previewWriteTop: number | null = null;
   private anchorTimer: ReturnType<typeof setTimeout> | null = null;
   private documentRoot: Element | null;
@@ -53,6 +51,7 @@ export class SyncScrollController {
   private lastPreviewLine: number | null = null;
   private previewCanDriveEditor = true;
   private resizeInput: ResizeScrollPermit | null = null;
+  private readonly blockedResizeTop: Record<SyncPane, number | undefined> = { editor: undefined, preview: undefined };
   private disposed = false;
   private readonly requestFrame: (callback: FrameRequestCallback) => number;
   private readonly isActive: () => boolean;
@@ -95,10 +94,12 @@ export class SyncScrollController {
 
   setEnabled(enabled: boolean): void {
     this.enabled = enabled;
+    delete this.options.preview.dataset["syncScrollOwner"];
     this.editorTargetLine = null;
     this.editorWriteTop = null;
     this.previewWriteTop = null;
-    this.previewWriteAnchor = null;
+    this.blockedResizeTop.editor = undefined;
+    this.blockedResizeTop.preview = undefined;
     localStorage.setItem(ENABLED_STORAGE_KEY, String(enabled));
   }
 
@@ -122,6 +123,7 @@ export class SyncScrollController {
 
   dispose(): void {
     this.disposed = true;
+    delete this.options.preview.dataset["syncScrollOwner"];
     this.resizeInput = null;
     window.removeEventListener("pagehide", this.onPageHide);
     this.options.editorScroll.removeEventListener("scroll", this.onEditorScroll);
@@ -153,8 +155,7 @@ export class SyncScrollController {
       this.editorWriteTop = null;
     }
     const epoch = this.options.getResizeEpoch?.();
-    if (epoch !== undefined &&
-      !this.consumeResizeInput("editor", epoch, this.options.editorScroll.scrollTop)) return;
+    if (!this.acceptResizeScroll("editor", epoch, this.options.editorScroll.scrollTop)) return;
     window.recordResizeTrace?.("editor-scroll-accepted", { epoch, trusted: event.isTrusted });
     this.editorFrame = true;
     this.requestFrame(() => {
@@ -179,16 +180,15 @@ export class SyncScrollController {
       });
       const preview = this.options.preview;
       const previousTop = preview.scrollTop;
+      const previousOwner = preview.dataset["syncScrollOwner"];
+      const claimOwnership = epoch === undefined && target !== previousTop && previousOwner !== "editor";
+      // Disable native anchoring before writing, but undo the claim if the browser clamps to the old position.
+      if (claimOwnership) preview.dataset["syncScrollOwner"] = "editor";
       preview.scrollTop = target;
       this.previewWriteTop = preview.scrollTop;
-      this.previewWriteAnchor = null;
-      // The first scroll event can already include a native anchor correction.
-      if (this.previewCanDriveEditor && epoch === undefined && this.previewWriteTop !== previousTop) {
-        const viewportTop = preview.getBoundingClientRect().top;
-        const block = visiblePreviewBlock(preview, viewportTop, false);
-        if (block !== null) {
-          this.previewWriteAnchor = { block, offset: block.getBoundingClientRect().top - viewportTop };
-        }
+      if (claimOwnership && this.previewWriteTop === previousTop) {
+        if (previousOwner === undefined) delete preview.dataset["syncScrollOwner"];
+        else preview.dataset["syncScrollOwner"] = previousOwner;
       }
     });
   };
@@ -200,8 +200,11 @@ export class SyncScrollController {
       });
     }
     const permit = this.recordResizeInput("editor", event);
-    if (this.editorWriteTop !== null &&
-      (permit || resizeScrollDirection(event, this.options.editorScroll, false) !== null)) {
+    const scrollInput = permit ||
+      ((this.editorWriteTop !== null || this.blockedResizeTop.editor !== undefined) &&
+        resizeScrollDirection(event, this.options.editorScroll, false) !== null);
+    if (scrollInput) this.blockedResizeTop.editor = undefined;
+    if (this.editorWriteTop !== null && scrollInput) {
       this.editorWriteTop = null;
       this.editorTargetLine = null;
     }
@@ -215,8 +218,12 @@ export class SyncScrollController {
       });
     }
     const permit = this.recordResizeInput("preview", event);
+    if (this.blockedResizeTop.preview !== undefined &&
+      (permit || resizeScrollDirection(event, this.options.preview, true) !== null)) {
+      this.blockedResizeTop.preview = undefined;
+    }
     if (event.type !== "pointermove" || permit) {
-      this.previewWriteAnchor = null;
+      delete this.options.preview.dataset["syncScrollOwner"];
       this.previewCanDriveEditor = true;
     }
   };
@@ -245,33 +252,43 @@ export class SyncScrollController {
       (permit.direction === 0 || Math.sign(delta) === permit.direction);
   }
 
+  private acceptResizeScroll(pane: SyncPane, epoch: string | undefined, top: number): boolean {
+    if (epoch !== undefined && !this.consumeResizeInput(pane, epoch, top)) {
+      this.blockedResizeTop[pane] = top;
+      return false;
+    }
+    // A delayed notification can repeat the position rejected during resize.
+    if (epoch === undefined && this.blockedResizeTop[pane] === top) return false;
+    this.blockedResizeTop[pane] = undefined;
+    return true;
+  }
+
   private readonly onPreviewScroll = (event: Event): void => {
     if (this.anchorTimer !== null) this.scheduleDelayedRefresh(true, 250);
-    const top = this.options.preview.scrollTop;
-    if (this.previewWriteTop !== null && Math.abs(top - this.previewWriteTop) <= 1) return;
-    this.previewWriteTop = null;
-    if (this.previewWriteAnchor !== null) {
-      const preview = this.options.preview;
-      const viewportTop = preview.getBoundingClientRect().top;
-      const anchor = this.previewWriteAnchor;
-      // A native anchor correction changes scrollTop while leaving the visible block in place.
-      if (visiblePreviewBlock(preview, viewportTop, false) === anchor.block &&
-        Math.abs(anchor.block.getBoundingClientRect().top - viewportTop - anchor.offset) <= 0.5) {
+    const preview = this.options.preview;
+    const top = preview.scrollTop;
+    const writtenTop = this.previewWriteTop;
+    if (writtenTop !== null && Math.abs(top - writtenTop) <= 1) return;
+    if (writtenTop !== null && preview.dataset["syncScrollOwner"] === "editor" && top < writtenTop) {
+      const maxTop = Math.max(0, preview.scrollHeight - preview.clientHeight);
+      // Anchoring is disabled, but a shrinking scroll range can still clamp the offset.
+      if (writtenTop > maxTop && Math.abs(top - maxTop) <= 1) {
         this.previewWriteTop = top;
         this.previewTargetTop = null;
         return;
       }
-      this.previewWriteAnchor = null;
     }
+    this.previewWriteTop = null;
     if (!this.enabled || !this.isActive() || !this.previewCanDriveEditor ||
       this.previewFrame || !this.hasAnchors()) {
       return;
     }
     const epoch = this.options.getResizeEpoch?.();
-    if (epoch !== undefined && !this.consumeResizeInput("preview", epoch, top)) {
+    if (!this.acceptResizeScroll("preview", epoch, top)) {
       this.previewTargetTop = null;
       return;
     }
+    delete this.options.preview.dataset["syncScrollOwner"];
     this.previewTargetTop = top;
     this.previewTargetEpoch = epoch;
     window.recordResizeTrace?.("preview-scroll-accepted", { epoch, trusted: event.isTrusted });
@@ -453,6 +470,7 @@ export class SyncScrollController {
     const nextRoot = this.options.preview.firstElementChild;
     if (nextRoot !== this.documentRoot) {
       this.documentRoot = nextRoot;
+      delete this.options.preview.dataset["syncScrollOwner"];
       this.anchors = [];
       this.pages = [];
       this.pageGeometry = [];
@@ -462,7 +480,8 @@ export class SyncScrollController {
       this.lastPreviewLine = null;
       this.editorTargetLine = null;
       this.previewWriteTop = null;
-      this.previewWriteAnchor = null;
+      this.blockedResizeTop.editor = undefined;
+      this.blockedResizeTop.preview = undefined;
     }
     if (records.some((record) => record.removedNodes.length > 0)) {
       this.pages = this.pages.filter((page) => {
