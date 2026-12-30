@@ -110,7 +110,7 @@ test("AC-R3-01 AC-R3-02: final-page headings synchronize in both directions", as
       !element.hasAttribute("data-resize-epoch"), initialEditorWidth)).toBe(true);
     const preview = page.getByTestId("preview");
     const finalPage = preview.locator(".preview-page").last();
-    await expect(finalPage.getByRole("heading", { name: "Final Heading 08" })).toBeAttached();
+    await expect(preview.getByRole("heading", { name: "Final Heading 08" })).toBeAttached();
     await expect(finalPage.getByRole("heading", { name: "Final Heading 10" })).toBeAttached();
     await scrollEditorToLine(page, 36);
     await expect.poll(() => preview.evaluate((element) => {

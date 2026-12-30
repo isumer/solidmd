@@ -257,7 +257,8 @@ export class IncrementalRenderState {
     // Every block is rendered from the current document, so any shift that
     // accumulated before the first publish is already reflected in its lines.
     this.pendingLineShifts = [];
-    const blocks = this.nextBatch(INITIAL_CHUNK_COUNT);
+    // Large documents publish one block before costly later syntax highlighting.
+    const blocks = this.nextBatch(this.progressive ? 1 : INITIAL_CHUNK_COUNT);
     this.published = true;
     return { blocks, complete: this.complete };
   }
@@ -679,6 +680,7 @@ export class IncrementalRenderState {
         startLine,
         endLine,
         html: shiftChunkDataLines(html, startLine),
+        ...(!/[<>]/u.test(source) ? { trusted: true as const } : {}),
       },
       labels: referenceLabels(source),
     };

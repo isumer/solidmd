@@ -20,10 +20,16 @@ export interface LongAnimationFrame {
 export interface ScrollProbe {
   active: boolean;
   done: boolean;
-  frames: number[];
+  frameTimes: number[];
+  flingStart: number | null;
+  flingEnd: number | null;
   longtasks: number[];
   loafs: LongAnimationFrame[];
   scrollSteps: number[];
+}
+
+export interface ScrollProbeSnapshot extends ScrollProbe {
+  lastApplyMarks: (number | null)[];
 }
 
 interface ActiveScrollProbe extends ScrollProbe {
@@ -50,7 +56,9 @@ export function installScrollProbe(): void {
   const probe: ActiveScrollProbe = {
     active: true,
     done: false,
-    frames: [],
+    frameTimes: [],
+    flingStart: null,
+    flingEnd: null,
     longtasks: [],
     loafs: [],
     scrollSteps: [],
@@ -89,12 +97,10 @@ export function installScrollProbe(): void {
     });
     observers.push(loafObserver);
     loafObserver.observe({ type: "long-animation-frame" });
-    let previous = 0;
     const tick = (time: number): void => {
       probe.frameRequest = null;
       if (!probe.active) return;
-      if (previous > 0) probe.frames.push(time - previous);
-      previous = time;
+      probe.frameTimes.push(time);
       probe.frameRequest = requestAnimationFrame(tick);
     };
     probe.frameRequest = requestAnimationFrame(tick);
@@ -117,9 +123,11 @@ export function startFlingScroll(): void {
       return;
     }
     if (time - started >= 1_000) {
+      probe.flingEnd = time;
       probe.done = true;
       return;
     }
+    probe.flingStart ??= time;
     const stepStarted = performance.now();
     preview.scrollTop += 400;
     probe.scrollSteps.push(performance.now() - stepStarted);
@@ -133,19 +141,25 @@ export function isScrollProbeDone(): boolean {
   return probe?.done ?? false;
 }
 
-export function readScrollProbe(): ScrollProbe {
+export function readScrollProbe(): ScrollProbeSnapshot {
   const probe = (window as unknown as ScrollProbeWindow).__scrollProbe;
   if (!probe) {
     throw new Error("Scroll probe missing");
   }
   probe.stop();
+  const lastApplyMarks = ["preview-apply-start", "preview-apply-end"].map((name) =>
+    performance.getEntriesByName(name, "mark").at(-1)?.startTime ?? null
+  );
   return {
     active: probe.active,
     done: probe.done,
-    frames: probe.frames,
+    frameTimes: probe.frameTimes,
+    flingStart: probe.flingStart,
+    flingEnd: probe.flingEnd,
     longtasks: probe.longtasks,
     loafs: probe.loafs,
     scrollSteps: probe.scrollSteps,
+    lastApplyMarks,
   };
 }
 

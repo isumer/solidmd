@@ -60,6 +60,34 @@ function blocks(preview: HTMLElement): HTMLElement[] {
 }
 
 describe("preview render flow", () => {
+  it("applies the same URI policy to a full render and an incremental update", () => {
+    const version = { docId: "doc", epoch: 1, version: 1 };
+    const { worker, preview } = wiring({ version });
+    const block = {
+      id: "links", startLine: 0, endLine: 1,
+      html: '<p><a href="https://example.test/docs">Docs</a> ' +
+        '<a href="fixture-only:reference">Reference</a></p>',
+    };
+    vi.stubGlobal("requestAnimationFrame", () => 1);
+    try {
+      send(worker, { id: 1, ...version, ok: true, mode: "replace", blocks: [block], complete: true });
+      const fullHtml = blocks(preview)[0]?.innerHTML;
+      const [allowed, restricted] = preview.querySelectorAll("a");
+      expect(allowed?.getAttribute("href")).toBe("https://example.test/docs");
+      expect(restricted?.textContent).toBe("Reference");
+      expect(restricted?.hasAttribute("href")).toBe(false);
+
+      version.version = 2;
+      send(worker, {
+        id: 2, ...version, ok: true, mode: "patch", removed: [], complete: true,
+        blocks: [{ after: null, block: { ...block, trusted: true } }],
+      });
+      expect(blocks(preview)[0]?.innerHTML).toBe(fullHtml);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("AC-PERF-10: a slow clock applies one block in each task", () => {
     vi.useFakeTimers();
     const frames: FrameRequestCallback[] = [];
@@ -233,6 +261,69 @@ describe("preview render flow", () => {
     vi.unstubAllGlobals();
   });
 
+  it("AC-PERF-09: render completion waits for the next visual frame", () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      frames.push(callback);
+      return frames.length;
+    });
+    const { worker, preview } = wiring();
+
+    send(worker, {
+      id: 1,
+      docId: "doc",
+      epoch: 1,
+      version: 1,
+      ok: true,
+      mode: "replace",
+      blocks: [{ id: "b1", startLine: 0, endLine: 1, html: "<p>one</p>" }],
+      complete: true,
+    });
+
+    expect(preview.dataset["renderComplete"]).toBe("false");
+    expect(frames).toHaveLength(1);
+    frames[0]?.(16);
+    expect(preview.dataset["renderComplete"]).toBe("true");
+    vi.unstubAllGlobals();
+  });
+
+  it.each(["another tab", "a newer version"] as const)(
+    "does not let an older visual frame complete %s",
+    (scenario) => {
+      const frames: FrameRequestCallback[] = [];
+      vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => frames.push(callback));
+      const version = { docId: "alpha", epoch: 1, version: 1 };
+      const { worker, preview, documents } = wiring({ version });
+      const respond = (id: number): void => send(worker, {
+        id, ...version, ok: true, mode: "replace", complete: true,
+        blocks: [{ id: "block", startLine: 0, endLine: 1, html: "<p>alpha</p>" }],
+      });
+
+      try {
+        respond(1);
+        expect(preview.dataset["renderComplete"]).toBe("false");
+
+        if (scenario === "another tab") {
+          documents.getOrCreate("beta", 1);
+          expect(documents.show({ docId: "beta", epoch: 1, version: 1 })).toBe(false);
+          frames[0]?.(16);
+          expect(preview.dataset["renderComplete"]).toBe("false");
+          expect(documents.show(version)).toBe(true);
+        } else {
+          version.version = 2;
+          respond(2);
+          frames[0]?.(16);
+          expect(preview.dataset["renderComplete"]).toBe("false");
+          frames[1]?.(32);
+        }
+
+        expect(preview.dataset["renderComplete"]).toBe("true");
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
   it("AC-R4-01: a tab switch caches a pending first screen without displaying it", () => {
     vi.useFakeTimers();
     let currentTime = 0;
@@ -334,7 +425,7 @@ describe("preview render flow", () => {
     vi.useRealTimers();
   });
 
-  it("AC-PERF-10: a large preview keeps the time budget and acknowledges once", () => {
+  it("AC-PERF-10: a large preview acknowledges without another frame", () => {
     vi.useFakeTimers();
     const frames: FrameRequestCallback[] = [];
     vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
