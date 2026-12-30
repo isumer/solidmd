@@ -140,6 +140,12 @@ function appendContainer(
   return container;
 }
 
+function changesPreview(response: RenderResult & { ok: true }): boolean {
+  if (response.mode !== "patch") return response.blocks.length > 0;
+  return response.blocks.length > 0 || response.removed.length > 0 ||
+    (response.lineShifts?.length ?? 0) > 0;
+}
+
 function placeBlock(
   element: HTMLDivElement,
   wiring: RenderWorkerWiring,
@@ -814,7 +820,7 @@ export function wireRenderWorker(
     if (applied.accepted && response.ok) {
       documentPreview.version = response.version;
       if (display) {
-        previews.display(documentPreview);
+        previews.display(documentPreview, changesPreview(response));
         shown = {
           docId: response.docId,
           epoch: response.epoch,

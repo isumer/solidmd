@@ -224,8 +224,9 @@ describe("preview render flow", () => {
     vi.runOnlyPendingTimers();
     expect(blocks(preview).map((block) => block.dataset["blockId"]))
       .toEqual(["b1", "b2", "b3"]);
-    expect(preview.dataset["renderComplete"]).toBe("true");
+    expect(preview.dataset["renderComplete"]).toBe("false");
     frames.forEach((frame) => frame(16));
+    expect(preview.dataset["renderComplete"]).toBe("true");
     vi.runOnlyPendingTimers();
     expect(worker.postMessage).not.toHaveBeenCalled();
     vi.useRealTimers();
@@ -1056,6 +1057,42 @@ describe("preview render flow", () => {
     measure.mockRestore();
   });
 
+  it.each(["incomplete", "empty"] as const)(
+    "keeps the next tab %s after the previous preview's completion frame",
+    (next) => {
+      const frames: FrameRequestCallback[] = [];
+      vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+        frames.push(callback);
+        return frames.length;
+      });
+      const version = { docId: "a", epoch: 1, version: 1 };
+      const { worker, preview, documents } = wiring({ version });
+      try {
+        if (next === "incomplete") {
+          const cached = documents.getOrCreate("b", 1);
+          cached.container.dataset["renderComplete"] = "false";
+        }
+        send(worker, {
+          id: 1, docId: "a", epoch: 1, version: 1, ok: true,
+          mode: "replace", complete: true,
+          blocks: [{ id: "a1", startLine: 1, endLine: 2, html: "<p>A</p>" }],
+        });
+        expect(preview.dataset["renderComplete"]).toBe("false");
+        expect(frames).toHaveLength(1);
+
+        version.docId = "b";
+        expect(documents.show(version)).toBe(false);
+        const shown = preview.firstChild;
+        frames[0]?.(16);
+
+        expect(preview.firstChild).toBe(shown);
+        expect(preview.dataset["renderComplete"]).toBe("false");
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
   it("AC-PERF-10: unchanged split completion state mutates the host once", async () => {
     vi.useFakeTimers();
     const preview = document.createElement("div");
@@ -1373,7 +1410,7 @@ describe("preview render flow", () => {
     expect(showError).toHaveBeenLastCalledWith();
   });
 
-  it("AC-R1-09: patches only the changed block and keeps other blocks' DOM nodes", () => {
+  it("AC-R1-09 AC-R1-11: patches only the changed block and keeps other blocks' DOM nodes", () => {
     const { worker, preview } = wiring();
 
     send(worker, {
