@@ -37,6 +37,11 @@ export interface CompareWorkerRequest {
   readonly highlight: HighlightMode;
 }
 
+export interface PreparedCompareChanges {
+  readonly id: number;
+  readonly prepared: readonly CompareState[];
+}
+
 export type CompareWorkerResponse =
   | { readonly id: number; readonly ok: true; readonly state: CompareState }
   | { readonly id: number; readonly ok: false; readonly message: string };
