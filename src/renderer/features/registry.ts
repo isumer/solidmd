@@ -44,8 +44,8 @@ export function installFeatures(context: FeatureContext): InstalledFeatures {
   const hooks = registrations.map((registration) => registration.create(context));
   return {
     start: () => callHooks(hooks, (hook) => hook.start?.()),
-    documentActivated: (document) =>
-      callHooks(hooks, (hook) => hook.documentActivated?.(document)),
+    documentActivated: (document, scrollTop = document.scrollTop) =>
+      callHooks(hooks, (hook) => hook.documentActivated?.(document, scrollTop)),
     documentCreated: (document, source) =>
       callHooks(hooks, (hook) => hook.documentCreated?.(document, source)),
     documentRemoved: (documentId) =>

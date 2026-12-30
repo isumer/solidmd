@@ -92,6 +92,36 @@ it("AC-R2-01: exposes mode changes only as command handlers", () => {
   expect(workspace.dataset["viewMode"]).toBe("split");
 });
 
+it.each([
+  { explicit: 135, saved: 310, expected: 135 },
+  { explicit: 0, saved: 310, expected: 0 },
+  { explicit: undefined, saved: 310, expected: 310 },
+])("restores the activated document position on the next frame ($explicit)", ({ explicit, saved, expected }) => {
+  const { hooks, editor } = installViews();
+  const document = { scrollTop: saved } as Parameters<NonNullable<typeof hooks.documentActivated>>[0];
+  if (!hooks.documentActivated) throw new Error("Missing document activation hook");
+
+  hooks.documentActivated(document, explicit);
+  expect(editor.scrollTop).toBe(expected);
+  editor.scrollTop = expected + 41;
+  runFrame(16);
+
+  expect(editor.scrollTop).toBe(expected);
+});
+
+it("keeps user wheel input instead of a queued activated-document restore", () => {
+  const { hooks, editor } = installViews();
+  const document = { scrollTop: 310 } as Parameters<NonNullable<typeof hooks.documentActivated>>[0];
+  if (!hooks.documentActivated) throw new Error("Missing document activation hook");
+  hooks.documentActivated(document);
+  editor.scrollTop = 221;
+  editor.dispatchEvent(new WheelEvent("wheel", { deltaY: -100 }));
+
+  runFrame(16);
+
+  expect(editor.scrollTop).toBe(221);
+});
+
 it("AC-R2-01: restores scroll after the measured editor adjustment", async () => {
   const { hooks, editor } = installViews();
   editor.scrollTop = 29_567;
