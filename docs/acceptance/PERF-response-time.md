@@ -54,9 +54,11 @@ Given a 500 KB (and a 20 MB) Markdown document is previewed
 When the user flings the preview scroll
 Then no frame exceeds 32 ms and no long task is recorded
 
-The hosted macOS VM also stalls while the application is idle: 34–50 ms frames
-were recorded with no work in the renderer (2026-12-30). The repeated
-measurement described below covers those stalls, so macOS runs this test too.
+On macOS this test runs with the GPU disabled. The virtual GPU of the hosted
+macOS VM stalls the first scroll after a launch: over 32 ms in 26 of 32 launches
+with it and in 3 of 16 without it, on the same two machines in turn (2026-12-30).
+The frame limit is the same on every platform. Scrolling with a physical Mac GPU
+is not measured in CI.
 
 ### AC-PERF-10 — Keystroke to preview, 20 MB document
 status: implemented

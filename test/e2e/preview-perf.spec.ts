@@ -911,11 +911,16 @@ async function expectSmoothScroll(page: Page, label: string): Promise<void> {
   });
 }
 
+// The virtual GPU of the hosted macOS VM stalls the first scroll after a launch.
+// Software drawing, which the measurement in PERF-response-time.md compares,
+// leaves the frames of the application itself.
+const SCROLL_LAUNCH = process.platform === "darwin" ? { switches: ["--disable-gpu"] } : {};
+
 test("AC-PERF-09: fling-scrolling the 500 KB preview has no frame over 32 ms", {
   tag: "@AC-PERF-09",
   annotation: { type: "AC-PERF-09" },
 }, async () => {
-  const { application, page } = await launchEditor(large500);
+  const { application, page } = await launchEditor(large500, SCROLL_LAUNCH);
   try {
     await openPreview(page, await fs.readFile(large500, "utf8").then((text) =>
       text.split("\n")[0] ?? ""));
@@ -933,7 +938,7 @@ test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
   annotation: { type: "AC-PERF-09" },
 }, async () => {
   const firstLine = (await fs.readFile(large20, "utf8")).split("\n")[0] ?? "";
-  const { application, page } = await launchEditor(large20);
+  const { application, page } = await launchEditor(large20, SCROLL_LAUNCH);
   try {
     const started = Date.now();
     await openPreview(page, firstLine);
