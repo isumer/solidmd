@@ -19,6 +19,7 @@ interface WiringOptions {
   preview?: HTMLElement;
   version?: { docId: string; epoch: number; version: number };
   rewriteHtml?: (html: string) => string;
+  rewriteFragment?: (fragment: DocumentFragment) => void;
   now?: () => number;
 }
 
@@ -42,6 +43,9 @@ function wiring(options: WiringOptions = {}) {
     currentVersion: () => options.version ?? { docId: "doc", epoch: 1, version: 1 },
     onResync,
     rewriteHtml,
+    ...(options.rewriteFragment !== undefined
+      ? { rewriteFragment: options.rewriteFragment }
+      : {}),
     now: options.now ?? (() => 0),
   });
   return { worker, preview, showStatus, showError, onResync, rewriteHtml, documents };
@@ -99,6 +103,48 @@ describe("preview render flow", () => {
     expect(frames).toHaveLength(1);
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it("yields between live blocks when no shared sanitizer batch was prepared", () => {
+    vi.useFakeTimers();
+    try {
+      let time = 0;
+      const { worker, preview, documents } = wiring({
+        now: () => {
+          const current = time;
+          time += 4;
+          return current;
+        },
+        rewriteFragment: vi.fn(),
+      });
+      const cached = documents.getOrCreate("doc", 1).elements;
+      const existing = document.createElement("div");
+      for (let index = 0; index < 1_096; index += 1) {
+        cached.set(`cached-${String(index)}`, existing);
+      }
+      const batch = Array.from({ length: 32 }, (_, index) => ({
+        id: `live-${String(index)}`,
+        startLine: index,
+        endLine: index + 1,
+        html: `<p data-line="${String(index)}">Block ${String(index)}</p>\n`,
+      }));
+
+      send(worker, {
+        id: 3, docId: "doc", epoch: 1, version: 1, ok: true,
+        mode: "append", blocks: batch, fillToken: 7, complete: false,
+      });
+      expect(blocks(preview)).toHaveLength(1);
+      expect(worker.postMessage).not.toHaveBeenCalled();
+
+      vi.runAllTimers();
+      expect(blocks(preview).map((block) => block.dataset["blockId"]))
+        .toEqual(batch.map((block) => block.id));
+      expect(worker.postMessage).toHaveBeenCalledExactlyOnceWith({
+        op: "fill-ready", docId: "doc", epoch: 1, version: 1, token: 7,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("AC-PERF-10: a fast clock applies ordered blocks and acknowledges once", () => {
@@ -326,24 +372,231 @@ describe("preview render flow", () => {
       complete: false,
     });
 
-    expect(blocks(preview).map((block) => block.dataset["blockId"]))
-      .toEqual(["new-1"]);
+    expect(documentPreview.elements.has("new-1")).toBe(true);
+    expect(documentPreview.elements.has("new-2")).toBe(false);
     expect(worker.postMessage).not.toHaveBeenCalled();
     vi.runOnlyPendingTimers();
-    expect(blocks(preview).map((block) => block.dataset["blockId"]))
-      .toEqual(["new-1", "new-2"]);
+    expect(documentPreview.elements.has("new-2")).toBe(true);
+    expect(documentPreview.elements.has("new-3")).toBe(false);
     expect(worker.postMessage).not.toHaveBeenCalled();
     vi.runOnlyPendingTimers();
-    expect(blocks(preview).map((block) => block.dataset["blockId"]))
-      .toEqual(["new-1", "new-2", "new-3"]);
-    expect(frames).toHaveLength(1);
-    expect(worker.postMessage).not.toHaveBeenCalled();
-    frames[0]?.(16);
+    expect(documentPreview.elements.has("new-3")).toBe(true);
+    expect(frames).toHaveLength(0);
     expect(worker.postMessage).toHaveBeenCalledExactlyOnceWith({
       op: "fill-ready", docId: "doc", epoch: 1, version: 1, token: 5,
     });
+    // Completing the fill attaches the deferred section to the preview DOM.
+    send(worker, {
+      id: 1,
+      docId: "doc",
+      epoch: 1,
+      version: 1,
+      ok: true,
+      mode: "append",
+      blocks: [],
+      fillToken: 5,
+      complete: true,
+    });
+    expect(blocks(preview).map((block) => block.dataset["blockId"]))
+      .toEqual(["new-1", "new-2", "new-3"]);
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it("AC-PERF-10: yields split fill slices through scheduler tasks when available", () => {
+    const tasks: Array<() => void> = [];
+    const postTask = vi.fn((callback: () => void) => {
+      tasks.push(callback);
+      return Promise.resolve();
+    });
+    vi.stubGlobal("scheduler", { postTask });
+    let currentTime = 0;
+    const { worker, preview, documents } = wiring({
+      now: () => currentTime,
+      rewriteHtml: (html) => {
+        currentTime += 4;
+        return html;
+      },
+    });
+    const documentPreview = documents.getOrCreate("doc", 1);
+    const existing = document.createElement("div");
+    for (let index = 0; index < 513; index += 1) {
+      documentPreview.elements.set(`existing-${String(index)}`, existing);
+    }
+    send(worker, {
+      id: 1,
+      docId: "doc",
+      epoch: 1,
+      version: 1,
+      ok: true,
+      mode: "append",
+      blocks: [
+        { id: "new-1", startLine: 513, endLine: 514, html: "<p>one</p>" },
+        { id: "new-2", startLine: 514, endLine: 515, html: "<p>two</p>" },
+      ],
+      fillToken: 6,
+      complete: true,
+    });
+
+    expect(documentPreview.elements.has("new-1")).toBe(true);
+    expect(documentPreview.elements.has("new-2")).toBe(false);
+    expect(postTask).toHaveBeenCalledOnce();
+    expect(postTask).toHaveBeenCalledWith(expect.any(Function), { priority: "user-visible" });
+    tasks.shift()?.();
+    expect(blocks(preview).map((block) => block.dataset["blockId"]))
+      .toEqual(["new-1", "new-2"]);
+    expect(worker.postMessage).toHaveBeenCalledExactlyOnceWith({
+      op: "fill-ready", docId: "doc", epoch: 1, version: 1, token: 6,
+    });
+    vi.unstubAllGlobals();
+  });
+
+  it("AC-PERF-09 AC-SEC-16: uses the fragment sanitizer path and flushes deferred chapters", () => {
+    vi.useFakeTimers();
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      frames.push(callback);
+      return frames.length;
+    });
+    vi.stubGlobal("cancelAnimationFrame", () => undefined);
+    const rewriteFragment = vi.fn((fragment: DocumentFragment) => {
+      fragment.querySelector("img")?.setAttribute("src", "doc-asset://1/grant/pic.png");
+    });
+    const { worker, preview, documents } = wiring({
+      now: () => 0,
+      rewriteFragment,
+    });
+    const documentPreview = documents.getOrCreate("doc", 1);
+    const existing = document.createElement("div");
+    for (let index = 0; index < 3_001; index += 1) {
+      documentPreview.elements.set(`existing-${String(index)}`, existing);
+    }
+    const batch = Array.from({ length: 2_000 }, (_, index) => ({
+      id: `chap-${String(index)}`,
+      startLine: 3_001 + index,
+      endLine: 3_002 + index,
+      html: index === 0
+        ? '<h1 data-line="3001">Heading</h1>\n'
+        : index === 1
+          ? '<p data-line="3002"><img src="pic.png" onerror="bad()"></p>\n'
+          : index < 16
+            ? `<p data-line="${String(3_001 + index)}"><code>code</code></p>\n`
+            : `<p data-line="${String(3_001 + index)}">plain</p>\n`,
+    }));
+
+    send(worker, {
+      id: 1,
+      docId: "doc",
+      epoch: 1,
+      version: 1,
+      ok: true,
+      mode: "append",
+      blocks: batch,
+      fillToken: 7,
+      complete: false,
+    });
+
+    // A completed deep chapter stays detached until scroll, patch, or completion.
+    expect(blocks(preview)).toHaveLength(0);
+    expect(documentPreview.layout.pendingChapters).toHaveLength(1);
+    expect(rewriteFragment).toHaveBeenCalledOnce();
+
+    preview.scrollTop = 100;
+    preview.dispatchEvent(new Event("scroll"));
+    expect(blocks(preview)).toHaveLength(2_000);
+    expect(documentPreview.layout.pendingChapters).toHaveLength(0);
+
+    send(worker, {
+      id: 1,
+      docId: "doc",
+      epoch: 1,
+      version: 1,
+      ok: true,
+      mode: "append",
+      blocks: [{ id: "chap-tail", startLine: 5_001, endLine: 5_002, html: "<p>tail</p>\n" }],
+      fillToken: 8,
+      complete: true,
+    });
+
+    expect(preview.querySelectorAll(".preview-chapter")).toHaveLength(2);
+    expect(blocks(preview)).toHaveLength(2_001);
+    expect(documentPreview.layout.pendingChapters).toHaveLength(0);
+    expect(preview.dataset["renderComplete"]).toBe("false");
+    frames.splice(0).forEach((frame) => frame(16));
+    expect(preview.dataset["renderComplete"]).toBe("false");
+    frames.splice(0).forEach((frame) => frame(32));
+    vi.runOnlyPendingTimers();
+    expect(preview.dataset["renderComplete"]).toBe("true");
+    expect(preview.querySelector("img")?.getAttribute("src")).toBe("doc-asset://1/grant/pic.png");
+    expect(preview.querySelector("img")?.getAttribute("onerror")).toBeNull();
+
+    // Removing the last block in the trailing chapter cleans up its empty wrappers.
+    send(worker, {
+      id: 2,
+      docId: "doc",
+      epoch: 1,
+      version: 1,
+      ok: true,
+      mode: "patch",
+      blocks: [],
+      removed: ["chap-tail"],
+      complete: true,
+    });
+    expect(preview.querySelectorAll(".preview-chapter")).toHaveLength(1);
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("AC-R4-01: a response for another tab preserves deferred preview completion", () => {
+    vi.useFakeTimers();
+    const frames = new Map<number, FrameRequestCallback>();
+    let nextFrame = 0;
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      frames.set(++nextFrame, callback);
+      return nextFrame;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (frame: number) => frames.delete(frame));
+    const runFrame = (time: number): void => {
+      const callbacks = [...frames.values()];
+      frames.clear();
+      callbacks.forEach((callback) => callback(time));
+    };
+    const version = { docId: "alpha", epoch: 1, version: 1 };
+    const { worker, preview, documents } = wiring({ version });
+    const alpha = documents.getOrCreate("alpha", 1);
+    const block = document.createElement("div");
+    for (let index = 0; index < 3_001; index += 1) {
+      alpha.elements.set(String(index), block);
+    }
+
+    try {
+      send(worker, {
+        id: 1, ...version, ok: true, mode: "append", fillToken: 1, complete: true,
+        blocks: [{ id: "alpha-tail", startLine: 0, endLine: 1, html: "<p>alpha</p>" }],
+      });
+      expect(preview.dataset["renderComplete"]).toBe("false");
+
+      version.docId = "beta";
+      send(worker, {
+        id: 2, ...version, ok: true, mode: "replace", complete: true,
+        blocks: [{ id: "beta-first", startLine: 0, endLine: 1, html: "<p>beta</p>" }],
+      });
+      runFrame(16);
+      expect(alpha.container.dataset["renderComplete"]).toBe("false");
+      runFrame(32);
+      vi.runOnlyPendingTimers();
+      expect(preview.textContent).toBe("beta");
+
+      version.docId = "alpha";
+      const messagesBeforeReturn = vi.mocked(worker.postMessage).mock.calls.length;
+      expect(documents.show(version)).toBe(true);
+      expect(preview.firstChild).toBe(alpha.container);
+      expect(preview.dataset["renderComplete"]).toBe("true");
+      expect(worker.postMessage).toHaveBeenCalledTimes(messagesBeforeReturn);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("AC-PERF-09: keeps an eight-block fill batch off the frame-paced path", () => {
@@ -804,6 +1057,42 @@ describe("preview render flow", () => {
     measure.mockRestore();
   });
 
+  it.each(["incomplete", "empty"] as const)(
+    "keeps the next tab %s after the previous preview's completion frame",
+    (next) => {
+      const frames: FrameRequestCallback[] = [];
+      vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+        frames.push(callback);
+        return frames.length;
+      });
+      const version = { docId: "a", epoch: 1, version: 1 };
+      const { worker, preview, documents } = wiring({ version });
+      try {
+        if (next === "incomplete") {
+          const cached = documents.getOrCreate("b", 1);
+          cached.container.dataset["renderComplete"] = "false";
+        }
+        send(worker, {
+          id: 1, docId: "a", epoch: 1, version: 1, ok: true,
+          mode: "replace", complete: true,
+          blocks: [{ id: "a1", startLine: 1, endLine: 2, html: "<p>A</p>" }],
+        });
+        expect(preview.dataset["renderComplete"]).toBe("false");
+        expect(frames).toHaveLength(1);
+
+        version.docId = "b";
+        expect(documents.show(version)).toBe(false);
+        const shown = preview.firstChild;
+        frames[0]?.(16);
+
+        expect(preview.firstChild).toBe(shown);
+        expect(preview.dataset["renderComplete"]).toBe("false");
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
   it("AC-PERF-10: unchanged split completion state mutates the host once", async () => {
     vi.useFakeTimers();
     const preview = document.createElement("div");
@@ -872,9 +1161,55 @@ describe("preview render flow", () => {
     vi.unstubAllGlobals();
   });
 
-  it("AC-PERF-09: limits each visibility section to 400 preview blocks", () => {
+  it.each(["frame", "fallback"] as const)(
+    "acknowledges a new live fill section once when %s wins",
+    (winner) => {
+      vi.useFakeTimers();
+      const frames: FrameRequestCallback[] = [];
+      vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => frames.push(callback));
+      const { worker, preview, documents } = wiring();
+      const doc = documents.getOrCreate("doc", 1);
+      const existing = document.createElement("div");
+      for (let index = 0; index < 513; index += 1) {
+        doc.elements.set(String(index), existing);
+      }
+      const fill = (id: number): void => send(worker, {
+        id, docId: "doc", epoch: 1, version: 1, ok: true, mode: "append",
+        blocks: [{ id: `tail-${String(id)}`, startLine: id, endLine: id + 1, html: "<p>tail</p>" }],
+        fillToken: id, complete: false,
+      });
+
+      try {
+        fill(1);
+        expect(blocks(preview)).toHaveLength(1);
+        expect(worker.postMessage).not.toHaveBeenCalled();
+        expect(frames).toHaveLength(1);
+        if (winner === "frame") {
+          frames[0]?.(16);
+          vi.runOnlyPendingTimers();
+        } else {
+          vi.runOnlyPendingTimers();
+          expect(worker.postMessage).toHaveBeenCalledTimes(1);
+          frames[0]?.(16);
+        }
+        expect(worker.postMessage).toHaveBeenCalledExactlyOnceWith({
+          op: "fill-ready", docId: "doc", epoch: 1, version: 1, token: 1,
+        });
+
+        fill(2);
+        expect(blocks(preview)).toHaveLength(2);
+        expect(worker.postMessage).toHaveBeenCalledTimes(2);
+        expect(frames).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it("AC-PERF-09: limits each visibility section to 100 preview blocks", () => {
     const { worker, preview } = wiring();
-    const renderedBlocks = Array.from({ length: 401 }, (_, index) => ({
+    const renderedBlocks = Array.from({ length: 101 }, (_, index) => ({
       id: `b${String(index)}`,
       startLine: index,
       endLine: index + 1,
@@ -895,12 +1230,12 @@ describe("preview render flow", () => {
     const sections = [...preview.querySelectorAll(".preview-section")];
     expect(sections).toHaveLength(2);
     expect(sections.map((section) => section.querySelectorAll(".preview-block").length))
-      .toEqual([400, 1]);
+      .toEqual([100, 1]);
     expect(sections.map((section) => section.querySelectorAll(".preview-page").length))
-      .toEqual([20, 1]);
+      .toEqual([25, 1]);
     expect([...sections[0]?.querySelectorAll(".preview-page") ?? []]
       .map((page) => page.querySelectorAll(".preview-block").length))
-      .toEqual(Array.from({ length: 20 }, () => 20));
+      .toEqual(Array.from({ length: 25 }, () => 4));
   });
 
   it("AC-R1-07: ignores a render result from an older document epoch", () => {

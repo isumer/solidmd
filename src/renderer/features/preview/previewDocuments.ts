@@ -3,10 +3,13 @@ import type { ReplicatedVersion } from "../../core/replication";
 export type BlockElements = Map<string, HTMLDivElement>;
 
 export interface BlockLayout {
+  chapter: HTMLDivElement | null;
   section: HTMLDivElement | null;
   page: HTMLDivElement | null;
   blocksInPage: number;
   pagesInSection: number;
+  sectionsInChapter: number;
+  pendingChapters: HTMLDivElement[];
 }
 
 export interface LineShiftRecord {
@@ -67,10 +70,13 @@ export function blockLine(element: HTMLElement): number {
 }
 
 export function resetLayout(layout: BlockLayout): void {
+  layout.chapter = null;
   layout.section = null;
   layout.page = null;
   layout.blocksInPage = 0;
   layout.pagesInSection = 0;
+  layout.sectionsInChapter = 0;
+  layout.pendingChapters.length = 0;
 }
 
 function createDocumentPreview(epoch: number): DocumentPreview {
@@ -81,10 +87,13 @@ function createDocumentPreview(epoch: number): DocumentPreview {
     elements: new Map(),
     shifts: [],
     layout: {
+      chapter: null,
       section: null,
       page: null,
       blocksInPage: 0,
       pagesInSection: 0,
+      sectionsInChapter: 0,
+      pendingChapters: [],
     },
     epoch,
     version: -1,
@@ -92,21 +101,33 @@ function createDocumentPreview(epoch: number): DocumentPreview {
 }
 
 export class PreviewDocuments {
+  private pendingDisplay: { preview: DocumentPreview; version: number; frame: number } | undefined;
   private readonly previews = new Map<string, DocumentPreview>();
 
-  constructor(private readonly host: HTMLElement) {}
+  constructor(
+    private readonly host: HTMLElement,
+    private readonly onDiscard?: (docId: string) => void,
+  ) {}
 
   getOrCreate(docId: string, epoch: number): DocumentPreview {
     const current = this.previews.get(docId);
     if (current?.epoch === epoch) {
       return current;
     }
+    if (current !== undefined) {
+      this.onDiscard?.(docId);
+    }
     const created = createDocumentPreview(epoch);
     this.previews.set(docId, created);
     return created;
   }
 
-  display(preview: DocumentPreview): void {
+  display(preview: DocumentPreview, settleAfterFrame = false): void {
+    const version = preview.version;
+    const complete = preview.container.dataset["renderComplete"] === "true";
+    if (this.pendingDisplay?.preview !== preview || this.pendingDisplay.version !== version || !complete) {
+      this.cancelDisplayFrame();
+    }
     // Keep an already shown container attached: the fill pass calls this for
     // every acknowledged batch, and re-inserting the whole preview each time
     // invalidates its subtree.
@@ -114,29 +135,57 @@ export class PreviewDocuments {
       this.host.firstChild !== preview.container) {
       this.host.replaceChildren(preview.container);
     }
-    const renderComplete = preview.container.dataset["renderComplete"] ?? "false";
-    if (this.host.dataset["renderComplete"] !== renderComplete) {
-      this.host.dataset["renderComplete"] = renderComplete;
+    if (settleAfterFrame && complete && this.pendingDisplay === undefined) {
+      const pending = { preview, version, frame: 0 };
+      this.pendingDisplay = pending;
+      pending.frame = requestAnimationFrame(() => {
+        if (this.pendingDisplay !== pending) return;
+        this.pendingDisplay = undefined;
+        if (this.host.firstChild === preview.container && preview.version === version &&
+          preview.container.dataset["renderComplete"] === "true") {
+          this.setHostComplete(true);
+        }
+      });
     }
+    this.setHostComplete(complete && this.pendingDisplay === undefined);
+  }
+
+  private cancelDisplayFrame(): void {
+    if (this.pendingDisplay === undefined) return;
+    cancelAnimationFrame(this.pendingDisplay.frame);
+    this.pendingDisplay = undefined;
+  }
+
+  private setHostComplete(complete: boolean): void {
+    const value = complete ? "true" : "false";
+    if (this.host.dataset["renderComplete"] !== value) this.host.dataset["renderComplete"] = value;
+  }
+
+  private clearDisplay(): void {
+    this.cancelDisplayFrame();
+    this.host.replaceChildren();
+    this.setHostComplete(false);
   }
 
   drop(docId: string): void {
     const preview = this.previews.get(docId);
-    if (preview?.container.isConnected) {
-      this.host.replaceChildren();
-    }
+    if (preview?.container === this.host.firstChild) this.clearDisplay();
     this.previews.delete(docId);
+    this.onDiscard?.(docId);
   }
 
   reset(): void {
+    for (const docId of this.previews.keys()) {
+      this.onDiscard?.(docId);
+    }
     this.previews.clear();
-    this.host.replaceChildren();
+    this.clearDisplay();
   }
 
   show(version: ReplicatedVersion): boolean {
     const preview = this.previews.get(version.docId);
     if (!preview || preview.epoch !== version.epoch) {
-      this.host.replaceChildren();
+      this.clearDisplay();
       return false;
     }
     this.display(preview);
