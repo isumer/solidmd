@@ -858,7 +858,7 @@ function slowScrollDiagnostics(
   });
   const timestamp = (value: number | null): string => value?.toFixed(1) ?? "missing";
   return `fling=[${timestamp(probe.flingStart)},${timestamp(probe.flingEnd)}] ` +
-    `latestApply=[${probe.lastApplyMarks.map(timestamp).join(",")}] ACK=missing; ` +
+    `latestApply=[${probe.lastApplyMarks.map(timestamp).join(",")}]; ` +
     intervals.join("; ") +
     (slow.length > limit ? ` (+${String(slow.length - limit)} more intervals)` : "");
 }
@@ -884,8 +884,12 @@ async function expectSmoothScroll(page: Page, label: string): Promise<void> {
         `longtaskDurations=[${distribution(probe.longtasks)}] ` +
         `maxScrollStep=${Math.max(...probe.scrollSteps, 0).toFixed(1)}ms`,
       );
+      console.log(
+        `${label} LoAF attribution: ` +
+        `${frameDiagnostics({ start: 0, duration: Number.MAX_SAFE_INTEGER }, probe.loafs) || "none"}`,
+      );
       if (slow.length > 0) {
-        console.log(`${label} LoAF attribution: ${slowScrollDiagnostics(slow, probe)}`);
+        console.log(`${label} slow frame attribution: ${slowScrollDiagnostics(slow, probe)}`);
       }
       return slowFrames.length === 0 && probe.longtasks.length === 0
         ? null

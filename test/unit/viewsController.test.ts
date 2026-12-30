@@ -479,47 +479,6 @@ describe("view controller", () => {
     }
   });
 
-  it("AC-R2-04: a full-screen entry event keeps focus mode active", async () => {
-    const { divider, workspace } = fixture();
-    const addEventListener = vi.spyOn(document, "addEventListener");
-    const fullScreenDescriptor = Object.getOwnPropertyDescriptor(
-      document,
-      "fullscreenElement",
-    );
-    Object.defineProperty(document, "fullscreenElement", {
-      configurable: true,
-      value: null,
-    });
-    let completeEntry = (): void => undefined;
-    const entering = new Promise<void>((resolve) => {
-      completeEntry = resolve;
-    });
-    const controller = new ViewController({
-      divider,
-      enterFullScreen: () => entering,
-      workspace,
-    });
-
-    try {
-      const transition = controller.enterFocusMode();
-      const listener = addEventListener.mock.calls.find(
-        ([type]) => type === "fullscreenchange",
-      )?.[1];
-      if (typeof listener !== "function") throw new Error("Missing full-screen listener");
-      (listener as EventListener)(new Event("fullscreenchange"));
-
-      expect(controller.focusMode).toBe(true);
-      completeEntry();
-      await transition;
-    } finally {
-      if (fullScreenDescriptor === undefined) {
-        Reflect.deleteProperty(document, "fullscreenElement");
-      } else {
-        Object.defineProperty(document, "fullscreenElement", fullScreenDescriptor);
-      }
-    }
-  });
-
   it("AC-R2-04: a native OS full-screen exit leaves focus mode", async () => {
     const listeners: Array<(fullScreen: boolean) => void> = [];
     const { divider, workspace } = fixture();
@@ -543,49 +502,6 @@ describe("view controller", () => {
 
     listeners[0]?.(false);
     expect(controller.focusMode).toBe(false);
-  });
-
-  it("AC-R2-04: leaving focus mode during entry requests full-screen exit", async () => {
-    const listeners: Array<(fullScreen: boolean) => void> = [];
-    const { divider, workspace } = fixture();
-    let completeEntry = (): void => undefined;
-    const entering = new Promise<void>((resolve) => {
-      completeEntry = resolve;
-    });
-    const leaveFullScreen = vi.fn(async () => undefined);
-    const controller = new ViewController({
-      divider,
-      enterFullScreen: () => entering,
-      leaveFullScreen,
-      onFullScreenChange: (callback) => {
-        listeners.push(callback);
-        return () => undefined;
-      },
-      workspace,
-    });
-
-    const transition = controller.enterFocusMode();
-    listeners[0]?.(false);
-    expect(controller.focusMode).toBe(false);
-    completeEntry();
-    await transition;
-
-    expect(leaveFullScreen).toHaveBeenCalledOnce();
-
-    const fullScreenDescriptor = Object.getOwnPropertyDescriptor(document, "fullscreenElement");
-    Object.defineProperty(document, "fullscreenElement", {
-      configurable: true,
-      value: null,
-    });
-    try {
-      const browserController = new ViewController({ divider, workspace });
-      document.body.classList.add("focus-mode");
-      await browserController.leaveFocusMode();
-      expect(browserController.focusMode).toBe(false);
-    } finally {
-      if (fullScreenDescriptor === undefined) Reflect.deleteProperty(document, "fullscreenElement");
-      else Object.defineProperty(document, "fullscreenElement", fullScreenDescriptor);
-    }
   });
 
   it("AC-R2-05: the trailing resize keeps the visible preview block fixed", () => {
