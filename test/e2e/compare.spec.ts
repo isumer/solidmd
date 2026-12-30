@@ -105,6 +105,12 @@ test("dirty text compares with saved and read-only clipboard text", {
   }
 });
 
+interface CompareWorkerPhaseTrace {
+  readonly timeOrigin: number;
+  readonly receiveAt: number;
+  readonly postAt: number;
+}
+
 interface ChunkApplyTiming {
   readonly duration: number;
   readonly inputToHandler: number;
@@ -113,10 +119,17 @@ interface ChunkApplyTiming {
   readonly workerRoundTrip: number | null;
   readonly workerReplyToDom: number | null;
   readonly domToFrame: number;
+  readonly workerTrace?: CompareWorkerPhaseTrace & {
+    readonly id: number;
+    readonly rendererTimeOrigin: number;
+    readonly rendererPostAt: number;
+    readonly rendererReceiveAt: number;
+    readonly rendererFrameAt: number;
+  };
 }
 
-async function measureChunkApply(compare: Locator): Promise<ChunkApplyTiming> {
-  const timing = await compare.evaluateHandle((view) => {
+async function measureChunkApply(compare: Locator, traceWorker: boolean): Promise<ChunkApplyTiming> {
+  const timing = await compare.evaluateHandle((view, trace) => {
     const arrow = view.querySelector<HTMLButtonElement>('[data-testid="compare-apply-1"]');
     const overview = view.querySelector(".compare-overview");
     if (!arrow || !overview) throw new Error("Missing compare action or result view");
@@ -129,9 +142,14 @@ async function measureChunkApply(compare: Locator): Promise<ChunkApplyTiming> {
     let watchedWorker: Worker | undefined;
     let requestId: number | undefined;
     const post = Worker.prototype.postMessage;
-    const onReply = (event: MessageEvent<{ id?: number }>): void => {
+    let workerTrace: CompareWorkerPhaseTrace | undefined;
+    const onReply = (event: MessageEvent<{
+      id?: number;
+      comparePhaseTrace?: CompareWorkerPhaseTrace;
+    }>): void => {
       if (event.data?.id !== requestId || replyAt !== null) return;
       replyAt = performance.now();
+      if (trace) workerTrace = event.data.comparePhaseTrace;
     };
     Worker.prototype.postMessage = function (this: Worker, ...args: [unknown, ...unknown[]]): void {
       const [message] = args;
@@ -142,6 +160,7 @@ async function measureChunkApply(compare: Locator): Promise<ChunkApplyTiming> {
         requestId = message.id;
         watchedWorker = this;
         this.addEventListener("message", onReply, true);
+        if (trace) args[0] = { comparePhaseRequest: message };
       }
       Reflect.apply(post, this, args);
     };
@@ -178,6 +197,16 @@ async function measureChunkApply(compare: Locator): Promise<ChunkApplyTiming> {
               workerRoundTrip: sentAt === null || receivedAt === null ? null : receivedAt - sentAt,
               workerReplyToDom: receivedAt === null ? null : domAt - receivedAt,
               domToFrame: frameAt - domAt,
+              ...(workerTrace && requestId !== undefined && sentAt !== null && receivedAt !== null
+                ? { workerTrace: {
+                    ...workerTrace,
+                    id: requestId,
+                    rendererTimeOrigin: performance.timeOrigin,
+                    rendererPostAt: sentAt,
+                    rendererReceiveAt: receivedAt,
+                    rendererFrameAt: frameAt,
+                  } }
+                : {}),
             });
           });
         });
@@ -192,14 +221,17 @@ async function measureChunkApply(compare: Locator): Promise<ChunkApplyTiming> {
       };
     });
     return { result, release };
-  });
+  }, traceWorker);
   try {
     await compare.getByTestId("compare-apply-1").click();
     await expect(compare.locator(".compare-overview-marker")).toHaveCount(2);
     return await timing.evaluate(({ result }) => result);
   } finally {
-    await timing.evaluate(({ release }) => release());
-    await timing.dispose();
+    try {
+      await timing.evaluate(({ release }) => release());
+    } finally {
+      await timing.dispose();
+    }
   }
 }
 
@@ -209,6 +241,8 @@ test("a chunk arrow applies one change and Undo restores it", {
 }, async () => {
   const samples = 30;
   const warmups = 3;
+  const traceFlag = process.env["SOLIDMD_COMPARE_PHASE_TRACE"];
+  const traceWorker = traceFlag === undefined ? process.platform === "darwin" : traceFlag === "1";
   test.setTimeout(60_000);
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "solidmd-compare-apply-"));
   const leftFile = path.join(directory, "left.txt");
@@ -231,7 +265,7 @@ test("a chunk arrow applies one change and Undo restores it", {
     const timings: ChunkApplyTiming[] = [];
     await expect(markers).toHaveCount(3);
     for (let sample = 0; sample < warmups + samples; sample += 1) {
-      const timing = await measureChunkApply(compare);
+      const timing = await measureChunkApply(compare, traceWorker && sample >= warmups);
       expect(await rightText()).toBe(applied);
       if (sample >= warmups) timings.push(timing);
 
@@ -248,6 +282,11 @@ test("a chunk arrow applies one change and Undo restores it", {
     console.log(`AC-R14-05 click to updated frame (ms): ${JSON.stringify(durations)}; p95=${p95.toFixed(2)}`);
     console.log(`AC-R14-05 renderer phases (ms): ${JSON.stringify(timings, (_key, value: unknown) =>
       typeof value === "number" ? Math.round(value * 100) / 100 : value)}`);
+    if (traceWorker) {
+      // Compare process-relative timestamps using timeOrigin + timestamp.
+      // Values near zero may be negative at the clocks' sampling resolution.
+      expect(timings.filter(({ workerTrace }) => workerTrace !== undefined)).toHaveLength(samples);
+    }
     expect(p95).toBeLessThan(50);
   } finally {
     await closeEditor(application, page);
