@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { expect, test, type Page } from "@playwright/test";
 
 import { expectWithinBudget } from "./budget";
+import { correlateKeystroke, type ApplyStamp, type KeystrokeMeasure } from "./keystrokeCorrelation";
 import {
   installScrollProbe,
   isScrollProbeDone,
@@ -181,8 +182,8 @@ interface KeystrokeProbe {
   flush(): void;
   renders: { id: number; start: number }[];
   responses: { id: number; start: number }[];
-  measures: { start: number; duration: number }[];
-  applies: { start: number; end: number }[];
+  measures: KeystrokeMeasure[];
+  applies: ApplyStamp[];
   longtasks: { start: number; duration: number }[];
   frames: LongAnimationFrame[];
 }
@@ -288,7 +289,9 @@ async function installKeystrokeProbe(page: Page): Promise<void> {
     (window as unknown as { __keystrokeProbe?: KeystrokeProbe }).__keystrokeProbe = probe;
     const instrumentedWorkers = new WeakSet<Worker>();
     let applyStart: number | null = null;
+    let activeResponseId: number | undefined;
     const nativeMark = performance.mark;
+    const nativeMeasure = performance.measure;
     const nativePostMessage = Worker.prototype.postMessage;
 
     Object.defineProperty(performance, "mark", {
@@ -298,13 +301,27 @@ async function installKeystrokeProbe(page: Page): Promise<void> {
         options?: PerformanceMarkOptions,
       ): PerformanceMark {
         const mark = nativeMark.call(performance, name, options);
+        if (activeResponseId === undefined) return mark;
         if (name === "preview-apply-start") {
           applyStart = mark.startTime;
         } else if (name === "preview-apply-end" && applyStart !== null) {
-          probe.applies.push({ start: applyStart, end: mark.startTime });
+          probe.applies.push({ id: activeResponseId, start: applyStart, end: mark.startTime });
           applyStart = null;
         }
         return mark;
+      },
+    });
+    Object.defineProperty(performance, "measure", {
+      configurable: true,
+      value: function(...args: unknown[]): PerformanceMeasure {
+        const measure = Reflect.apply(nativeMeasure, performance, args) as PerformanceMeasure;
+        // The keystroke apply and its latency measure run inside the render response handler.
+        if (measure.name === "preview-latency" && activeResponseId !== undefined) {
+          probe.measures.push({
+            id: activeResponseId, start: measure.startTime, duration: measure.duration,
+          });
+        }
+        return measure;
       },
     });
     Object.defineProperty(Worker.prototype, "postMessage", {
@@ -321,8 +338,14 @@ async function installKeystrokeProbe(page: Page): Promise<void> {
                 if (response !== null && typeof response === "object" &&
                   response.op !== "pong" && typeof response.id === "number") {
                   probe.responses.push({ id: response.id, start: performance.now() });
+                  activeResponseId = response.id;
                 }
-                handler.call(this, event);
+                try {
+                  handler.call(this, event);
+                } finally {
+                  activeResponseId = undefined;
+                  applyStart = null;
+                }
               };
             }
             instrumentedWorkers.add(this);
@@ -334,9 +357,7 @@ async function installKeystrokeProbe(page: Page): Promise<void> {
     });
     const observer = new PerformanceObserver((list) => {
       for (const entry of list.getEntries()) {
-        if (entry.entryType === "measure" && entry.name === "preview-latency") {
-          probe.measures.push({ start: entry.startTime, duration: entry.duration });
-        } else if (entry.entryType === "longtask") {
+        if (entry.entryType === "longtask") {
           probe.longtasks.push({ start: entry.startTime, duration: entry.duration });
         } else if (entry.entryType === "long-animation-frame") {
           const frame = entry as PerformanceEntry & {
@@ -362,7 +383,7 @@ async function installKeystrokeProbe(page: Page): Promise<void> {
         }
       }
     });
-    observer.observe({ entryTypes: ["measure", "longtask", "long-animation-frame"] });
+    observer.observe({ entryTypes: ["longtask", "long-animation-frame"] });
     probe.flush = () => {
       observer.takeRecords();
     };
@@ -696,54 +717,22 @@ interface SlowKeystrokeTiming extends KeystrokeTiming {
 }
 
 async function readKeystrokeTimings(page: Page): Promise<SlowKeystrokeTiming[]> {
-  return page.evaluate(() => {
-    const probe = (window as unknown as { __keystrokeProbe?: KeystrokeProbe })
-      .__keystrokeProbe;
-    if (probe?.installed !== true) {
+  const probe = await page.evaluate(() => {
+    const active = (window as unknown as { __keystrokeProbe?: KeystrokeProbe }).__keystrokeProbe;
+    if (active?.installed !== true) {
       throw new Error("AC-PERF-02 keystroke probe installation failed");
     }
-    if (probe.measures.length === 0) {
+    if (active.measures.length === 0) {
       throw new Error("AC-PERF-02 keystroke probe missed the latency measure");
     }
-    const correlationError = (
-      reason: string,
-      index: number,
-      start: number,
-      end: number,
-      renderId?: number,
-    ): Error => {
-      const distance = (time: number): number => Math.max(start - time, time - end, 0);
-      const nearby = <T extends { start: number }>(entries: readonly T[]): T[] =>
-        entries.slice().sort((left, right) => distance(left.start) - distance(right.start))
-          .slice(0, 4);
-      return new Error(`AC-PERF-02 keystroke probe ${reason}: ${JSON.stringify({
-        sample: index + 1,
-        measure: { start, end },
-        renderId,
-        renders: nearby(probe.renders),
-        responses: nearby(probe.responses),
-        applies: nearby(probe.applies),
-      })}`);
-    };
-
-    return probe.measures.map((measure, index) => {
-      const end = measure.start + measure.duration;
-      const render = probe.renders.find((entry) =>
-        entry.start >= measure.start && entry.start <= end);
-      if (render === undefined) {
-        throw correlationError("missed the render request", index, measure.start, end);
-      }
-      const response = probe.responses.find((entry) => entry.id === render.id);
-      if (response === undefined) {
-        throw correlationError("missed the matching response", index, measure.start, end, render.id);
-      }
-      const apply = probe.applies.find((entry) =>
-        entry.start >= measure.start && entry.start <= end && entry.end >= end);
-      if (apply === undefined) {
-        throw correlationError("missed the measured apply interval", index, measure.start, end, render.id);
-      }
+    const { renders, responses, applies, measures, longtasks, frames } = active;
+    return { renders, responses, applies, measures, longtasks, frames };
+  });
+  return probe.measures.map((measure, index) => {
+    const end = measure.start + measure.duration;
+    try {
+      const { render, response, apply } = correlateKeystroke(measure, probe);
       return {
-        id: render.id,
         ...measure,
         applyStart: apply.start,
         applyEnd: apply.end,
@@ -754,7 +743,17 @@ async function readKeystrokeTimings(page: Page): Promise<SlowKeystrokeTiming[]> 
         frames: probe.frames.filter((entry) =>
           entry.start < end && entry.start + entry.duration > measure.start),
       };
-    });
+    } catch (error) {
+      const distance = (time: number): number => Math.max(measure.start - time, time - end, 0);
+      const nearby = <T extends { start: number }>(entries: readonly T[]): T[] =>
+        entries.slice().sort((left, right) => distance(left.start) - distance(right.start)).slice(0, 4);
+      throw new Error(`AC-PERF-02 keystroke probe ${(error as Error).message}: ${JSON.stringify({
+        sample: index + 1, measure, end,
+        renders: nearby(probe.renders),
+        responses: nearby(probe.responses),
+        applies: nearby(probe.applies),
+      })}`);
+    }
   });
 }
 
@@ -996,15 +995,16 @@ async function expectSmoothScroll(page: Page, label: string): Promise<void> {
   );
 }
 
-// See docs/acceptance/PERF-response-time.md: macOS waits for a real-Mac measurement.
-const AC_PERF_09_MAC_SKIP = "AC-PERF-09 is skipped on the macOS CI VM until a real-Mac measurement (PR #9)";
+// The virtual GPU of the hosted macOS VM stalls the first scroll after a launch.
+// Software drawing, which the measurement in PERF-response-time.md compares,
+// leaves the frames of the application itself.
+const SCROLL_LAUNCH = process.platform === "darwin" ? { switches: ["--disable-gpu"] } : {};
 
 test("AC-PERF-09: fling-scrolling the 500 KB preview has no frame over 32 ms", {
   tag: "@AC-PERF-09",
   annotation: { type: "AC-PERF-09" },
 }, async () => {
-  test.skip(process.platform === "darwin", AC_PERF_09_MAC_SKIP);
-  const { application, page } = await launchEditor(large500);
+  const { application, page } = await launchEditor(large500, SCROLL_LAUNCH);
   try {
     await openPreview(page, await fs.readFile(large500, "utf8").then((text) =>
       text.split("\n")[0] ?? ""));
@@ -1021,16 +1021,14 @@ test("AC-PERF-09: fling-scrolling the 20 MB preview has no frame over 32 ms", {
   tag: "@AC-PERF-09",
   annotation: { type: "AC-PERF-09" },
 }, async () => {
-  test.skip(process.platform === "darwin", AC_PERF_09_MAC_SKIP);
   const firstLine = (await fs.readFile(large20, "utf8")).split("\n")[0] ?? "";
-  const { application, page } = await launchEditor(large20);
+  const { application, page } = await launchEditor(large20, SCROLL_LAUNCH);
   try {
     const started = Date.now();
     await openPreview(page, firstLine);
     await expect.poll(() => page.getByTestId("preview").evaluate(
       (element) => (element as HTMLElement).dataset["renderComplete"],
     ), { timeout: 360_000 }).toBe("true");
-    // Bounded fill batches need about 4.4 minutes for 114,567 blocks on this machine.
     console.log(`AC-PERF-09 20MB render complete after ${String(Date.now() - started)}ms`);
     await expectSmoothScroll(page, "AC-PERF-09 20MB scroll");
   } finally {
