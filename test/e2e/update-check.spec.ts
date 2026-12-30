@@ -216,6 +216,9 @@ if (process.platform === "linux") {
     const launched = await launchEditor();
     let closed = false;
     try {
+      const editor = launched.page.getByTestId("editor").locator(".cm-content");
+      await editor.waitFor({ state: "visible" });
+      await expect(editor).toBeFocused();
       await fs.writeFile(appImagePath, "old AppImage", "utf8");
       const arch = await launched.application.evaluate(() => process.arch);
       await stubPackagedAppImageUpdate(launched.application, {
@@ -224,8 +227,6 @@ if (process.platform === "linux") {
         checksum,
         filename: appImageFilename(arch),
       });
-      const editor = launched.page.getByTestId("editor").locator(".cm-content");
-      await expect(editor).toBeFocused();
       await launched.page.keyboard.press(DOCUMENT_END);
       await launched.page.keyboard.type("unsaved before update");
 
