@@ -34,7 +34,13 @@ function errorCode(error: unknown): string | undefined {
     typeof error.code === "string" ? error.code : undefined;
 }
 
+interface GrantFiles {
+  readonly known: Set<string>;
+  readonly listingDeletes: Set<Set<string>>;
+}
+
 export class IoWorkspaceService {
+  private readonly knownFiles = new Map<string, GrantFiles>();
   private readonly watchers = new Map<string, FSWatcher>();
   private changeSink: ChangeSink = () => undefined;
 
@@ -62,11 +68,33 @@ export class IoWorkspaceService {
     const root = this.grants.resolve(windowId, grant, "root");
     this.startWatching(windowId, grant, root);
     const directory = await this.resolve(root, relativePath);
-    const entries = await fs.readdir(directory, { withFileTypes: true });
-    return entries.filter(visibleEntry).map((entry): WorkspaceEntry => ({
-      name: entry.name,
-      kind: entry.isDirectory() ? "folder" : "file",
-    })).sort(compareEntries);
+    if (this.grants.resolve(windowId, grant, "root") !== root) {
+      throw serviceError("BAD_REQUEST", "request.invalid");
+    }
+    const key = `${windowId}:${grant}`;
+    const files = this.filesForGrant(key);
+    const deletedDuringRead = new Set<string>();
+    files.listingDeletes.add(deletedDuringRead);
+    try {
+      const entries = await fs.readdir(directory, { withFileTypes: true });
+      const visible = entries.filter(visibleEntry).map((entry): WorkspaceEntry => ({
+        name: entry.name,
+        kind: entry.isDirectory() ? "folder" : "file",
+      })).sort(compareEntries);
+      if (this.knownFiles.get(key) === files && this.rootIsActive(windowId, grant, root)) {
+        const deletedPaths = [...deletedDuringRead];
+        for (const entry of visible) {
+          if (entry.kind !== "file") continue;
+          const candidate = path.resolve(root, relativePath, entry.name);
+          if (!deletedPaths.some((deleted) => isInside(deleted, candidate))) {
+            files.known.add(candidate);
+          }
+        }
+      }
+      return visible;
+    } finally {
+      files.listingDeletes.delete(deletedDuringRead);
+    }
   }
 
   async resolveFile(windowId: number, grant: string, relativePath: string): Promise<string> {
@@ -119,6 +147,9 @@ export class IoWorkspaceService {
   }
 
   revokeWindow(windowId: number): void {
+    for (const key of this.knownFiles.keys()) {
+      if (key.startsWith(`${windowId}:`)) this.knownFiles.delete(key);
+    }
     for (const [key, watcher] of this.watchers) {
       if (key.startsWith(`${windowId}:`)) {
         watcher.close();
@@ -129,6 +160,7 @@ export class IoWorkspaceService {
 
   revokeRoot(windowId: number, grant: string): void {
     const key = `${windowId}:${grant}`;
+    this.knownFiles.delete(key);
     this.watchers.get(key)?.close();
     this.watchers.delete(key);
   }
@@ -239,6 +271,15 @@ export class IoWorkspaceService {
     }
   }
 
+  private filesForGrant(key: string): GrantFiles {
+    let files = this.knownFiles.get(key);
+    if (files === undefined) {
+      files = { known: new Set(), listingDeletes: new Set() };
+      this.knownFiles.set(key, files);
+    }
+    return files;
+  }
+
   private async inspectChange(
     windowId: number,
     grant: string,
@@ -252,16 +293,29 @@ export class IoWorkspaceService {
     if (!checked.ok || checked.segments.some((part) =>
       part.startsWith(".") || part === "node_modules")) return;
     const canonicalPath = path.resolve(root, ...checked.segments);
+    const key = `${windowId}:${grant}`;
     try {
       const stat = await fs.stat(canonicalPath);
       const entryKind = stat.isDirectory() ? "folder" : "file";
       if (entryKind === "file" && !relative.toLowerCase().endsWith(".md")) return;
       if (!this.rootIsActive(windowId, grant, root)) return;
-      this.changeSink(windowId, event === "change"
+      // Some platforms report writes and atomic replacements as rename events.
+      const changed = event === "change" ||
+        (entryKind === "file" && this.knownFiles.get(key)?.known.has(canonicalPath) === true);
+      if (entryKind === "file") this.filesForGrant(key).known.add(canonicalPath);
+      this.changeSink(windowId, changed
         ? { canonicalPath, kind: "changed", path: relative }
         : { canonicalPath, entryKind, kind: "created", path: relative });
     } catch (error) {
       if (errorCode(error) === "ENOENT" && this.rootIsActive(windowId, grant, root)) {
+        const files = this.knownFiles.get(key);
+        if (files !== undefined) {
+          // A directory read already in flight may still return this path.
+          for (const deleted of files.listingDeletes) deleted.add(canonicalPath);
+          for (const file of files.known) {
+            if (isInside(canonicalPath, file)) files.known.delete(file);
+          }
+        }
         this.changeSink(windowId, { canonicalPath, kind: "deleted", path: relative });
       }
     }

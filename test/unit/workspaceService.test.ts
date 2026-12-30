@@ -313,6 +313,131 @@ describe("io-worker workspace service", () => {
     expect(internals.watchers.size).toBe(0);
   });
 
+  it("reports an atomic replacement of a listed Markdown file as a change", async () => {
+    const root = await temporaryDirectory();
+    const note = path.join(root, "note.md");
+    const replacement = path.join(root, ".replacement");
+    await fs.writeFile(note, "original");
+    const service = workerService(root);
+    const sink = vi.fn();
+    service.setChangeSink(sink);
+    const inspect = service as unknown as {
+      watchers: Map<string, { close(): void }>;
+      inspectChange(windowId: number, grant: string, root: string, event: string, file: string): Promise<void>;
+    };
+    try {
+      await service.listChildren(1, "root", "");
+      // Drive the native callback deterministically with the macOS event kind.
+      inspect.watchers.get("1:root")?.close();
+      await fs.writeFile(replacement, "replacement");
+      await fs.rename(replacement, note);
+      sink.mockClear();
+      await inspect.inspectChange(1, "root", root, "rename", "note.md");
+      expect(sink).toHaveBeenLastCalledWith(1, { canonicalPath: note, kind: "changed", path: "note.md" });
+
+      await fs.unlink(note);
+      await inspect.inspectChange(1, "root", root, "rename", "note.md");
+      expect(sink).toHaveBeenLastCalledWith(1, { canonicalPath: note, kind: "deleted", path: "note.md" });
+
+      await fs.writeFile(note, "new");
+      await inspect.inspectChange(1, "root", root, "rename", "note.md");
+      expect(sink).toHaveBeenLastCalledWith(1, {
+        canonicalPath: note, entryKind: "file", kind: "created", path: "note.md",
+      });
+    } finally {
+      service.revokeWindow(1);
+    }
+  });
+
+  it("does not restore a deleted file from an in-flight directory snapshot", async () => {
+    const root = await temporaryDirectory();
+    const note = path.join(root, "note.md");
+    await fs.writeFile(note, "original");
+    const service = workerService(root);
+    const sink = vi.fn();
+    service.setChangeSink(sink);
+    const inspect = service as unknown as {
+      watchers: Map<string, { close(): void }>;
+      inspectChange(windowId: number, grant: string, root: string, event: string, file: string): Promise<void>;
+    };
+    try {
+      await service.listChildren(1, "root", "");
+      inspect.watchers.get("1:root")?.close();
+      const snapshot = await fs.readdir(root, { withFileTypes: true });
+      let signalReady = (): void => undefined;
+      let releaseSnapshot = (): void => undefined;
+      const ready = new Promise<void>((resolve) => { signalReady = resolve; });
+      const deliver = new Promise<void>((resolve) => { releaseSnapshot = resolve; });
+      const readdir = vi.spyOn(fs, "readdir").mockImplementationOnce(async () => {
+        signalReady();
+        await deliver;
+        return snapshot as never;
+      });
+      const pending = service.listChildren(1, "root", "");
+      try {
+        await ready;
+        await fs.unlink(note);
+        await inspect.inspectChange(1, "root", root, "rename", "note.md");
+        expect(sink).toHaveBeenLastCalledWith(1, { canonicalPath: note, kind: "deleted", path: "note.md" });
+
+        releaseSnapshot();
+        await pending;
+        await fs.writeFile(note, "recreated");
+        await inspect.inspectChange(1, "root", root, "rename", "note.md");
+        expect(sink).toHaveBeenLastCalledWith(1, {
+          canonicalPath: note, entryKind: "file", kind: "created", path: "note.md",
+        });
+      } finally {
+        releaseSnapshot();
+        await pending;
+        readdir.mockRestore();
+      }
+    } finally {
+      service.revokeWindow(1);
+    }
+  });
+
+  it.each(["root", "window"] as const)(
+    "does not recreate watch state after %s revocation during path resolution",
+    async (target) => {
+      const root = await temporaryDirectory();
+      await fs.writeFile(path.join(root, "note.md"), "note");
+      const grants = new IoGrantTable();
+      grants.register(1, "root", root, "root");
+      const service = new IoWorkspaceService(grants);
+      const state = service as unknown as { knownFiles: Map<string, unknown> };
+      let signalReady = (): void => undefined;
+      let releasePath = (): void => undefined;
+      const ready = new Promise<void>((resolve) => { signalReady = resolve; });
+      const released = new Promise<void>((resolve) => { releasePath = resolve; });
+      const real = await fs.realpath(root);
+      const realpath = vi.spyOn(fs, "realpath").mockImplementationOnce(async () => {
+        signalReady();
+        await released;
+        return real;
+      });
+      const listing = service.listChildren(1, "root", "").catch((error: unknown) => error);
+      try {
+        await ready;
+        if (target === "root") {
+          grants.revoke(1, "root");
+          service.revokeRoot(1, "root");
+        } else {
+          grants.revokeWindow(1);
+          service.revokeWindow(1);
+        }
+        releasePath();
+        await listing;
+        expect(state.knownFiles.size).toBe(0);
+      } finally {
+        releasePath();
+        await listing;
+        realpath.mockRestore();
+        service.revokeWindow(1);
+      }
+    },
+  );
+
   it("AC-R11-05: discards a disk change completed after its root is revoked", async () => {
     const root = await temporaryDirectory();
     const note = path.join(root, "note.md");
