@@ -81,6 +81,11 @@ function leaveBrowserFullScreen(): Promise<void> {
   });
 }
 
+export function traceWheelRestore(code: number, ...values: number[]): void {
+  (globalThis as { __r201Hook?: (code: number, ...values: number[]) => void })
+    .__r201Hook?.(code, ...values);
+}
+
 export class ViewController {
   private share = savedShare();
   private dragging = false;
@@ -157,6 +162,7 @@ export class ViewController {
     }
     this.captureScroll();
     if (mode === "preview" && previousMode !== "preview") {
+      traceWheelRestore(2, this.editorScrollTop, this.restoreGeneration);
       this.options.saveEditorScrollBeforeHide?.(this.editorScrollTop);
     }
     const editorState = this.options.getEditorState?.();
@@ -174,20 +180,25 @@ export class ViewController {
       }
     }
     const generation = ++this.restoreGeneration;
+    traceWheelRestore(7, generation, this.resizeEpoch);
     const revealEditor = previousMode === "preview" && mode !== "preview";
     const restoreMeasuredScroll = (): void => {
+      traceWheelRestore(4, generation, this.restoreGeneration);
       if (generation === this.restoreGeneration) this.restoreEditorScroll(editorState);
     };
     const restoreAfterMeasure = (expectedTop?: number): void => {
+      traceWheelRestore(3, generation, this.restoreGeneration, expectedTop ?? -1);
       if (generation !== this.restoreGeneration || !this.editorStateMatches(editorState)) return;
       this.options.afterEditorMeasure?.(restoreMeasuredScroll, expectedTop);
     };
     if (mode === "split") this.refreshPreviewWidth();
     if (revealEditor) this.stopEditorWidthWatch = this.options.watchEditorWidth?.(restoreAfterMeasure);
     requestAnimationFrame(() => {
+      traceWheelRestore(8, generation, this.restoreGeneration);
       if (generation !== this.restoreGeneration) return;
       this.restoreScroll(editorState);
       requestAnimationFrame(() => {
+        traceWheelRestore(9, generation, this.restoreGeneration);
         if (generation !== this.restoreGeneration) return;
         this.restoreScroll(editorState);
         if (revealEditor) restoreAfterMeasure();
@@ -452,6 +463,7 @@ export class ViewController {
     this.resizeAnchor = null;
     this.invalidateSettledAnchor();
     this.restoreGeneration += 1;
+    traceWheelRestore(6, this.restoreGeneration, this.resizeEpoch);
     this.scrollendGeneration += 1;
     this.stopEditorWidthWatch?.();
     this.stopEditorWidthWatch = undefined;
@@ -506,6 +518,7 @@ export class ViewController {
       const clamped = this.editorModeStart !== null && editor.clientHeight > 0 &&
         this.editorScrollTop > maxTop + 1 && Math.abs(top - maxTop) <= 1 &&
         this.editorStateMatches(this.editorModeStart.state);
+      traceWheelRestore(1, top, maxTop, this.editorScrollTop, Number(clamped));
       if (!clamped) this.editorScrollTop = top;
     }
     if (this.mode !== "editor" && this.options.preview) {
@@ -520,7 +533,12 @@ export class ViewController {
 
   private restoreEditorScroll(editorState: EditorState | undefined): void {
     if (this.mode !== "preview" && this.options.editorScroll && this.editorStateMatches(editorState)) {
-      this.options.editorScroll.scrollTop = this.editorScrollTop;
+      traceWheelRestore(5, this.restoreGeneration, this.editorScrollTop);
+      const write = (globalThis as {
+        __r201Write?: (element: Element, source: number, top: number) => void;
+      }).__r201Write;
+      if (write) write(this.options.editorScroll, 1, this.editorScrollTop);
+      else this.options.editorScroll.scrollTop = this.editorScrollTop;
     }
   }
 

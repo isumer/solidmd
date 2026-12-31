@@ -5,7 +5,7 @@ import {
   onFullScreenChange,
   setFullScreen,
 } from "../../platform/api";
-import { ViewController } from "./viewController";
+import { traceWheelRestore, ViewController } from "./viewController";
 
 async function setNativeFullScreen(fullScreen: boolean): Promise<void> {
   const result = await setFullScreen({ fullScreen });
@@ -26,6 +26,7 @@ function watchRevealWidth(
   let closed = false;
   const close = (): void => {
     if (closed) return;
+    traceWheelRestore(35, closeFrames);
     closed = true;
     observer.disconnect();
   };
@@ -38,13 +39,16 @@ function watchRevealWidth(
   const observer = new ResizeObserver(() => {
     if (closed) return;
     if (window.outerWidth !== outerWidth || window.outerHeight !== outerHeight) {
+      traceWheelRestore(36);
       close();
       return;
     }
     const nextWidth = scroller.clientWidth;
+    traceWheelRestore(30, width, nextWidth, closeFrames, revealTop);
     if (nextWidth === width || nextWidth === 0) return;
     width = nextWidth;
     if (closeFrames > 0) {
+      traceWheelRestore(37, revealTop);
       close();
       changed(revealTop);
       return;
@@ -52,6 +56,7 @@ function watchRevealWidth(
     // Allow one more width during the two-frame reveal and its trailing measure.
     closeFrames = 3;
     requestAnimationFrame(closeAfterFrame);
+    traceWheelRestore(38);
     changed();
   });
   observer.observe(scroller);
@@ -76,20 +81,31 @@ export const viewsFeature: FeatureRegistration = {
     const controller = new ViewController({
       afterEditorMeasure: (restore, expectedTop) => {
         // CodeMirror replaces a pending request with the same key.
-        if (expectedTop !== undefined && pendingUnconditionalRestore === restore) return;
+        if (expectedTop !== undefined && pendingUnconditionalRestore === restore) {
+          traceWheelRestore(31, expectedTop);
+          return;
+        }
+        traceWheelRestore(32, expectedTop ?? -1);
         pendingUnconditionalRestore = expectedTop === undefined ? restore : undefined;
         const { outerWidth, outerHeight } = window;
         context.editor.requestMeasure({
           key: restoreMeasureKey,
           read: () => {
             pendingUnconditionalRestore = undefined;
-            return expectedTop === undefined || context.editor.scrollDOM.scrollTop === expectedTop;
+            const unchanged = expectedTop === undefined || context.editor.scrollDOM.scrollTop === expectedTop;
+            traceWheelRestore(33, expectedTop ?? -1, Number(unchanged));
+            return unchanged;
           },
           // CodeMirror adjusts its scroll anchor after the measure write callbacks.
-          write: (positionUnchanged) => queueMicrotask(() => {
-            // A native resize can land after the width observer queues this measure.
-            if (positionUnchanged && window.outerWidth === outerWidth && window.outerHeight === outerHeight) restore();
-          }),
+          write: (positionUnchanged) => {
+            traceWheelRestore(12, Number(positionUnchanged));
+            queueMicrotask(() => {
+              // A native resize can land after the width observer queues this measure.
+              const sameSize = positionUnchanged && window.outerWidth === outerWidth && window.outerHeight === outerHeight;
+              traceWheelRestore(34, Number(positionUnchanged), Number(sameSize));
+              if (positionUnchanged && sameSize) restore();
+            });
+          },
         });
       },
       divider,

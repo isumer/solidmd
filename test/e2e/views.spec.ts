@@ -6,6 +6,7 @@ import { expect, test } from "@playwright/test";
 
 import { expectWithinBudget } from "./budget";
 import { probeResizePosition } from "./resizePosition";
+import { correlateResizeTiming } from "./resizeTiming";
 import { startResizeTrace } from "./resizeTrace";
 import {
   clickMenuItem,
@@ -133,38 +134,120 @@ test("AC-R2-01: the View menu switches all pane modes", async () => {
   }
 });
 
+function installWheelOrderTrace(element: Element): void {
+  const scope = globalThis as {
+    __r201Hook?: (code: number, ...values: number[]) => void;
+    __r201Write?: (target: Element, source: number, top: number) => void;
+    __r201Stop?: () => { samples: number[][]; dropped: number };
+  };
+  let writer = 0;
+  const samples: number[][] = [];
+  let dropped = 0;
+  const record = (code: number, ...values: number[]): void => {
+    if (samples.length < 1_000) samples.push([performance.now(), code, ...values]);
+    else dropped += 1;
+  };
+  const own = Object.getOwnPropertyDescriptor(element, "scrollTop");
+  const descriptor = own ?? Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop");
+  const get = descriptor?.get as ((this: Element) => number) | undefined;
+  const set = descriptor?.set;
+  if (descriptor === undefined || get === undefined || set === undefined) {
+    throw new Error("Missing scrollTop accessor");
+  }
+  Object.defineProperty(element, "scrollTop", {
+    configurable: true,
+    enumerable: descriptor.enumerable ?? false,
+    get() {
+      const top = get.call(element);
+      record(21, top);
+      return top;
+    },
+    set(top: number) {
+      const source = writer;
+      writer = 0;
+      set.call(element, top);
+      record(20, top, source);
+    },
+  });
+  const scroll = (): void => record(22);
+  const wheel = (event: Event): void => {
+    const input = event as WheelEvent;
+    record(23, input.deltaY, Number(input.isTrusted));
+  };
+  element.addEventListener("scroll", scroll, { capture: true });
+  element.addEventListener("wheel", wheel, { capture: true });
+  scope.__r201Hook = record;
+  scope.__r201Write = (target, source, top) => {
+    if (target !== element) {
+      target.scrollTop = top;
+      return;
+    }
+    writer = source;
+    try {
+      target.scrollTop = top;
+    } finally {
+      writer = 0;
+    }
+  };
+  scope.__r201Stop = () => {
+    element.removeEventListener("scroll", scroll, { capture: true });
+    element.removeEventListener("wheel", wheel, { capture: true });
+    if (own === undefined) Reflect.deleteProperty(element, "scrollTop");
+    else Object.defineProperty(element, "scrollTop", own);
+    delete scope.__r201Hook;
+    delete scope.__r201Write;
+    delete scope.__r201Stop;
+    return { samples, dropped };
+  };
+}
+
+
 test("AC-R2-01: switching modes preserves a real editor-only wheel scroll", async () => {
   const { application, page } = await launchEditor(largeFixturePath);
+  const scroller = page.getByTestId("editor").locator(".cm-scroller");
   try {
     const editor = page.getByTestId("editor");
-    const scroller = editor.locator(".cm-scroller");
-    const scrollTop = () => scroller.evaluate((element) => element.scrollTop);
+    await scroller.evaluate(installWheelOrderTrace);
+    const scrollTop = (stage: number) => scroller.evaluate((element, step) => {
+      const top = element.scrollTop;
+      (globalThis as { __r201Hook?: (code: number, ...values: number[]) => void })
+        .__r201Hook?.(24, step, top);
+      return top;
+    }, stage);
     await editor.locator(".cm-content").click();
     await page.keyboard.press(DOCUMENT_END);
     await expect(editor.locator(".cm-activeLine")).toBeInViewport();
     await clickMenuItem(application, "view-editor");
     await expect(page.getByTestId("preview")).toBeHidden();
     await scroller.hover();
-    const before = await scrollTop();
+    const before = await scrollTop(1);
     await page.mouse.wheel(0, -1000);
-    await expect.poll(scrollTop).toBeLessThan(before - 500);
-    const after = await scrollTop();
+    await expect.poll(() => scrollTop(2)).toBeLessThan(before - 500);
+    const after = await scrollTop(3);
     await clickMenuItem(application, "view-preview");
     await expect(editor).toBeHidden();
     await page.keyboard.press(process.platform === "darwin" ? "Meta+1" : "Control+1");
     await expect(editor).toBeVisible();
-    await expect.poll(scrollTop).toBe(after);
+    await expect.poll(() => scrollTop(4)).toBe(after);
     await scroller.hover();
     await page.mouse.wheel(0, -700);
-    await expect.poll(scrollTop).toBeLessThan(after - 350);
-    const afterNewInput = await scrollTop();
+    await expect.poll(() => scrollTop(5)).toBeLessThan(after - 350);
+    const afterNewInput = await scrollTop(6);
     await clickMenuItem(application, "view-preview");
     await expect(editor).toBeHidden();
     await clickMenuItem(application, "view-split");
     await expect(editor).toBeVisible();
-    await expect.poll(scrollTop).toBe(afterNewInput);
+    await expect.poll(() => scrollTop(7)).toBe(afterNewInput);
   } finally {
-    await closeEditor(application, page);
+    try {
+      const trace = await page.evaluate(() => (globalThis as {
+        __r201Stop?: () => { samples: number[][]; dropped: number };
+      }).__r201Stop?.()).catch(() => undefined);
+      if (trace === undefined) console.log("R201_RESTORE_TRACE_ERROR", 2);
+      else console.log("R201_RESTORE_TRACE", JSON.stringify(trace));
+    } finally {
+      await closeEditor(application, page);
+    }
   }
 });
 
@@ -403,26 +486,36 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
       const [measurements, nativeResize] = await Promise.all([
         page.evaluate(async () => {
           const frames: number[] = [];
-          const longTaskStarts: number[] = [];
-          const observer = new PerformanceObserver((list) => {
-            longTaskStarts.push(...list.getEntries().map((entry) => entry.startTime));
-          });
+          const frameTimes: number[] = [];
+          const longTaskEntries: { start: number; duration: number }[] = [];
+          const record = (entries: readonly PerformanceEntry[]) => {
+            for (const { startTime, duration } of entries) {
+              longTaskEntries.push({ start: startTime, duration });
+            }
+          };
+          const observer = new PerformanceObserver((list) => record(list.getEntries()));
           observer.observe({ type: "longtask" });
           const windowStart = performance.now();
           let previous = windowStart;
           for (let index = 0; index < 120; index += 1) {
             await new Promise<void>((resolve) => requestAnimationFrame((now) => {
               frames.push(now - previous);
+              frameTimes.push(now);
               previous = now;
               resolve();
             }));
           }
           const windowEnd = performance.now();
-          longTaskStarts.push(...observer.takeRecords().map((entry) => entry.startTime));
+          record(observer.takeRecords());
           observer.disconnect();
           return {
             frames: frames.sort((left, right) => left - right),
-            longTasks: longTaskStarts.filter((start) =>
+            timeOrigin: performance.timeOrigin,
+            windowStart,
+            windowEnd,
+            frameTimes,
+            longTaskEntries,
+            longTasks: longTaskEntries.filter(({ start }) =>
               start >= windowStart && start <= windowEnd).length,
           };
         }),
@@ -450,8 +543,8 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
       const settled = await preview.evaluate(probeResizePosition, topBlock);
       if (settled.phase !== "settle") throw new Error("Expected resize settle samples");
       const probe = await trace.evaluate(({ read }) => read());
-      // Compare main timeOrigin + request with renderer timeOrigin + startedAt + elapsedMs.
-      const diagnostic = JSON.stringify({ baseline, settled, probe, nativeResize });
+      const timing = correlateResizeTiming(measurements, nativeResize, probe);
+      const diagnostic = JSON.stringify({ baseline, settled, probe, nativeResize, timing });
       console.log("R2 diagnostic", diagnostic);
       await test.info().attach("resize-anchor-diagnostic", {
         body: diagnostic, contentType: "application/json",
