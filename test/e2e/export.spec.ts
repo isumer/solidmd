@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- Export scenarios share one editor lifecycle and the PDF timing cleanup harness. */
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -15,7 +16,7 @@ import {
   stubSaveDialog,
 } from "./helpers";
 
-import { finishPdfExport, runPdfExportSteps, stopPdfTestProcess } from "./pdfExportSteps";
+import { finishPdfExport, mayClosePdfNormally, runPdfExportSteps, stopPdfTestProcess } from "./pdfExportSteps";
 
 const pdfTimingTest = test.extend<{ registerPdfCleanup: (cleanup: () => Promise<void>) => void }>({
   registerPdfCleanup: async ({}, use) => {
@@ -273,6 +274,7 @@ test("PDF export applies options and writes the file", {
 pdfTimingTest("a 500 KB PDF export keeps keystroke-to-paint latency below one frame", {
   tag: ["@AC-R6-05", "@AC-PERF"],
   annotation: { type: "AC-R6-05" },
+  /* eslint-disable-next-line max-lines-per-function -- AC-R6-05 measures warm-up, samples, and cleanup in one serial timing window. */
 }, async ({ registerPdfCleanup }) => {
   const temporaryDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "solidmd-export-responsive-"));
   const sourcePath = path.join(repositoryRoot, "test/fixtures/big/large-500kb.md");
@@ -281,13 +283,21 @@ pdfTimingTest("a 500 KB PDF export keeps keystroke-to-paint latency below one fr
   let editor: Awaited<ReturnType<typeof launchEditor>> | undefined;
   let exportRequested = false;
   let pdfWindowClosed = false;
+  let errorCountBeforeLatencyCheck = 0;
+  let latencySoftFailure = false;
   registerPdfCleanup(async () => {
     try {
       if (editor) {
         const { application, page, userDataDir } = editor;
         const child = application.process();
         await finishPdfExport(
-          test.info().errors.length === 0 && (!exportRequested || pdfWindowClosed),
+          mayClosePdfNormally({
+            errorCountBeforeLatencyCheck,
+            latencySoftFailure,
+            errorCount: test.info().errors.length,
+            exportRequested,
+            pdfWindowClosed,
+          }),
           () => closeEditor(application, page),
           () => stopPdfTestProcess(child),
           async () => {
@@ -384,7 +394,9 @@ pdfTimingTest("a 500 KB PDF export keeps keystroke-to-paint latency below one fr
     reportLatency(paintSamples, domSamples);
     expect(paintSamples).toHaveLength(KEYSTROKE_SAMPLES);
     // Record the latency failure before waiting for print or editor close.
+    errorCountBeforeLatencyCheck = test.info().errors.length;
     expect.soft(percentile95(paintSamples)).toBeLessThan(16);
+    latencySoftFailure = test.info().errors.length > errorCountBeforeLatencyCheck;
   }, async () => {
     if (!exportRequested) return;
     await expect.poll(async () => {
