@@ -6,7 +6,7 @@ import { expect, test } from "@playwright/test";
 
 import { expectWithinBudget } from "./budget";
 import { probeResizePosition } from "./resizePosition";
-import { startResizeTrace } from "./resizeTrace";
+import type { ResizeTraceDetail } from "../../src/renderer/core/resizeTrace";
 import {
   clickMenuItem,
   closeEditor,
@@ -252,6 +252,74 @@ test("AC-R2-04: focus mode hides chrome and Escape restores each view mode", asy
   }
 });
 
+type EditorResizeDetail = ResizeTraceDetail | {
+  before: number;
+  target: number;
+  after: number;
+  startedAt: number;
+  endedAt: number;
+};
+
+// Playwright serializes this probe into the renderer.
+function startEditorResizeTrace(limit: number) {
+  const editor = document.querySelector<HTMLElement>("#editor .cm-scroller");
+  const nativeTop = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop");
+  const getTop = nativeTop?.get;
+  const setTop = nativeTop?.set;
+  if (editor === null || getTop === undefined || setTop === undefined ||
+      Object.hasOwn(editor, "scrollTop")) {
+    throw new Error("Expected an editor scroller with native scrollTop");
+  }
+
+  const startedAt = performance.now();
+  const entries: [event: string, elapsedMs: number, detail?: EditorResizeDetail][] = [];
+  let dropped = 0;
+  const record = (event: string, detail?: EditorResizeDetail): void => {
+    if (entries.length >= limit) {
+      dropped += 1;
+      return;
+    }
+    entries.push([event, performance.now() - startedAt, detail]);
+  };
+  const trace: NonNullable<Window["recordResizeTrace"]> = (event, detail) => {
+    record(event, event === "epoch-clear" ? { editorTop: editor.scrollTop } : detail);
+  };
+  const previousTrace = window.recordResizeTrace;
+  const onScroll = (event: Event): void => {
+    record("editor-scroll-event", { editorTop: editor.scrollTop, trusted: event.isTrusted });
+  };
+  const widths = new ResizeObserver(([entry]) => {
+    if (entry !== undefined) record("editor-width", { width: entry.contentRect.width });
+  });
+  Object.defineProperty(editor, "scrollTop", {
+    configurable: true,
+    get: getTop,
+    set(target: number) {
+      const before = editor.scrollTop;
+      const start = performance.now() - startedAt;
+      setTop.call(editor, target);
+      const end = performance.now() - startedAt;
+      record("editor-scroll-setter", { before, target, after: editor.scrollTop,
+        startedAt: start, endedAt: end });
+    },
+  });
+  editor.addEventListener("scroll", onScroll, { capture: true, passive: true });
+  widths.observe(editor);
+  window.recordResizeTrace = trace;
+
+  const read = () => ({ timeOrigin: performance.timeOrigin, startedAt, entries: entries.slice(), dropped });
+  const stop = () => {
+    widths.disconnect();
+    editor.removeEventListener("scroll", onScroll, true);
+    Reflect.deleteProperty(editor, "scrollTop");
+    if (window.recordResizeTrace === trace) {
+      if (previousTrace === undefined) delete window.recordResizeTrace;
+      else window.recordResizeTrace = previousTrace;
+    }
+  };
+  return { read, stop };
+}
+
 test("AC-R2-05: continuous resize preserves the preview block and frame budget", async () => {
   test.setTimeout(120_000);
   await expectWithinBudget("AC-R2-05 resize", async () => {
@@ -266,10 +334,24 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
       const baseline = await preview.evaluate(probeResizePosition, null);
       if (baseline.phase !== "baseline") throw new Error("Expected a pre-resize baseline");
       const topBlock = baseline.position;
-      const trace = await page.evaluateHandle(startResizeTrace, 768);
+      const trace = await page.evaluateHandle(startEditorResizeTrace, 768);
+      let traceAttached = false;
       stopTrace = async () => {
         try {
-          await trace.evaluate(({ stop }) => stop());
+          if (traceAttached) {
+            await trace.evaluate(({ stop }) => stop());
+          } else {
+            const partial = await trace.evaluate(({ read, stop }) => {
+              try {
+                return read();
+              } finally {
+                stop();
+              }
+            });
+            await test.info().attach("resize-anchor-partial", {
+              body: JSON.stringify(partial), contentType: "application/json",
+            });
+          }
         } finally {
           await trace.dispose();
         }
@@ -330,6 +412,7 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
       await test.info().attach("resize-anchor-diagnostic", {
         body: diagnostic, contentType: "application/json",
       });
+      traceAttached = true;
       const failed = settled.changed || settled.final.blockId !== topBlock.blockId ||
         settled.final.line !== topBlock.line;
       const details = failed
