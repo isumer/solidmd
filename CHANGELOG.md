@@ -48,6 +48,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Switching back to the editor keeps your scroll position as the pane settles. Resizing the window keeps the same preview block in view.
 - Save now acts on the view you last used, and the title bar and unsaved dot follow the active view instead of always showing the first one.
 - Opening a very large document no longer copies its whole text twice before the preview starts, so the first screen appears sooner.
 - A message saying a save failed no longer disappears as soon as the preview updates after your next edit.

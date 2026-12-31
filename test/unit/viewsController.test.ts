@@ -33,6 +33,59 @@ function rect(left: number, width: number): DOMRect {
   };
 }
 
+function resizeFixture(initialWidth = 390) {
+  const { divider, workspace } = fixture();
+  const preview = workspace.querySelector<HTMLElement>("#preview");
+  if (preview === null) throw new Error("Missing preview");
+  const page = document.createElement("div");
+  page.className = "preview-page";
+  const blocks = [document.createElement("div"), document.createElement("div")];
+  blocks.forEach((block) => block.classList.add("preview-block"));
+  page.append(...blocks);
+  preview.append(page);
+  let shift = 0;
+  vi.spyOn(preview, "getBoundingClientRect").mockReturnValue(rect(610, initialWidth));
+  vi.spyOn(page, "getBoundingClientRect").mockReturnValue(rect(610, 390));
+  blocks.forEach((block, index) => {
+    vi.spyOn(block, "getBoundingClientRect").mockImplementation(() => {
+      const top = index * 40 - 20 + shift;
+      return { ...rect(610, 390), top, y: top, height: 40, bottom: top + 40 };
+    });
+  });
+  const controller = new ViewController({ divider, preview, workspace });
+  vi.advanceTimersByTime(50);
+  preview.scrollTop = 500;
+  preview.dispatchEvent(new Event("scrollend"));
+  vi.advanceTimersByTime(50);
+  return { controller, divider, preview, moveBlocks: (offset: number) => { shift = offset; } };
+}
+
+function returningWidthFixture({ restoreShift = -112, endWidth = 490, clampRestore = false } = {}) {
+  const { preview } = resizeFixture(490);
+  const blocks = preview.querySelectorAll<HTMLElement>(".preview-block");
+  const anchor = blocks.item(0);
+  let shift = 0;
+  blocks.forEach((block, index) => {
+    vi.mocked(block.getBoundingClientRect).mockImplementation(() => {
+      const top = 340 + index * 480 + shift - preview.scrollTop;
+      return { ...rect(610, 490), top, y: top, height: 480, bottom: top + 480 };
+    });
+  });
+  preview.dispatchEvent(new Event("scrollend"));
+  vi.advanceTimersByTime(50);
+  const write = vi.spyOn(preview, "scrollTop", "set");
+  if (clampRestore) write.mockImplementation(() => {});
+  vi.mocked(preview.getBoundingClientRect).mockReturnValue(rect(610, 440));
+  window.dispatchEvent(new Event("resize"));
+  vi.mocked(preview.getBoundingClientRect).mockReturnValue(rect(610, endWidth));
+  window.dispatchEvent(new Event("resize"));
+  shift = restoreShift;
+  vi.advanceTimersByTime(500);
+  return { anchor, preview, write, drift: (offset: number) => { shift = restoreShift + offset; } };
+}
+
+type ResizeFixture = ReturnType<typeof resizeFixture>;
+
 describe("view controller", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -49,7 +102,7 @@ describe("view controller", () => {
       frames.push(callback);
       return frames.length;
     });
-    vi.spyOn(editor, "getBoundingClientRect").mockReturnValue(rect(220, 390));
+    const measureEditor = vi.spyOn(editor, "getBoundingClientRect").mockReturnValue(rect(220, 390));
     const measurePreview = vi.spyOn(preview, "getBoundingClientRect");
     measurePreview.mockReturnValue(rect(610, 390));
 
@@ -66,7 +119,11 @@ describe("view controller", () => {
       frames[0]?.(0);
       expect(measurePreview).not.toHaveBeenCalled();
       frames[1]?.(16);
-      expect(workspace.dataset["stablePaneWidths"]).toBe("true");
+      expect(measurePreview).toHaveBeenCalledOnce();
+      expect(measureEditor).not.toHaveBeenCalled();
+      expect(workspace.dataset["stablePaneWidths"]).toBeUndefined();
+      expect(workspace.style.getPropertyValue("--editor-resize-width")).toBe("");
+      expect(workspace.style.getPropertyValue("--preview-resize-width")).toBe("");
     } finally {
       vi.unstubAllGlobals();
     }
@@ -113,25 +170,6 @@ describe("view controller", () => {
     divider.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
     expect(workspace.style.getPropertyValue("--editor-share")).toBe("50%");
     expect(localStorage.getItem("view.dividerShare")).toBe("0.5");
-  });
-
-  it("AC-R2-02: a drag resizes the panes past the frozen widths", () => {
-    const { divider, workspace } = fixture();
-    const editor = document.querySelector<HTMLElement>("#editor");
-    const preview = document.querySelector<HTMLElement>("#preview");
-    if (editor === null || preview === null) throw new Error("Missing pane fixture");
-    vi.spyOn(workspace, "getBoundingClientRect").mockReturnValue(rect(0, 1_000));
-    vi.spyOn(editor, "getBoundingClientRect").mockReturnValue(rect(220, 390));
-    vi.spyOn(preview, "getBoundingClientRect").mockReturnValue(rect(610, 390));
-    new ViewController({ divider, preview, workspace });
-    expect(workspace.dataset["stablePaneWidths"]).toBe("true");
-
-    divider.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
-    expect(workspace.dataset["stablePaneWidths"]).toBeUndefined();
-
-    window.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 454 }));
-    window.dispatchEvent(new MouseEvent("pointerup", { bubbles: true }));
-    expect(workspace.dataset["stablePaneWidths"]).toBe("true");
   });
 
   it("AC-R2-02: restores a valid divider position", () => {
@@ -244,9 +282,17 @@ describe("view controller", () => {
     expect(editorScroll.scrollTop).toBe(121);
   });
 
-  it.each(["layout", "wheel", "selection", "document", "tab", "away-from-limit"] as const)(
-    "AC-R2-01: restores only the temporarily clamped editor position (%s)",
-    (change) => {
+  it.each([
+    { name: "layout", change: "layout" },
+    { name: "non-navigation key", change: "layout", key: "Shift" },
+    { name: "wheel", change: "wheel" },
+    { name: "selection", change: "selection" },
+    { name: "document", change: "document" },
+    { name: "tab", change: "tab" },
+    { name: "away-from-limit", change: "away-from-limit" },
+  ])(
+    "AC-R2-01: restores only the temporarily clamped editor position ($name)",
+    ({ change, key }) => {
       const { divider, workspace } = fixture();
       const editorScroll = document.createElement("div");
       const frames: FrameRequestCallback[] = [];
@@ -273,6 +319,7 @@ describe("view controller", () => {
       frames.at(-1)?.(16);
       expect(editorScroll.scrollTop).toBe(30_686);
 
+      if (key !== undefined) editorScroll.dispatchEvent(new KeyboardEvent("keydown", { key }));
       if (change === "wheel") editorScroll.dispatchEvent(new WheelEvent("wheel", { deltaY: 120 }));
       if (change === "selection") state = state.update({ selection: { anchor: 2 } }).state;
       if (change === "document") state = state.update({ changes: { from: 0, insert: "new" } }).state;
@@ -682,6 +729,72 @@ describe("view controller", () => {
     expect(controller.focusMode).toBe(false);
   });
 
+  it("clears resize state when animation frames are suspended and ignores an old frame", () => {
+    vi.useFakeTimers();
+    const callbacks: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) =>
+      callbacks.push(callback));
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+    try {
+      const { divider, workspace } = fixture();
+      const preview = workspace.querySelector<HTMLElement>("#preview");
+      if (preview === null) throw new Error("Missing preview fixture");
+      const measureWorkspace = vi.spyOn(workspace, "getBoundingClientRect");
+      new ViewController({ divider, preview, workspace, skipInitialMeasurement: true });
+      window.dispatchEvent(new Event("resize"));
+      const first = workspace.dataset["resizeEpoch"];
+      expect(first).toBeDefined();
+      vi.advanceTimersByTime(625);
+      expect(workspace.dataset["resizeEpoch"]).toBeUndefined();
+
+      window.dispatchEvent(new Event("resize"));
+      const second = workspace.dataset["resizeEpoch"];
+      expect(second).toBeDefined();
+      expect(second).not.toBe(first);
+      callbacks.at(-1)?.(625);
+      expect(workspace.dataset["resizeEpoch"]).toBe(second);
+      window.dispatchEvent(new Event("pagehide"));
+      expect(workspace.dataset["resizeEpoch"]).toBeUndefined();
+      measureWorkspace.mockClear();
+      callbacks[0]?.(625);
+      callbacks.at(-1)?.(641);
+      expect(measureWorkspace).not.toHaveBeenCalled();
+      window.dispatchEvent(new Event("resize"));
+      expect(workspace.dataset["resizeEpoch"]).toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps resize input gating through layout scrolls arriving after the first frame", () => {
+    vi.useFakeTimers();
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => frames.push(callback));
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+    try {
+      const { divider, workspace } = fixture();
+      const preview = workspace.querySelector<HTMLElement>("#preview");
+      if (preview === null) throw new Error("Missing preview fixture");
+      new ViewController({ divider, preview, workspace });
+      window.dispatchEvent(new Event("resize"));
+      const epoch = workspace.dataset["resizeEpoch"];
+      expect(epoch).toBeDefined();
+
+      vi.advanceTimersByTime(500);
+      frames.at(-1)?.(503);
+      vi.advanceTimersByTime(74);
+      expect(workspace.dataset["resizeEpoch"]).toBe(epoch);
+
+      vi.advanceTimersByTime(26);
+      expect(workspace.dataset["resizeEpoch"]).toBeUndefined();
+    } finally {
+      window.dispatchEvent(new Event("pagehide"));
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
   it("AC-R2-05: the trailing resize keeps the visible preview block fixed", () => {
     vi.useFakeTimers();
     try {
@@ -693,15 +806,14 @@ describe("view controller", () => {
       page.className = "preview-page";
       const block = document.createElement("div");
       block.className = "preview-block";
+      block.dataset["blockId"] = "visible";
+      const readBlockDetail = vi.spyOn(block, "dataset", "get");
       page.append(block);
       preview.append(page);
+      vi.spyOn(page, "getBoundingClientRect").mockReturnValue(rect(610, 390));
       let blockTop = 100;
-      let finishing = false;
       vi.spyOn(workspace, "getBoundingClientRect").mockReturnValue(rect(0, 1_000));
-      vi.spyOn(editor, "getBoundingClientRect").mockImplementation(() => {
-        if (finishing) blockTop = 130;
-        return rect(220, 390);
-      });
+      const measureEditor = vi.spyOn(editor, "getBoundingClientRect").mockReturnValue(rect(220, 390));
       vi.spyOn(divider, "getBoundingClientRect").mockReturnValue(rect(607, 6));
       vi.spyOn(preview, "getBoundingClientRect").mockReturnValue(rect(610, 390));
       vi.spyOn(block, "getBoundingClientRect").mockImplementation(() => ({
@@ -718,17 +830,566 @@ describe("view controller", () => {
         value: 500,
         writable: true,
       });
-      finishing = true;
+      preview.dispatchEvent(new Event("scrollend"));
+      vi.advanceTimersByTime(50);
 
       window.dispatchEvent(new Event("resize"));
       window.dispatchEvent(new Event("resize"));
+      blockTop = 130;
       vi.advanceTimersByTime(500);
 
       expect(preview.scrollTop).toBe(530);
+      expect(readBlockDetail).not.toHaveBeenCalled();
+      expect(measureEditor).not.toHaveBeenCalled();
+      blockTop = 100;
+      const writes: { before: number; detail: unknown }[] = [];
+      window.recordResizeTrace = (event, detail) => {
+        if (event === "restore-write") writes.push({ before: preview.scrollTop, detail });
+      };
       window.dispatchEvent(new Event("resize"));
+      blockTop = 130;
       vi.advanceTimersByTime(500);
-      expect(preview.scrollTop).toBe(530);
+      expect(writes).toEqual([{ before: 530, detail: { block: "visible", target: 560 } }]);
+      expect(preview.scrollTop).toBe(560);
     } finally {
+      delete window.recordResizeTrace;
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["layout alone", 470, () => undefined],
+    ["wheel", 500, ({ preview }: ResizeFixture) => preview.dispatchEvent(new WheelEvent("wheel"))],
+    ["keyboard", 500, ({ preview }: ResizeFixture) =>
+      preview.dispatchEvent(new KeyboardEvent("keydown", { key: "PageDown" }))],
+    ["programmatic scrolling", 560, ({ preview }: ResizeFixture) => { preview.scrollTop = 560; }],
+    ["layout visibility changed", 500, ({ preview }: ResizeFixture) => {
+      preview.dispatchEvent(new Event("contentvisibilityautostatechange"));
+    }],
+    ["document activation", 500, ({ controller }: ResizeFixture) => controller.editorDocumentActivated(0)],
+    ["preview root replacement", 500, ({ preview }: ResizeFixture) => preview.replaceChildren()],
+    ["view mode change", 500, ({ controller }: ResizeFixture) => controller.setMode("preview")],
+    ["divider drag", 500, ({ divider }: ResizeFixture) =>
+      divider.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }))],
+    ["page teardown", 500, () => window.dispatchEvent(new Event("pagehide"))],
+  ] as const)("AC-R2-05: handles late geometry followed by %s", (_action, expected, intervene) => {
+    vi.useFakeTimers();
+    try {
+      const setup = resizeFixture();
+      if (_action === "layout visibility changed") intervene(setup);
+      window.dispatchEvent(new Event("resize"));
+      setup.moveBlocks(-30);
+      if (_action !== "layout visibility changed") intervene(setup);
+      window.dispatchEvent(new Event("resize"));
+      vi.advanceTimersByTime(500);
+      expect(setup.preview.scrollTop).toBe(expected);
+    } finally {
+      window.dispatchEvent(new Event("pagehide"));
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["before", 500],
+    ["before with notification", 500],
+    ["during", 510],
+    ["after width changed", 510],
+  ] as const)("AC-R2-05: preserves the same block offset when geometry moves %s resize", (phase, expected) => {
+    vi.useFakeTimers();
+    try {
+      const setup = resizeFixture();
+      if (phase !== "during") setup.moveBlocks(10);
+      if (phase === "before with notification") {
+        setup.preview.firstElementChild?.dispatchEvent(new Event("contentvisibilityautostatechange"));
+        vi.advanceTimersByTime(60);
+      }
+      if (phase === "after width changed") {
+        vi.mocked(setup.preview.getBoundingClientRect).mockReturnValue(rect(610, 340));
+      }
+      window.dispatchEvent(new Event("resize"));
+      if (phase === "during") setup.moveBlocks(10);
+      vi.advanceTimersByTime(500);
+      expect(setup.preview.scrollTop).toBe(expected);
+    } finally {
+      window.dispatchEvent(new Event("pagehide"));
+      vi.useRealTimers();
+    }
+  });
+
+  it("AC-R2-05: ignores scrollend during resize and accepts a later position", () => {
+    vi.useFakeTimers();
+    try {
+      const setup = resizeFixture();
+      window.dispatchEvent(new Event("resize"));
+      setup.preview.dispatchEvent(new Event("scrollend"));
+      setup.moveBlocks(-30);
+      vi.advanceTimersByTime(600);
+      expect(setup.preview.scrollTop).toBe(470);
+
+      setup.preview.scrollTop = 550;
+      setup.preview.dispatchEvent(new Event("scrollend"));
+      vi.advanceTimersByTime(50);
+      window.dispatchEvent(new Event("resize"));
+      setup.moveBlocks(-50);
+      vi.advanceTimersByTime(500);
+      expect(setup.preview.scrollTop).toBe(530);
+    } finally {
+      window.dispatchEvent(new Event("pagehide"));
+      vi.useRealTimers();
+    }
+  });
+
+  it("AC-R2-05: drops a missing live anchor and accepts a later visible block", () => {
+    vi.useFakeTimers();
+    try {
+      const setup = resizeFixture();
+      const page = setup.preview.firstElementChild;
+      if (page === null) throw new Error("Missing preview page");
+      const blocks = [...page.children];
+      page.replaceChildren();
+      window.dispatchEvent(new Event("resize"));
+      vi.advanceTimersByTime(600);
+      expect(setup.preview.scrollTop).toBe(500);
+
+      page.append(...blocks);
+      setup.preview.dispatchEvent(new Event("scrollend"));
+      vi.advanceTimersByTime(50);
+      window.dispatchEvent(new Event("resize"));
+      setup.moveBlocks(-30);
+      vi.advanceTimersByTime(500);
+      expect(setup.preview.scrollTop).toBe(470);
+    } finally {
+      window.dispatchEvent(new Event("pagehide"));
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([["before", 500], ["during", 470]] as const)(
+    "AC-R2-05: distinguishes page geometry changes %s resize",
+    (phase, expected) => {
+      vi.useFakeTimers();
+      const observe = vi.fn();
+      const disconnect = vi.fn();
+      let deliver: ((page: Element, height: number) => void) | undefined;
+      vi.stubGlobal("ResizeObserver", class {
+        constructor(callback: ResizeObserverCallback) {
+          deliver = (page, height) => callback([
+            { target: page, borderBoxSize: [{ blockSize: height }] } as unknown as ResizeObserverEntry,
+          ], this as unknown as ResizeObserver);
+        }
+        observe = observe;
+        disconnect = disconnect;
+      });
+      try {
+        const setup = resizeFixture();
+        const page = setup.preview.querySelector(".preview-page")!;
+        expect(observe).toHaveBeenCalledExactlyOnceWith(page, { box: "border-box" });
+        deliver?.(page, 600);
+        if (phase === "during") window.dispatchEvent(new Event("resize"));
+        setup.moveBlocks(-30);
+        deliver?.(page, 570);
+        if (phase === "before") window.dispatchEvent(new Event("resize"));
+        vi.advanceTimersByTime(500);
+        expect(setup.preview.scrollTop).toBe(expected);
+        expect(disconnect).toHaveBeenCalledOnce();
+      } finally {
+        window.dispatchEvent(new Event("pagehide"));
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("AC-R2-05: refreshes the settled block after a later visibility notification", () => {
+    vi.useFakeTimers();
+    try {
+      const setup = resizeFixture();
+      const unrelatedPage = document.createElement("div");
+      unrelatedPage.className = "preview-page";
+      setup.preview.append(unrelatedPage);
+      setup.moveBlocks(-30);
+      unrelatedPage.dispatchEvent(new Event("contentvisibilityautostatechange"));
+      vi.advanceTimersByTime(50);
+
+      window.dispatchEvent(new Event("resize"));
+      setup.moveBlocks(0);
+      vi.advanceTimersByTime(500);
+
+      expect(setup.preview.scrollTop).toBe(530);
+    } finally {
+      window.dispatchEvent(new Event("pagehide"));
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["a replacement root", "a new scroll position"])(
+    "AC-R2-05: discards the pre-resize anchor after %s during resizing",
+    (change) => {
+      vi.useFakeTimers();
+      try {
+        const { preview, moveBlocks } = resizeFixture();
+        vi.mocked(preview.getBoundingClientRect).mockReturnValue(rect(610, 440));
+        window.dispatchEvent(new Event("resize"));
+        if (change === "a replacement root") {
+          const replacement = document.createElement("div");
+          replacement.className = "preview-page";
+          vi.spyOn(replacement, "getBoundingClientRect").mockReturnValue(rect(610, 440));
+          replacement.append(...preview.querySelectorAll(".preview-block"));
+          preview.replaceChildren(replacement);
+        } else {
+          preview.scrollTop = 450;
+        }
+        const intendedTop = preview.scrollTop;
+        moveBlocks(15);
+
+        vi.advanceTimersByTime(600);
+
+        expect(preview.scrollTop).toBe(intendedTop);
+      } finally {
+        window.dispatchEvent(new Event("pagehide"));
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("AC-R2-05: does not restore a block that moved above the viewport before resize", () => {
+    vi.useFakeTimers();
+    try {
+      const { preview, moveBlocks } = resizeFixture();
+      moveBlocks(-650);
+      window.dispatchEvent(new Event("resize"));
+      vi.mocked(preview.getBoundingClientRect).mockReturnValue(rect(610, 440));
+      moveBlocks(15);
+
+      vi.advanceTimersByTime(600);
+
+      expect(preview.scrollTop).toBe(500);
+    } finally {
+      window.dispatchEvent(new Event("pagehide"));
+      vi.useRealTimers();
+    }
+  });
+
+  it("AC-R2-05: retains the anchor offset if the block collapses during resize", () => {
+    vi.useFakeTimers();
+    try {
+      const { preview } = resizeFixture();
+      const block = preview.querySelector(".preview-block");
+      if (block === null) throw new Error("Missing anchor block");
+      vi.mocked(preview.getBoundingClientRect).mockReturnValue(rect(610, 440));
+      window.dispatchEvent(new Event("resize"));
+      vi.mocked(block.getBoundingClientRect).mockReturnValue({
+        ...rect(610, 440), top: -45, y: -45, height: 0, bottom: -45,
+      });
+
+      vi.advanceTimersByTime(500);
+
+      expect(preview.scrollTop).toBe(475);
+    } finally {
+      window.dispatchEvent(new Event("pagehide"));
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([-24, 24])("AC-R2-05: corrects unreported %i px drift after a same-width restore", (offset) => {
+    vi.useFakeTimers();
+    try {
+      const { anchor, drift, preview, write } = returningWidthFixture();
+      expect(write).toHaveBeenCalledExactlyOnceWith(388);
+      drift(offset);
+      vi.advanceTimersByTime(99);
+      expect(preview.scrollTop).toBe(388);
+
+      vi.advanceTimersByTime(1);
+
+      expect(write.mock.calls).toEqual([[388], [388 + offset]]);
+      expect(anchor.getBoundingClientRect().top).toBe(-160);
+    } finally {
+      window.dispatchEvent(new Event("pagehide"));
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    { name: "no late drift", restoreShift: -112, endWidth: 490, drift: 0 },
+    { name: "no actual restore", restoreShift: 0, endWidth: 490, drift: 24 },
+    { name: "a different final width", restoreShift: -112, endWidth: 440, drift: 24 },
+  ])("AC-R2-05: makes no final write with $name", ({ restoreShift, endWidth, drift }) => {
+    vi.useFakeTimers();
+    try {
+      const state = returningWidthFixture({ restoreShift, endWidth });
+      state.drift(drift);
+      vi.advanceTimersByTime(100);
+
+      expect(state.write).toHaveBeenCalledExactlyOnceWith(500 + restoreShift);
+    } finally {
+      window.dispatchEvent(new Event("pagehide"));
+      vi.useRealTimers();
+    }
+  });
+
+  it("AC-R2-05: a clamped same-width restore does not arm the final correction", () => {
+    vi.useFakeTimers();
+    try {
+      const { drift, preview, write } = returningWidthFixture({ clampRestore: true });
+      expect(preview.scrollTop).toBe(500);
+      drift(24);
+      vi.advanceTimersByTime(100);
+
+      expect(write).toHaveBeenCalledExactlyOnceWith(388);
+    } finally {
+      window.dispatchEvent(new Event("pagehide"));
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["wheel", (preview: HTMLElement) => preview.dispatchEvent(new WheelEvent("wheel", { deltaY: 24 }))],
+    ["key", (preview: HTMLElement) => preview.dispatchEvent(new KeyboardEvent("keydown", { key: "PageUp" }))],
+    ["root replacement", (preview: HTMLElement) => preview.replaceChildren()],
+    ["a new scroll position", (preview: HTMLElement) => { preview.scrollTop = 450; }],
+    ["a new epoch", () => window.dispatchEvent(new Event("resize"))],
+    ["dispose", () => window.dispatchEvent(new Event("pagehide"))],
+    ["gate expiry", () => vi.advanceTimersByTime(100)],
+  ] as const)("AC-R2-05: cancels a same-width correction after %s", (_, cancel) => {
+    vi.useFakeTimers();
+    try {
+      const { drift, preview, write } = returningWidthFixture();
+      cancel(preview);
+      write.mockClear();
+      drift(24);
+      vi.advanceTimersByTime(100);
+
+      expect(write).not.toHaveBeenCalled();
+    } finally {
+      window.dispatchEvent(new Event("pagehide"));
+      vi.useRealTimers();
+    }
+  });
+
+  it("AC-R2-05: keeps a single same-width correction when the observer writes first", () => {
+    vi.useFakeTimers();
+    let notify: ((height: number) => void) | undefined;
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(private readonly callback: ResizeObserverCallback) {}
+      observe(target: Element): void {
+        notify = (height) => this.callback([
+          { target, borderBoxSize: [{ blockSize: height }] } as unknown as ResizeObserverEntry,
+        ], this as unknown as ResizeObserver);
+      }
+      disconnect(): void {}
+    });
+    try {
+      const { drift, write } = returningWidthFixture();
+      drift(24);
+      notify?.(650);
+      expect(write.mock.calls).toEqual([[388], [412]]);
+
+      drift(30);
+      vi.advanceTimersByTime(100);
+
+      expect(write.mock.calls).toEqual([[388], [412]]);
+    } finally {
+      window.dispatchEvent(new Event("pagehide"));
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["before restore", 500],
+    ["after restore", 500],
+    ["no drift notification", 500],
+    ["scrollend", 500],
+    ["contentvisibilityautostatechange", 500],
+    ["different viewport width", 500],
+    ["zero block height", 500],
+    ["new position followed by scrollend", 450],
+    ["after the resize gate", 388],
+    ["wheel", 388],
+    ["programmatic scroll", 450],
+    ["root replacement", 388],
+    ["dispose", 388],
+  ] as const)("AC-R2-05: handles returning page geometry %s", (phase, expected) => {
+    vi.useFakeTimers();
+    let pageHeight = 600;
+    let notify: (() => void) | undefined;
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(private readonly callback: ResizeObserverCallback) {}
+      observe(target: Element): void {
+        notify = () => this.callback([{ target, borderBoxSize: [{ blockSize: pageHeight }] } as unknown as ResizeObserverEntry],
+          this as unknown as ResizeObserver);
+      }
+      disconnect(): void {}
+    });
+    try {
+      const setup = resizeFixture(490);
+      const { preview } = setup;
+      const page = preview.querySelector<HTMLElement>(".preview-page");
+      const block = page?.querySelector<HTMLElement>(".preview-block");
+      if (!page || !block) throw new Error("Missing preview geometry");
+      vi.mocked(page.getBoundingClientRect).mockImplementation(() =>
+        ({ ...rect(610, 490), height: pageHeight, bottom: pageHeight }));
+      let shift = 0;
+      let blockHeight = 480;
+      const width = (value: number): void => {
+        vi.mocked(preview.getBoundingClientRect).mockReturnValue(rect(610, value));
+      };
+      preview.querySelectorAll<HTMLElement>(".preview-block").forEach((item, index) => {
+        vi.mocked(item.getBoundingClientRect).mockImplementation(() => {
+          const top = 340 + index * 480 + shift - preview.scrollTop;
+          return { ...rect(610, 490), top, y: top, height: blockHeight, bottom: top + blockHeight };
+        });
+      });
+      preview.dispatchEvent(new Event("scrollend"));
+      vi.advanceTimersByTime(50);
+      window.dispatchEvent(new Event("resize"));
+      width(440);
+      shift = -112;
+      vi.advanceTimersByTime(540);
+      expect(preview.scrollTop).toBe(388);
+      expect(block.getBoundingClientRect().top).toBe(-160);
+
+      window.dispatchEvent(new Event("resize"));
+      width(490);
+      if (phase === "before restore") shift = 0;
+      vi.advanceTimersByTime(500);
+      if (phase === "after the resize gate") vi.advanceTimersByTime(100);
+      if (phase === "wheel") preview.dispatchEvent(new WheelEvent("wheel", { deltaY: 62 }));
+      if (phase === "programmatic scroll") preview.scrollTop = 450;
+      if (phase === "new position followed by scrollend") {
+        preview.scrollTop = 450;
+        preview.dispatchEvent(new Event("scrollend"));
+        vi.advanceTimersByTime(40);
+        expect(preview.scrollTop).toBe(450);
+      }
+      if (phase === "root replacement") preview.replaceChildren();
+      if (phase === "dispose") window.dispatchEvent(new Event("pagehide"));
+      if (phase === "different viewport width" || phase === "zero block height") {
+        shift = 0;
+        if (phase === "different viewport width") width(440);
+        else blockHeight = 0;
+        pageHeight = 650;
+        notify?.();
+        expect(preview.scrollTop).toBe(388);
+        width(490);
+        blockHeight = 480;
+      }
+      if (phase === "no drift notification" || phase === "scrollend" || phase === "contentvisibilityautostatechange") {
+        if (phase === "no drift notification") {
+          pageHeight = 606;
+          notify?.();
+        } else {
+          preview.dispatchEvent(new Event(phase));
+        }
+        vi.advanceTimersByTime(50);
+        expect(preview.scrollTop).toBe(388);
+      }
+      shift = 0;
+      pageHeight = 712;
+      notify?.();
+      if (phase === "after restore") {
+        shift = 5;
+        pageHeight = 717;
+        notify?.();
+        shift = 0;
+      }
+      vi.advanceTimersByTime(100);
+      expect(preview.scrollTop).toBe(expected);
+      expect(block.getBoundingClientRect().top).toBe(340 - expected);
+      if (phase === "new position followed by scrollend") {
+        preview.dispatchEvent(new Event("scrollend"));
+        vi.advanceTimersByTime(50);
+        window.dispatchEvent(new Event("resize"));
+        shift = -20;
+        vi.advanceTimersByTime(500);
+        expect(preview.scrollTop).toBe(430);
+      }
+    } finally {
+      window.dispatchEvent(new Event("pagehide"));
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([510, 550, 600, 620, 650])(
+    "AC-R2-05: renews a no-op resize anchor before the next resize at %d ms",
+    (elapsed) => {
+      vi.useFakeTimers();
+      try {
+        const setup = resizeFixture();
+
+        window.dispatchEvent(new Event("resize"));
+        vi.advanceTimersByTime(elapsed);
+        expect(setup.preview.scrollTop).toBe(500);
+
+        window.dispatchEvent(new Event("resize"));
+        setup.moveBlocks(-30);
+        vi.advanceTimersByTime(500);
+
+        expect(setup.preview.scrollTop).toBe(470);
+      } finally {
+        window.dispatchEvent(new Event("pagehide"));
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each([
+    ["wheel", 500, ({ preview }: ResizeFixture) => preview.dispatchEvent(new WheelEvent("wheel"))],
+    ["keyboard", 500, ({ preview }: ResizeFixture) =>
+      preview.dispatchEvent(new KeyboardEvent("keydown", { key: "PageDown" }))],
+    ["document activation", 500, ({ controller }: ResizeFixture) => controller.editorDocumentActivated(0)],
+    ["root replacement", 500, ({ preview }: ResizeFixture) => preview.replaceChildren()],
+    ["scroll position", 560, ({ preview }: ResizeFixture) => { preview.scrollTop = 560; }],
+    ["dispose", 500, () => window.dispatchEvent(new Event("pagehide"))],
+  ] as const)("AC-R2-05: rejects an immediate handoff after %s", (_action, expected, intervene) => {
+    vi.useFakeTimers();
+    try {
+      const setup = resizeFixture();
+      window.dispatchEvent(new Event("resize"));
+      window.dispatchEvent(new Event("resize"));
+      vi.advanceTimersByTime(550);
+      expect(setup.preview.scrollTop).toBe(500);
+      intervene(setup);
+      window.dispatchEvent(new Event("resize"));
+      setup.moveBlocks(-30);
+      vi.advanceTimersByTime(500);
+      expect(setup.preview.scrollTop).toBe(expected);
+    } finally {
+      window.dispatchEvent(new Event("pagehide"));
+      vi.useRealTimers();
+    }
+  });
+
+  it("AC-R2-05: preserves one visible pixel when resize shortens the anchored block", () => {
+    vi.useFakeTimers();
+    try {
+      const { divider, workspace } = fixture();
+      const preview = workspace.querySelector<HTMLElement>("#preview");
+      if (!preview) throw new Error("Missing preview");
+      const block = document.createElement("div");
+      block.className = "preview-block";
+      preview.append(block);
+      let height = 100;
+      vi.spyOn(workspace, "getBoundingClientRect").mockReturnValue(rect(0, 1000));
+      vi.spyOn(preview, "getBoundingClientRect").mockReturnValue(rect(610, 390));
+      vi.spyOn(block, "getBoundingClientRect").mockImplementation(() => ({
+        ...rect(610, 390), top: -60, y: -60, height, bottom: height - 60,
+      }));
+      new ViewController({ divider, preview, workspace });
+      vi.advanceTimersByTime(50);
+      preview.scrollTop = 500;
+      preview.dispatchEvent(new Event("scrollend"));
+      vi.advanceTimersByTime(50);
+
+      window.dispatchEvent(new Event("resize"));
+      height = 35;
+      vi.advanceTimersByTime(500);
+
+      expect(preview.scrollTop).toBe(474);
+    } finally {
+      window.dispatchEvent(new Event("pagehide"));
       vi.useRealTimers();
     }
   });
@@ -737,9 +1398,8 @@ describe("view controller", () => {
     vi.useFakeTimers();
     try {
       const { divider, workspace } = fixture();
-      const editor = document.querySelector<HTMLElement>("#editor");
       const preview = document.querySelector<HTMLElement>("#preview");
-      if (editor === null || preview === null) throw new Error("Missing pane fixture");
+      if (preview === null) throw new Error("Missing pane fixture");
       const doc = document.createElement("div");
       doc.className = "preview-document";
       const sectionAbove = document.createElement("div");
@@ -765,7 +1425,6 @@ describe("view controller", () => {
       preview.append(doc);
 
       let anchorTop = -52;
-      let finishing = false;
       const box = (top: number, height: number): DOMRect => ({
         ...rect(610, 394),
         bottom: top + height,
@@ -774,10 +1433,6 @@ describe("view controller", () => {
         y: top,
       });
       vi.spyOn(workspace, "getBoundingClientRect").mockReturnValue(rect(0, 1_000));
-      vi.spyOn(editor, "getBoundingClientRect").mockImplementation(() => {
-        if (finishing) anchorTop = -22;
-        return rect(220, 394);
-      });
       vi.spyOn(preview, "getBoundingClientRect").mockReturnValue(box(0, 677));
       vi.spyOn(doc, "getBoundingClientRect").mockReturnValue(box(-133_000, 270_000));
       vi.spyOn(sectionAbove, "getBoundingClientRect").mockReturnValue(box(-133_000, 100_000));
@@ -794,9 +1449,11 @@ describe("view controller", () => {
 
       new ViewController({ divider, preview, workspace });
       vi.advanceTimersByTime(50);
-      finishing = true;
+      preview.dispatchEvent(new Event("scrollend"));
+      vi.advanceTimersByTime(50);
 
       window.dispatchEvent(new Event("resize"));
+      anchorTop = -22;
       vi.advanceTimersByTime(500);
 
       expect(skippedBlockRect).not.toHaveBeenCalled();

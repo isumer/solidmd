@@ -14,6 +14,50 @@ async function setNativeFullScreen(fullScreen: boolean): Promise<void> {
   }
 }
 
+function watchRevealWidth(
+  scroller: HTMLElement,
+  changed: (expectedTop?: number) => void,
+): () => void {
+  let width = scroller.clientWidth;
+  if (width === 0 || typeof ResizeObserver === "undefined") return () => undefined;
+  const revealTop = scroller.scrollTop;
+  const { outerWidth, outerHeight } = window;
+  let closeFrames = 0;
+  let closed = false;
+  const close = (): void => {
+    if (closed) return;
+    closed = true;
+    observer.disconnect();
+  };
+  const closeAfterFrame = (): void => {
+    if (closed) return;
+    closeFrames -= 1;
+    if (closeFrames === 0) close();
+    else requestAnimationFrame(closeAfterFrame);
+  };
+  const observer = new ResizeObserver(() => {
+    if (closed) return;
+    if (window.outerWidth !== outerWidth || window.outerHeight !== outerHeight) {
+      close();
+      return;
+    }
+    const nextWidth = scroller.clientWidth;
+    if (nextWidth === width || nextWidth === 0) return;
+    width = nextWidth;
+    if (closeFrames > 0) {
+      close();
+      changed(revealTop);
+      return;
+    }
+    // Allow one more width during the two-frame reveal and its trailing measure.
+    closeFrames = 3;
+    requestAnimationFrame(closeAfterFrame);
+    changed();
+  });
+  observer.observe(scroller);
+  return close;
+}
+
 export const viewsFeature: FeatureRegistration = {
   editorExtensions: [],
   create(context) {
@@ -28,16 +72,23 @@ export const viewsFeature: FeatureRegistration = {
       }
       : {};
     const restoreMeasureKey = {};
+    let pendingUnconditionalRestore: (() => void) | undefined;
     const controller = new ViewController({
-      afterEditorMeasure: (restore) => {
+      afterEditorMeasure: (restore, expectedTop) => {
+        // CodeMirror replaces a pending request with the same key.
+        if (expectedTop !== undefined && pendingUnconditionalRestore === restore) return;
+        pendingUnconditionalRestore = expectedTop === undefined ? restore : undefined;
         const { outerWidth, outerHeight } = window;
         context.editor.requestMeasure({
           key: restoreMeasureKey,
-          read: () => undefined,
+          read: () => {
+            pendingUnconditionalRestore = undefined;
+            return expectedTop === undefined || context.editor.scrollDOM.scrollTop === expectedTop;
+          },
           // CodeMirror adjusts its scroll anchor after the measure write callbacks.
-          write: () => queueMicrotask(() => {
+          write: (positionUnchanged) => queueMicrotask(() => {
             // A native resize can land after the width observer queues this measure.
-            if (window.outerWidth === outerWidth && window.outerHeight === outerHeight) restore();
+            if (positionUnchanged && window.outerWidth === outerWidth && window.outerHeight === outerHeight) restore();
           }),
         });
       },
@@ -52,24 +103,7 @@ export const viewsFeature: FeatureRegistration = {
       preview: context.preview,
       saveEditorScrollBeforeHide: (scrollTop) => context.saveEditorScrollBeforeHide?.(scrollTop),
       skipInitialMeasurement: true,
-      watchEditorWidth: (changed) => {
-        const scroller = context.editor.scrollDOM;
-        const width = scroller.clientWidth;
-        if (width === 0 || typeof ResizeObserver === "undefined") return () => undefined;
-        const { outerWidth, outerHeight } = window;
-        const observer = new ResizeObserver(() => {
-          if (window.outerWidth !== outerWidth || window.outerHeight !== outerHeight) {
-            observer.disconnect();
-            return;
-          }
-          if (scroller.clientWidth === width || scroller.clientWidth === 0) return;
-          // The revealed split can receive its final width after the first measure.
-          observer.disconnect();
-          changed();
-        });
-        observer.observe(scroller);
-        return () => observer.disconnect();
-      },
+      watchEditorWidth: (changed) => watchRevealWidth(context.editor.scrollDOM, changed),
       workspace: context.workspace,
     });
     const focusMode = (): void => {
