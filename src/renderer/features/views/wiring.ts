@@ -37,7 +37,10 @@ export const viewsFeature: FeatureRegistration = {
           // CodeMirror adjusts its scroll anchor after the measure write callbacks.
           write: () => queueMicrotask(() => {
             // A native resize can land after the width observer queues this measure.
-            if (window.outerWidth === outerWidth && window.outerHeight === outerHeight) restore();
+            const allowed = window.outerWidth === outerWidth && window.outerHeight === outerHeight;
+            (globalThis as unknown as { __r201Hook?: (code: number, a: number, b: number, c: number, d: number) => void })
+              .__r201Hook?.(6, Number(allowed), outerWidth, 0, 0);
+            if (allowed) restore();
           }),
         });
       },

@@ -104,6 +104,11 @@ function visiblePreviewBlock(preview: HTMLElement): Element | null {
     .find((block) => block.getBoundingClientRect().bottom > top) ?? null;
 }
 
+function traceR201(code: number, a = 0, b = 0, c = 0, d = 0): void {
+  (globalThis as unknown as { __r201Hook?: (code: number, a: number, b: number, c: number, d: number) => void })
+    .__r201Hook?.(code, a, b, c, d);
+}
+
 export class ViewController {
   private share = savedShare();
   private dragging = false;
@@ -167,6 +172,7 @@ export class ViewController {
     }
     this.captureScroll();
     if (mode === "preview" && previousMode !== "preview") {
+      traceR201(2, this.editorScrollTop, this.restoreGeneration);
       this.options.saveEditorScrollBeforeHide?.(this.editorScrollTop);
     }
     const editorState = this.options.getEditorState?.();
@@ -186,8 +192,11 @@ export class ViewController {
     const generation = ++this.restoreGeneration;
     const revealEditor = previousMode === "preview" && mode !== "preview";
     const restoreAfterMeasure = (): void => {
-      if (generation !== this.restoreGeneration || !this.editorStateMatches(editorState)) return;
+      const matches = generation === this.restoreGeneration && this.editorStateMatches(editorState);
+      traceR201(3, generation, this.restoreGeneration, Number(matches));
+      if (generation !== this.restoreGeneration || !matches) return;
       this.options.afterEditorMeasure?.(() => {
+        traceR201(4, generation, this.restoreGeneration);
         if (generation === this.restoreGeneration) this.restoreEditorScroll(editorState);
       });
     };
@@ -339,6 +348,7 @@ export class ViewController {
       const clamped = this.editorModeStart !== null && editor.clientHeight > 0 &&
         this.editorScrollTop > maxTop + 1 && Math.abs(top - maxTop) <= 1 &&
         this.editorStateMatches(this.editorModeStart.state);
+      traceR201(1, top, maxTop, this.editorScrollTop, Number(clamped));
       if (!clamped) this.editorScrollTop = top;
     }
     if (this.mode !== "editor" && this.options.preview) {
@@ -352,9 +362,10 @@ export class ViewController {
   }
 
   private restoreEditorScroll(editorState: EditorState | undefined): void {
-    if (this.mode !== "preview" && this.options.editorScroll && this.editorStateMatches(editorState)) {
-      this.options.editorScroll.scrollTop = this.editorScrollTop;
-    }
+    const editor = this.options.editorScroll;
+    const matches = this.mode !== "preview" && editor !== undefined && this.editorStateMatches(editorState);
+    traceR201(5, this.restoreGeneration, Number(matches), this.editorScrollTop);
+    if (matches && editor) editor.scrollTop = this.editorScrollTop;
   }
 
   private capturePreviewAnchor(): PreviewAnchor | null {

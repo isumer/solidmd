@@ -201,7 +201,60 @@ test("AC-R2-01: the View menu switches all pane modes", async () => {
 
 test("AC-R2-01: switching modes preserves a real editor-only wheel scroll", async () => {
   const { application, page } = await launchEditor(largeFixturePath);
+  let traceInstalled = false;
   try {
+    await page.evaluate(() => {
+      const scroller = document.querySelector<HTMLElement>('[data-testid="editor"] .cm-scroller');
+      if (!scroller) throw new Error("Missing scroller");
+      const descriptor = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop");
+      if (!descriptor?.get || !descriptor.set) throw new Error("Missing scrollTop descriptor");
+      const get = descriptor.get;
+      const set = descriptor.set;
+      const events: number[][] = [];
+      let dropped = 0;
+      const record = (code: number, a = 0, b = 0, c = 0, d = 0) => {
+        if (events.length < 1000) events.push([performance.now(), code, a, b, c, d]);
+        else dropped += 1;
+      };
+      const global = globalThis as unknown as {
+        __r201Hook?: typeof record;
+        __r201Stop?: () => { events: number[][]; dropped: number };
+      };
+      if (Object.hasOwn(scroller, "scrollTop") || "__r201Hook" in global || "__r201Stop" in global) {
+        throw new Error("Existing scroll descriptor or trace hook");
+      }
+      const onScroll = () => record(8);
+      const onWheel = (event: WheelEvent) => record(9, event.deltaY, Number(event.isTrusted));
+      const cleanup = () => {
+        delete global.__r201Hook;
+        delete global.__r201Stop;
+        delete (scroller as unknown as { scrollTop?: number }).scrollTop;
+        scroller.removeEventListener("scroll", onScroll);
+        scroller.removeEventListener("wheel", onWheel);
+      };
+      try {
+        global.__r201Hook = record;
+        Object.defineProperty(scroller, "scrollTop", {
+        configurable: true,
+        get() { return get.call(this) as number; },
+        set(value: number) {
+          set.call(this, value);
+          record(7, value);
+        },
+      });
+        scroller.addEventListener("scroll", onScroll);
+        scroller.addEventListener("wheel", onWheel);
+        record(10);
+        global.__r201Stop = () => {
+          cleanup();
+          return { events, dropped };
+        };
+      } catch (error) {
+        cleanup();
+        throw error;
+      }
+    });
+    traceInstalled = true;
     const editor = page.getByTestId("editor");
     const scroller = editor.locator(".cm-scroller");
     const scrollTop = () => scroller.evaluate((element) => element.scrollTop);
@@ -214,12 +267,20 @@ test("AC-R2-01: switching modes preserves a real editor-only wheel scroll", asyn
     const before = await scrollTop();
     await page.mouse.wheel(0, -1000);
     await expect.poll(scrollTop).toBeLessThan(before - 500);
-    const after = await scrollTop();
+    const after = await scroller.evaluate((element) => {
+      const top = element.scrollTop;
+      (globalThis as unknown as { __r201Hook?: (code: number, a: number) => void }).__r201Hook?.(11, top);
+      return top;
+    });
     await clickMenuItem(application, "view-preview");
     await expect(editor).toBeHidden();
     await page.keyboard.press(process.platform === "darwin" ? "Meta+1" : "Control+1");
     await expect(editor).toBeVisible();
-    await expect.poll(scrollTop).toBe(after);
+    await expect.poll(() => scroller.evaluate((element) => {
+      const top = element.scrollTop;
+      (globalThis as unknown as { __r201Hook?: (code: number, a: number) => void }).__r201Hook?.(12, top);
+      return top;
+    })).toBe(after);
     await scroller.hover();
     await page.mouse.wheel(0, -700);
     await expect.poll(scrollTop).toBeLessThan(after - 350);
@@ -230,7 +291,15 @@ test("AC-R2-01: switching modes preserves a real editor-only wheel scroll", asyn
     await expect(editor).toBeVisible();
     await expect.poll(scrollTop).toBe(afterNewInput);
   } finally {
-    await closeEditor(application, page);
+    try {
+      if (traceInstalled) {
+        const trace = await page.evaluate(() =>
+          (globalThis as unknown as { __r201Stop?: () => unknown }).__r201Stop?.());
+        console.log("R201_RESTORE_TRACE", JSON.stringify(trace));
+      }
+    } finally {
+      await closeEditor(application, page);
+    }
   }
 });
 
