@@ -33,7 +33,19 @@ const WARMUP_SAMPLES = 5;
 const CONTROLLED_STALL_SAMPLES = 5;
 const CONTROLLED_STALL_MS = 22;
 
+interface PdfFrameSample {
+  keydown: number;
+  dom: number;
+  earlyFrame: [timestamp: number, entry: number] | null;
+  domFrame: [timestamp: number, entry: number];
+  measure: [start: number, end: number][];
+  dropped: number;
+  hooked: 0 | 1;
+  restored: 0 | 1;
+}
+
 interface KeystrokeSample {
+  readonly pdfFrame?: PdfFrameSample;
   readonly domMs: number;
   readonly paintMs: number;
 }
@@ -105,12 +117,59 @@ async function readExportInFlight(
   return { pdfWindow, pdfExists, statusText };
 }
 
-async function installKeystrokePaintProbe(page: Page): Promise<void> {
-  await page.evaluate(() => {
+async function installKeystrokePaintProbe(page: Page, pdfSampleLimit = 0): Promise<void> {
+  await page.evaluate((pdfSampleLimit) => {
     const content = document.querySelector<HTMLElement>("[data-testid=editor] .cm-content");
     if (!content) {
       throw new Error("The editor content is missing");
     }
+    type Measure = (this: unknown, ...args: unknown[]) => unknown;
+    type MeasureSpan = [start: number, end: number];
+    interface ActiveKey {
+      earlyFrame: PdfFrameSample["earlyFrame"];
+      measure: MeasureSpan[];
+      dropped: number;
+    }
+    let active: ActiveKey | null = null;
+    let completed = 0;
+    const measureLimit = 64;
+
+    function installMeasure(): (() => void) | undefined {
+      // Matches CodeMirror 6.43.15 EditorView.findFromDOM for .cm-content.
+      const view = (content as (HTMLElement & {
+        cmTile?: { root?: { view?: { measure?: Measure } } };
+      }) | null)?.cmTile?.root?.view;
+      const original = view?.measure;
+      if (!view || typeof original !== "function") return;
+      const descriptor = Object.getOwnPropertyDescriptor(view, "measure");
+      const wrapped: Measure = function (...args) {
+        const key = active;
+        if (key === null) return Reflect.apply(original, this, args);
+        const start = performance.now();
+        try {
+          return Reflect.apply(original, this, args);
+        } finally {
+          const end = performance.now();
+          if (key.measure.length < measureLimit) key.measure.push([start, end]);
+          else key.dropped++;
+        }
+      };
+      try {
+        Object.defineProperty(view, "measure", descriptor && "value" in descriptor
+          ? { ...descriptor, value: wrapped }
+          : { configurable: true, writable: true, enumerable: descriptor?.enumerable ?? false, value: wrapped });
+      } catch {
+        return;
+      }
+      return () => {
+        if (descriptor) Object.defineProperty(view, "measure", descriptor);
+        else Reflect.deleteProperty(view, "measure");
+      };
+    }
+
+    const restoreMeasure = pdfSampleLimit > 0 ? installMeasure() : undefined;
+    if (restoreMeasure) window.addEventListener("pagehide", restoreMeasure, { once: true });
+
     let targetPrefix = "";
     let startedAt = 0;
     let pendingResult: KeystrokeSample | null = null;
@@ -129,15 +188,45 @@ async function installKeystrokePaintProbe(page: Page): Promise<void> {
       const firstLine = content.querySelector(".cm-line")?.textContent ?? "";
       if (!firstLine.startsWith(targetPrefix)) return;
       targetPrefix = "";
-      const domMs = startedAt > 0 ? performance.now() - startedAt : -1;
-      requestAnimationFrame(() => {
-        const paintMs = startedAt > 0 ? performance.now() - startedAt : -1;
-        finish({ domMs, paintMs });
+      const dom = startedAt > 0 ? performance.now() : -1;
+      const domMs = dom < 0 ? -1 : dom - startedAt;
+      requestAnimationFrame((timestamp) => {
+        const entry = startedAt > 0 ? performance.now() : -1;
+        const paintMs = entry < 0 ? -1 : entry - startedAt;
+        const key = active;
+        active = null;
+        if (pdfSampleLimit === 0) {
+          finish({ domMs, paintMs });
+          return;
+        }
+        completed++;
+        const shouldRestore = completed === pdfSampleLimit && restoreMeasure !== undefined;
+        if (shouldRestore) {
+          restoreMeasure();
+          window.removeEventListener("pagehide", restoreMeasure);
+        }
+        finish({ domMs, paintMs, pdfFrame: {
+          keydown: startedAt,
+          dom,
+          earlyFrame: key?.earlyFrame ?? null,
+          domFrame: [timestamp, entry],
+          measure: key?.measure ?? [],
+          dropped: key?.dropped ?? 0,
+          hooked: restoreMeasure ? 1 : 0,
+          restored: shouldRestore ? 1 : 0,
+        } });
       });
     };
     document.addEventListener("keydown", (event) => {
       if (targetPrefix !== "" && event.key.length === 1 && startedAt === 0) {
         startedAt = performance.now();
+        if (completed < pdfSampleLimit) {
+          const key: ActiveKey = { earlyFrame: null, measure: [], dropped: 0 };
+          active = key;
+          requestAnimationFrame((timestamp) => {
+            key.earlyFrame = [timestamp, performance.now()];
+          });
+        }
       }
     }, true);
     new MutationObserver(check).observe(content, {
@@ -174,7 +263,11 @@ async function installKeystrokePaintProbe(page: Page): Promise<void> {
         });
       },
     };
-  });
+  }, pdfSampleLimit);
+}
+
+function reportPdfFrame(sample: KeystrokeSample): void {
+  if (sample.pdfFrame) console.log("AC-R6-05 PDF_FRAME " + JSON.stringify(sample.pdfFrame));
 }
 
 async function measureKeystroke(
@@ -330,7 +423,7 @@ pdfTimingTest("a 500 KB PDF export keeps keystroke-to-paint latency below one fr
     });
     console.log("AC-R6-05 preview:", { previewPollMs, readyToReadMs });
     await installPdfWindowObserver(application);
-    await installKeystrokePaintProbe(page);
+    await installKeystrokePaintProbe(page, WARMUP_SAMPLES + KEYSTROKE_SAMPLES);
     await stubSaveDialog(application, exportPath);
     await clickMenuItem(application, "file-export-pdf");
     exportRequested = true;
@@ -361,7 +454,7 @@ pdfTimingTest("a 500 KB PDF export keeps keystroke-to-paint latency below one fr
     for (let index = 0; index < WARMUP_SAMPLES; index += 1) {
       const ch = String(index);
       typedPrefix += ch;
-      await measureKeystroke(page, typedPrefix, ch);
+      reportPdfFrame(await measureKeystroke(page, typedPrefix, ch));
     }
 
     const paintSamples: number[] = [];
@@ -370,6 +463,7 @@ pdfTimingTest("a 500 KB PDF export keeps keystroke-to-paint latency below one fr
       const ch = String(index % 10);
       typedPrefix += ch;
       const sample = await measureKeystroke(page, typedPrefix, ch);
+      reportPdfFrame(sample);
       expect(sample.domMs).toBeGreaterThanOrEqual(0);
       expect(sample.paintMs).toBeGreaterThan(0);
       domSamples.push(sample.domMs);
