@@ -15,6 +15,29 @@ export async function runPdfExportSteps(...steps: Array<() => Promise<void>>): P
   if (failure) throw failure.error;
 }
 
+export interface PdfExportCloseConditions {
+  readonly errorCountBeforeLatencyCheck: number;
+  readonly latencySoftFailure: boolean;
+  readonly errorCount: number;
+  readonly exportRequested: boolean;
+  readonly pdfWindowClosed: boolean;
+}
+
+// Keep the bounded normal shutdown when a latency soft failure is the sole
+// error and the PDF and window closure are proven; otherwise stop first.
+export function mayClosePdfNormally({
+  errorCountBeforeLatencyCheck,
+  latencySoftFailure,
+  errorCount,
+  exportRequested,
+  pdfWindowClosed,
+}: PdfExportCloseConditions): boolean {
+  const noErrors = errorCount === 0;
+  const onlySoftLatencyFailure =
+    latencySoftFailure && errorCountBeforeLatencyCheck === 0 && errorCount === 1;
+  return (noErrors || onlySoftLatencyFailure) && (!exportRequested || pdfWindowClosed);
+}
+
 export async function finishPdfExport(
   mayCloseNormally: boolean,
   closeNormally: () => Promise<void>,
