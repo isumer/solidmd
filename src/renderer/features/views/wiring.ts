@@ -5,7 +5,7 @@ import {
   onFullScreenChange,
   setFullScreen,
 } from "../../platform/api";
-import { ViewController } from "./viewController";
+import { traceWheelRestore, ViewController } from "./viewController";
 
 async function setNativeFullScreen(fullScreen: boolean): Promise<void> {
   const result = await setFullScreen({ fullScreen });
@@ -35,10 +35,15 @@ export const viewsFeature: FeatureRegistration = {
           key: restoreMeasureKey,
           read: () => undefined,
           // CodeMirror adjusts its scroll anchor after the measure write callbacks.
-          write: () => queueMicrotask(() => {
-            // A native resize can land after the width observer queues this measure.
-            if (window.outerWidth === outerWidth && window.outerHeight === outerHeight) restore();
-          }),
+          write: () => {
+            traceWheelRestore(12);
+            queueMicrotask(() => {
+              // A native resize can land after the width observer queues this measure.
+              const sameSize = window.outerWidth === outerWidth && window.outerHeight === outerHeight;
+              traceWheelRestore(13, Number(sameSize));
+              if (sameSize) restore();
+            });
+          },
         });
       },
       divider,
@@ -71,6 +76,28 @@ export const viewsFeature: FeatureRegistration = {
         return () => observer.disconnect();
       },
       workspace: context.workspace,
+    });
+    const editor = context.editor;
+    editor.scrollDOM.addEventListener("r201-snapshot", (event) => {
+      const reply = (event as CustomEvent<(read: () => number[]) => void>).detail;
+      reply(() => {
+        const top = editor.scrollDOM.scrollTop;
+        const bounds = editor.scrollDOM.getBoundingClientRect();
+        const viewportTop = bounds.top + editor.scrollDOM.clientTop;
+        const viewportBottom = viewportTop + editor.scrollDOM.clientHeight;
+        let geometric = 0;
+        for (const line of editor.contentDOM.querySelectorAll(".cm-line")) {
+          const rect = line.getBoundingClientRect();
+          if (viewportBottom <= viewportTop || rect.height <= 0 ||
+            rect.bottom <= viewportTop || rect.top >= viewportBottom) continue;
+          geometric = editor.state.doc.lineAt(editor.posAtDOM(line, 0)).number;
+          break;
+        }
+        const model = editor.state.doc.lineAt(
+          editor.lineBlockAtHeight(viewportTop - editor.documentTop).from,
+        ).number;
+        return [top, geometric, model];
+      });
     });
     const focusMode = (): void => {
       void controller.toggleFocusMode().catch((error: unknown) => {

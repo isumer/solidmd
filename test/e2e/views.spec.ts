@@ -133,38 +133,164 @@ test("AC-R2-01: the View menu switches all pane modes", async () => {
   }
 });
 
+function installWheelOrderTrace(element: Element): void {
+  const scope = globalThis as {
+    __r201Hook?: (code: number, ...values: number[]) => void;
+    __r201Write?: (target: Element, source: number, top: number) => void;
+    __r201Stop?: () => { samples: number[][]; dropped: number };
+  };
+  let writer = 0;
+  const samples: number[][] = [];
+  let dropped = 0;
+  const record = (code: number, ...values: number[]): void => {
+    if (samples.length < 1_000) samples.push([performance.now(), code, ...values]);
+    else dropped += 1;
+  };
+  const own = Object.getOwnPropertyDescriptor(element, "scrollTop");
+  const descriptor = own ?? Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop");
+  const get = descriptor?.get as ((this: Element) => number) | undefined;
+  const set = descriptor?.set;
+  if (descriptor === undefined || get === undefined || set === undefined) {
+    throw new Error("Missing scrollTop accessor");
+  }
+  Object.defineProperty(element, "scrollTop", {
+    configurable: true,
+    enumerable: descriptor.enumerable ?? false,
+    get() {
+      const top = get.call(element);
+      record(21, top);
+      return top;
+    },
+    set(top: number) {
+      const source = writer;
+      writer = 0;
+      set.call(element, top);
+      record(20, top, source);
+    },
+  });
+  const scroll = (): void => record(22, get.call(element));
+  const wheel = (event: Event): void => {
+    const input = event as WheelEvent;
+    record(23, input.deltaY, Number(input.isTrusted));
+  };
+  element.addEventListener("scroll", scroll, { capture: true });
+  element.addEventListener("wheel", wheel, { capture: true });
+  scope.__r201Hook = record;
+  scope.__r201Write = (target, source, top) => {
+    if (target !== element) {
+      target.scrollTop = top;
+      return;
+    }
+    writer = source;
+    try {
+      target.scrollTop = top;
+    } finally {
+      writer = 0;
+    }
+  };
+  scope.__r201Stop = () => {
+    element.removeEventListener("scroll", scroll, { capture: true });
+    element.removeEventListener("wheel", wheel, { capture: true });
+    if (own === undefined) Reflect.deleteProperty(element, "scrollTop");
+    else Object.defineProperty(element, "scrollTop", own);
+    delete scope.__r201Hook;
+    delete scope.__r201Write;
+    delete scope.__r201Stop;
+    return { samples, dropped };
+  };
+}
+
+async function observeWheelPosition(element: Element, stage: number): Promise<void> {
+  const record = (globalThis as { __r201Hook?: (code: number, ...values: number[]) => void })
+    .__r201Hook;
+  let previous: number[] | undefined;
+  const snapshot = (): void => {
+    let read: (() => number[]) | undefined;
+    element.dispatchEvent(new CustomEvent("r201-snapshot", {
+      detail: (provider: () => number[]) => { read = provider; },
+    }));
+    if (read === undefined) throw new Error("Wheel snapshot unavailable");
+    const sample = read();
+    if (previous === undefined || sample.some((value, index) => value !== previous?.[index])) {
+      record?.(25, stage, ...sample);
+      previous = sample;
+    }
+  };
+  let observationFailed = false;
+  const onScroll = (): void => {
+    try {
+      snapshot();
+    } catch {
+      observationFailed = true;
+    }
+  };
+  snapshot();
+  element.addEventListener("scroll", onScroll);
+  try {
+    await new Promise<void>((resolve) => { window.setTimeout(resolve, 120); });
+    snapshot();
+    if (observationFailed) throw new Error("Wheel scroll snapshot unavailable");
+  } finally {
+    element.removeEventListener("scroll", onScroll);
+  }
+}
+
 test("AC-R2-01: switching modes preserves a real editor-only wheel scroll", async () => {
   const { application, page } = await launchEditor(largeFixturePath);
+  const scroller = page.getByTestId("editor").locator(".cm-scroller");
+  let terminalPoll = 0;
   try {
     const editor = page.getByTestId("editor");
-    const scroller = editor.locator(".cm-scroller");
-    const scrollTop = () => scroller.evaluate((element) => element.scrollTop);
+    await scroller.evaluate(installWheelOrderTrace);
+    const scrollTop = (stage: number) => scroller.evaluate((element, step) => {
+      const top = element.scrollTop;
+      (globalThis as { __r201Hook?: (code: number, ...values: number[]) => void })
+        .__r201Hook?.(24, step, top);
+      return top;
+    }, stage);
     await editor.locator(".cm-content").click();
     await page.keyboard.press(DOCUMENT_END);
     await expect(editor.locator(".cm-activeLine")).toBeInViewport();
     await clickMenuItem(application, "view-editor");
     await expect(page.getByTestId("preview")).toBeHidden();
     await scroller.hover();
-    const before = await scrollTop();
+    const before = await scrollTop(1);
     await page.mouse.wheel(0, -1000);
-    await expect.poll(scrollTop).toBeLessThan(before - 500);
-    const after = await scrollTop();
+    await expect.poll(() => scrollTop(2)).toBeLessThan(before - 500);
+    const after = await scrollTop(3);
     await clickMenuItem(application, "view-preview");
     await expect(editor).toBeHidden();
     await page.keyboard.press(process.platform === "darwin" ? "Meta+1" : "Control+1");
     await expect(editor).toBeVisible();
-    await expect.poll(scrollTop).toBe(after);
+    terminalPoll = 4;
+    await expect.poll(() => scrollTop(4)).toBe(after);
+    terminalPoll = 0;
     await scroller.hover();
     await page.mouse.wheel(0, -700);
-    await expect.poll(scrollTop).toBeLessThan(after - 350);
-    const afterNewInput = await scrollTop();
+    await expect.poll(() => scrollTop(5)).toBeLessThan(after - 350);
+    const afterNewInput = await scrollTop(6);
     await clickMenuItem(application, "view-preview");
     await expect(editor).toBeHidden();
     await clickMenuItem(application, "view-split");
     await expect(editor).toBeVisible();
-    await expect.poll(scrollTop).toBe(afterNewInput);
+    terminalPoll = 7;
+    await expect.poll(() => scrollTop(7)).toBe(afterNewInput);
   } finally {
-    await closeEditor(application, page);
+    try {
+      if (terminalPoll !== 0) {
+        // Preserve the original assertion when the renderer can no longer be sampled.
+        await scroller.evaluate(observeWheelPosition, terminalPoll, { timeout: 500 }).catch(() => {
+          console.log("R201_RESTORE_TRACE_ERROR", 1);
+        });
+      }
+      const trace = await page.evaluate(() => (globalThis as {
+        __r201Stop?: () => { samples: number[][]; dropped: number };
+      }).__r201Stop?.()).catch(() => undefined);
+      if (trace === undefined) console.log("R201_RESTORE_TRACE_ERROR", 2);
+      else console.log("R201_RESTORE_TRACE", JSON.stringify(trace));
+    } finally {
+      await closeEditor(application, page);
+    }
   }
 });
 
