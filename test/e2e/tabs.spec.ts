@@ -334,7 +334,13 @@ test("only the dirty tab is marked, and saving or undoing clears it", {
     await tab(page, "alpha.md").click();
     const editor = page.getByTestId("editor").locator(".cm-content");
     await page.keyboard.press(DOCUMENT_END);
-    await page.keyboard.type("DIRTY-A");
+    await page.keyboard.press("ArrowLeft");
+    const finalLine = editor.locator(".cm-line").filter({ hasText: "alpha bullet item five" });
+    const savedFinalLine = "- alpha bullet item five";
+    await expect(finalLine).toBeInViewport();
+    await expect(finalLine).toHaveText(savedFinalLine);
+    await page.keyboard.insertText("DIRTY-A");
+    await expect(finalLine).toHaveText(`${savedFinalLine}DIRTY-A`);
 
     await expect(dirtyMarker(page, "alpha.md")).toBeVisible();
     await expect(dirtyMarker(page, "beta.md")).toBeHidden();
@@ -342,12 +348,16 @@ test("only the dirty tab is marked, and saving or undoing clears it", {
     // Undo returns to the saved text and clears the marker; redo sets it again.
     await page.keyboard.press(`${PRIMARY_MODIFIER}+z`);
     await expect(dirtyMarker(page, "alpha.md")).toBeHidden();
+    await expect(finalLine).toHaveText(savedFinalLine);
+    await expect(finalLine).not.toHaveText(`${savedFinalLine}DIRTY-`);
     await page.keyboard.press(`${PRIMARY_MODIFIER}+Shift+z`);
     await expect(dirtyMarker(page, "alpha.md")).toBeVisible();
+    await expect(finalLine).toHaveText(`${savedFinalLine}DIRTY-A`);
 
     await page.keyboard.press(`${PRIMARY_MODIFIER}+s`);
     await expect(dirtyMarker(page, "alpha.md")).toBeHidden();
     await expect.poll(() => fs.readFile(alpha, "utf8")).toContain("DIRTY-A");
+    await expect.poll(() => fs.readFile(alpha, "utf8")).toContain(`${savedFinalLine}DIRTY-A`);
   } finally {
     await closeEditor(application, page);
     await fs.rm(directory, { recursive: true, force: true });
