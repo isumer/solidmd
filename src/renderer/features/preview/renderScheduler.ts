@@ -9,29 +9,32 @@ export type TimerRequest = (callback: () => void, milliseconds: number) => numbe
 export type TimerCancel = (handle: number) => void;
 
 export interface RenderSchedulerOptions {
+  dispatchImmediately?: boolean;
   now?: TimeSource;
   maximumWaitMilliseconds?: number;
   requestFrame?: FrameRequest;
   cancelFrame?: FrameCancel;
   setTimer?: TimerRequest;
   clearTimer?: TimerCancel;
-  onApplied?: (latencyMilliseconds: number) => void;
+  onApplied?: (latencyMilliseconds: number, requestId: number) => void;
 }
 
 interface ResolvedOptions {
+  dispatchImmediately: boolean;
   now: TimeSource;
   maximumWaitMilliseconds: number;
   requestFrame: FrameRequest;
   cancelFrame: FrameCancel;
   setTimer: TimerRequest;
   clearTimer: TimerCancel;
-  onApplied: ((latencyMilliseconds: number) => void) | undefined;
+  onApplied: ((latencyMilliseconds: number, requestId: number) => void) | undefined;
 }
 
 function resolve(options: RenderSchedulerOptions): ResolvedOptions {
   return {
+    dispatchImmediately: options.dispatchImmediately ?? false,
     now: options.now ?? (() => performance.now()),
-    maximumWaitMilliseconds: options.maximumWaitMilliseconds ?? 100,
+    maximumWaitMilliseconds: options.maximumWaitMilliseconds ?? 16,
     requestFrame: options.requestFrame ??
       ((callback) => requestAnimationFrame(callback)),
     cancelFrame: options.cancelFrame ?? ((handle) => cancelAnimationFrame(handle)),
@@ -49,6 +52,7 @@ export class RenderScheduler {
   private frame: number | undefined;
   private timer: number | undefined;
   private pendingSince: number | undefined;
+  private activeRequestId: number | undefined;
   private readonly dispatchedAt = new Map<number, number>();
   private nextRequestId = 1;
   private newestAppliedId = 0;
@@ -62,8 +66,17 @@ export class RenderScheduler {
 
   schedule(): void {
     const currentTime = this.options.now();
-    this.pendingSince ??= currentTime;
+    if (this.pendingSince === undefined) {
+      this.pendingSince = currentTime;
+    }
     if (this.frame !== undefined || this.timer !== undefined) {
+      return;
+    }
+    if (this.options.dispatchImmediately && this.activeRequestId !== undefined) {
+      return;
+    }
+    if (this.options.dispatchImmediately) {
+      this.dispatch();
       return;
     }
     this.frame = this.options.requestFrame(() => this.dispatch());
@@ -80,16 +93,33 @@ export class RenderScheduler {
     const startedAt = this.dispatchedAt.get(id);
     this.dispatchedAt.delete(id);
     apply(result);
+    this.finishRequest(id);
     if (startedAt !== undefined) {
-      this.options.onApplied?.(this.options.now() - startedAt);
+      this.options.onApplied?.(this.options.now() - startedAt, id);
     }
     return true;
+  }
+
+  discardResult(id: number): void {
+    this.dispatchedAt.delete(id);
+    this.finishRequest(id);
   }
 
   dispose(): void {
     this.cancelScheduled();
     this.pendingSince = undefined;
+    this.activeRequestId = undefined;
     this.dispatchedAt.clear();
+  }
+
+  private schedulePending(): void {
+    this.dispatch();
+  }
+
+  private finishRequest(id: number): void {
+    if (id !== this.activeRequestId) return;
+    this.activeRequestId = undefined;
+    if (this.pendingSince !== undefined) this.schedulePending();
   }
 
   private cancelScheduled(): void {
@@ -113,6 +143,9 @@ export class RenderScheduler {
     this.cancelScheduled();
     const id = this.nextRequestId;
     this.nextRequestId += 1;
+    if (this.options.dispatchImmediately) {
+      this.activeRequestId = id;
+    }
     this.dispatchedAt.set(id, startedAt);
     this.requestRender({ id });
   }

@@ -116,6 +116,21 @@ export function buildAcceptanceReport(
   };
 }
 
+export async function readAcceptanceTests(repositoryRoot) {
+  const e2eTests = await readJUnitFile(
+    path.join(repositoryRoot, "reports", "e2e-junit.xml"),
+  );
+  const performanceTests = await readJUnitFile(
+    path.join(repositoryRoot, "reports", "perf-e2e-junit.xml"),
+  );
+  const unitTests = await readJUnitFile(
+    path.join(repositoryRoot, "reports", "unit-junit.xml"),
+  );
+  const e2eNames = new Set(e2eTests.map((test) => test.name));
+  const splitPerfTests = performanceTests.filter((test) => !e2eNames.has(test.name));
+  return [...e2eTests, ...splitPerfTests, ...unitTests];
+}
+
 async function readJUnitFile(filePath) {
   try {
     return parseJUnit(await readFile(filePath, "utf8"), path.basename(filePath));
@@ -125,16 +140,6 @@ async function readJUnitFile(filePath) {
     }
     throw error;
   }
-}
-
-function deduplicateTests(tests) {
-  const seen = new Set();
-  return tests.filter((test) => {
-    const key = JSON.stringify([test.name, test.ids, test.passed]);
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
 }
 
 export async function runAcceptanceCheck(repositoryRoot = process.cwd()) {
@@ -147,14 +152,7 @@ export async function runAcceptanceCheck(repositoryRoot = process.cwd()) {
     content: await readFile(path.join(acceptanceDirectory, name), "utf8"),
   })));
   const criteria = parseCriterionFiles(criterionFiles);
-  const junitPaths = [
-    path.join(repositoryRoot, "reports", "e2e-junit.xml"),
-    path.join(repositoryRoot, "reports", "perf-e2e-junit.xml"),
-    path.join(repositoryRoot, "reports", "unit-junit.xml"),
-  ];
-  const tests = deduplicateTests(
-    (await Promise.all(junitPaths.map(readJUnitFile))).flat(),
-  );
+  const tests = await readAcceptanceTests(repositoryRoot);
   const report = buildAcceptanceReport(criteria, tests, process.platform);
 
   console.log(report.markdown);

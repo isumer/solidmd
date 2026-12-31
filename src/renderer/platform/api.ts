@@ -31,13 +31,22 @@ import type {
   SettingsWriteResponse,
 } from "../../shared/ipc/settings";
 import type {
+  FullScreenChangedMessage,
+  SetFullScreenRequest,
+} from "../../shared/ipc/window";
+import type {
   ChooseWorkspaceRootResponse,
   ListWorkspaceChildrenResponse,
   OpenWorkspaceFileResponse,
   WorkspacePathRequest,
 } from "../../shared/ipc/workspace";
+import type { ExportDocumentRequest } from "../../shared/ipc/export";
 
 const api = window.api;
+
+export function exportDocument(request: ExportDocumentRequest): Promise<Result<void>> {
+  return api.exportDocument(request);
+}
 
 export function openFile(): Promise<Result<DocumentReference | null>> {
   return api.openFile();
@@ -129,6 +138,26 @@ export function contributeMenu(
   request: MenuContribution,
 ): Promise<Result<void>> {
   return api.contributeMenu(request);
+}
+
+export function toggleFullScreen(): Promise<Result<void>> {
+  return api.toggleFullScreen();
+}
+
+export function hasWindowFullScreenApi(): boolean {
+  const bridge = (window as { api?: Partial<Window["api"]> }).api;
+  return typeof bridge?.setFullScreen === "function" &&
+    typeof bridge.onFullScreenChange === "function";
+}
+
+export function setFullScreen(request: SetFullScreenRequest): Promise<Result<void>> {
+  return window.api.setFullScreen(request);
+}
+
+export function onFullScreenChange(
+  listener: (message: FullScreenChangedMessage) => void,
+): () => void {
+  return window.api.onFullScreenChange(listener);
 }
 
 export function onOpenRequest(

@@ -62,7 +62,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function controller(current: () => DocumentRecord | null) {
+async function controller(current: () => DocumentRecord | null, start = true) {
   const { RenderController } = await import("../../src/renderer/tabs/renderController");
   const preview = document.createElement("div");
   document.body.replaceChildren(preview);
@@ -76,10 +76,42 @@ async function controller(current: () => DocumentRecord | null) {
     showStatus: vi.fn(),
     workerUrl: new URL("https://example.test/worker.js"),
   });
+  if (start) {
+    instance.start();
+  }
   return { instance, preview, showError };
 }
 
 describe("render controller", () => {
+  it("AC-PERF-03: constructs the editor before starting the render worker", async () => {
+    const { instance } = await controller(() => null, false);
+
+    expect(workers).toHaveLength(0);
+
+    instance.start();
+    expect(workers).toHaveLength(1);
+  });
+
+  it("AC-PERF-03: queues attach and change messages before start and flushes them in order", async () => {
+    const { instance } = await controller(() => null, false);
+
+    instance.attachVersion({ docId: "early", epoch: 1, version: 0 }, "opened text");
+    instance.change({
+      op: "change", docId: "early", epoch: 1, fromVersion: 0, toVersion: 1, changes: [],
+    });
+
+    expect(workers).toHaveLength(0);
+
+    instance.start();
+    instance.start();
+
+    expect(workers).toHaveLength(1);
+    expect(workers[0]?.messages.slice(0, 2)).toEqual([
+      { op: "attach", docId: "early", epoch: 1, version: 0, text: "opened text" },
+      { op: "change", docId: "early", epoch: 1, fromVersion: 0, toVersion: 1, changes: [] },
+    ]);
+  });
+
   it("AC-PERF-11: attach reuses the text the caller supplies", async () => {
     const document = item();
     const { instance } = await controller(() => document);
@@ -149,6 +181,65 @@ describe("render controller", () => {
     expect(showError).toHaveBeenCalledWith("restarted");
     // The new worker knows no cached preview, so the old blocks must go.
     expect(preview.childElementCount).toBe(0);
+  });
+
+  it("AC-R1-12: a restart releases an in-flight render request", async () => {
+    const document = item();
+    const { instance } = await controller(() => document);
+
+    instance.start();
+    expect(workers[0]?.messages).toContainEqual({
+      op: "render", id: 1, docId: "doc", epoch: 1, version: 1,
+    });
+    await vi.advanceTimersByTimeAsync(1_500);
+
+    expect(workers[1]?.messages).toContainEqual({
+      op: "render", id: 2, docId: "doc", epoch: 1, version: 1,
+    });
+  });
+
+  it("AC-PERF-02: schedule, dispatch, and response fire the render phase marks", async () => {
+    const document = item();
+    const { instance } = await controller(() => document);
+    for (const mark of ["preview-scheduled", "preview-dispatch", "preview-response"]) {
+      performance.clearMarks(mark);
+    }
+
+    instance.start();
+    // Fake timers swap in a no-op performance object, so assert the marks
+    // with the real performance restored.
+    vi.useRealTimers();
+    try {
+      instance.schedule();
+      workers[0]?.onmessage?.({
+        data: { op: "resync", id: 1, docId: "doc", epoch: 1, version: 1 },
+      } as MessageEvent<RenderResponse>);
+      expect(performance.getEntriesByName("preview-scheduled", "mark").length)
+        .toBeGreaterThan(0);
+      expect(performance.getEntriesByName("preview-dispatch", "mark").length)
+        .toBeGreaterThan(0);
+      expect(performance.getEntriesByName("preview-response", "mark").length)
+        .toBeGreaterThan(0);
+    } finally {
+      vi.useFakeTimers();
+    }
+  });
+
+  it("AC-PERF-03: an empty startup render does not block the opened document", async () => {
+    let document: DocumentRecord | null = null;
+    const { instance } = await controller(() => document);
+
+    instance.start();
+    document = item();
+    instance.schedule();
+
+    expect(workers[0]?.messages).toContainEqual({
+      op: "render",
+      id: 2,
+      docId: "doc",
+      epoch: 1,
+      version: 1,
+    });
   });
 
   it("AC-R1-07: an epoch resync attaches only the current document", async () => {
@@ -228,12 +319,13 @@ describe("render controller", () => {
   });
 
   it("AC-R1-12: a ping transport failure restarts the worker", async () => {
-    const { instance } = await controller(() => null);
+    const { instance } = await controller(() => null, false);
+    instance.start();
     const first = workers[0];
+    first?.onmessage?.({ data: { op: "pong", id: 1 } } as MessageEvent<RenderResponse>);
     if (first) first.throwOnPost = true;
 
-    instance.start();
-    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(250);
     workers[1]?.onmessage?.({ data: {
       id: 1,
       docId: "document-none",
@@ -245,5 +337,39 @@ describe("render controller", () => {
 
     expect(first?.terminate).toHaveBeenCalledOnce();
     expect(workers).toHaveLength(2);
+  });
+
+  it("AC-SEC-16: forwards fragment asset rewriting when configured", async () => {
+    const { RenderController } = await import("../../src/renderer/tabs/renderController");
+    const documentRecord = item();
+    const preview = document.createElement("div");
+    document.body.replaceChildren(preview);
+    const rewriteFragment = vi.fn((fragment: DocumentFragment) => {
+      fragment.querySelector("img")?.setAttribute("src", "doc-asset://1/grant/pic.png");
+    });
+    const instance = new RenderController({
+      current: () => documentRecord,
+      preview,
+      restartMessage: "restarted",
+      rewriteHtml: (html) => html,
+      rewriteFragment,
+      showError: vi.fn(),
+      showStatus: vi.fn(),
+      workerUrl: new URL("https://example.test/worker.js"),
+    });
+    instance.start();
+    workers[0]?.onmessage?.({ data: {
+      id: 1,
+      docId: "doc",
+      epoch: 1,
+      version: 1,
+      ok: true,
+      mode: "replace",
+      blocks: [{ id: "block", startLine: 0, endLine: 1, html: '<p><img src="pic.png"></p>' }],
+      complete: true,
+    } } as unknown as MessageEvent<RenderResponse>);
+
+    expect(rewriteFragment).toHaveBeenCalledOnce();
+    expect(preview.querySelector("img")?.getAttribute("src")).toBe("doc-asset://1/grant/pic.png");
   });
 });

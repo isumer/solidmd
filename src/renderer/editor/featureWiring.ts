@@ -18,13 +18,14 @@ export interface FeatureContext {
   hasDocument(documentId: string): boolean;
   isActive(document: DocumentRecord): boolean;
   openDocument(reference: DocumentReference): Promise<void>;
+  saveEditorScrollBeforeHide?(scrollTop: number): void;
   showStatus(message?: string): void;
 }
 
 export interface FeatureHooks {
   readonly commands?: Readonly<Record<string, () => void>>;
   start?(): void;
-  documentActivated?(document: DocumentRecord): void;
+  documentActivated?(document: DocumentRecord, scrollTop?: number): void;
   documentCreated?(document: DocumentRecord, source: string): void;
   documentRemoved?(documentId: string): void;
   documentStateChanged?(documentId: string | null, state: EditorState): void;
@@ -38,7 +39,7 @@ export interface FeatureRegistration {
 
 export interface InstalledFeatures {
   start(): void;
-  documentActivated(document: DocumentRecord): void;
+  documentActivated(document: DocumentRecord, scrollTop?: number): void;
   documentCreated(document: DocumentRecord, source: string): void;
   documentRemoved(documentId: string): void;
   documentStateChanged(documentId: string | null, state: EditorState): void;

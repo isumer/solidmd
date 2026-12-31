@@ -1,3 +1,5 @@
+import { EventEmitter } from "node:events";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -7,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const electron = vi.hoisted(() => {
   const ipcHandlers = new Map<string, (...args: unknown[]) => Promise<unknown>>();
   const appHandlers = new Map<string, (...args: unknown[]) => unknown>();
+  const appListeners = new Map<string, Array<(...args: unknown[]) => unknown>>();
   const protocolHandlers = new Map<string, (request: { url: string }) => Promise<Response>>();
   let resolveReady: (() => void) | undefined;
   let menuTemplate: unknown[] = [];
@@ -142,6 +145,7 @@ const electron = vi.hoisted(() => {
     });
     webContents = {
       mainFrame: this.mainFrame,
+      isDestroyed: () => this.destroyed,
       on: vi.fn((event: string, handler: (...args: any[]) => unknown) => {
         this.webHandlers.set(event, handler);
       }),
@@ -183,7 +187,11 @@ const electron = vi.hoisted(() => {
     whenReady: vi.fn(() => new Promise<void>((resolve) => { resolveReady = resolve; })),
     on: vi.fn((event: string, handler: (...args: unknown[]) => unknown) => {
       appHandlers.set(event, handler);
+      const listeners = appListeners.get(event) ?? [];
+      listeners.push(handler);
+      appListeners.set(event, listeners);
     }),
+    exit: vi.fn(),
     quit: vi.fn(),
   };
   const ipcMain = {
@@ -191,7 +199,7 @@ const electron = vi.hoisted(() => {
       ipcHandlers.set(channel, handler);
     }),
   };
-  const net = { fetch: vi.fn(async () => new Response(null, { status: 404 })) };
+  const net = { fetch: vi.fn(async (_url: string) => new Response(null, { status: 404 })) };
   const protocol = {
     handle: vi.fn((scheme: string, handler: (request: { url: string }) => Promise<Response>) => {
       protocolHandlers.set(scheme, handler);
@@ -229,12 +237,18 @@ const electron = vi.hoisted(() => {
     get menuTemplate() {
       return menuTemplate;
     },
+    emitApp(event: string, ...args: unknown[]) {
+      for (const listener of appListeners.get(event) ?? []) {
+        listener(...args);
+      }
+    },
     resolveReady() {
       resolveReady?.();
     },
     reset() {
       ipcHandlers.clear();
       appHandlers.clear();
+      appListeners.clear();
       protocolHandlers.clear();
       app.isPackaged = false;
       resolveReady = undefined;
@@ -251,6 +265,9 @@ const electron = vi.hoisted(() => {
 
 const fileSystem = vi.hoisted(() => {
   const handle = {
+    write: vi.fn(async (_chunk: Uint8Array, _offset: number, length: number) => ({
+      bytesWritten: length,
+    })),
     writeFile: vi.fn(async () => undefined),
     sync: vi.fn(async () => undefined),
     close: vi.fn(async () => undefined),
@@ -264,10 +281,17 @@ const fileSystem = vi.hoisted(() => {
     readFile: vi.fn(),
     realpath: vi.fn(),
     rename: vi.fn(async () => undefined),
+    rm: vi.fn(async () => undefined),
     stat: vi.fn(),
     unlink: vi.fn(async () => undefined),
   };
 });
+
+const spawnUpdate = vi.hoisted(() => vi.fn());
+vi.mock("node:child_process", async (importOriginal) => ({
+  ...await importOriginal<typeof import("node:child_process")>(),
+  spawn: spawnUpdate,
+}));
 
 vi.mock("electron", () => ({
   app: electron.app,
@@ -352,6 +376,7 @@ beforeEach(() => {
   for (const operation of [
     fileSystem.access,
     fileSystem.chmod,
+    fileSystem.handle.write,
     fileSystem.handle.writeFile,
     fileSystem.handle.sync,
     fileSystem.handle.close,
@@ -360,11 +385,15 @@ beforeEach(() => {
     fileSystem.readFile,
     fileSystem.realpath,
     fileSystem.rename,
+    fileSystem.rm,
     fileSystem.stat,
     fileSystem.unlink,
   ]) {
     operation.mockReset();
   }
+  fileSystem.handle.write.mockImplementation(
+    async (_chunk: Uint8Array, _offset: number, length: number) => ({ bytesWritten: length }),
+  );
   fileSystem.handle.writeFile.mockResolvedValue(undefined);
   fileSystem.handle.sync.mockResolvedValue(undefined);
   fileSystem.handle.close.mockResolvedValue(undefined);
@@ -373,6 +402,7 @@ beforeEach(() => {
   fileSystem.open.mockResolvedValue(fileSystem.handle);
   fileSystem.realpath.mockRejectedValue(Object.assign(new Error("missing"), { code: "ENOENT" }));
   fileSystem.rename.mockResolvedValue(undefined);
+  fileSystem.rm.mockResolvedValue(undefined);
   fileSystem.stat.mockRejectedValue(Object.assign(new Error("missing"), { code: "ENOENT" }));
   fileSystem.unlink.mockResolvedValue(undefined);
   electron.shell.openExternal.mockResolvedValue(undefined);
@@ -415,6 +445,26 @@ describe("main process", () => {
       expect(electron.BrowserWindowMock.instances[0]?.options).toMatchObject({
         icon: path.join(process.resourcesPath, "window-icon.png"),
       });
+    },
+  );
+
+  it.each(["closed", "frame", "URL"] as const)(
+    "rejects an export whose owning IPC window changed during the dialog (%s)",
+    async (change) => {
+      await loadMain();
+      await readyApplication();
+      const owner = electron.BrowserWindowMock.instances[0]!;
+      electron.dialog.showSaveDialog.mockImplementationOnce(async () => {
+        if (change === "closed") owner.destroyed = true;
+        if (change === "frame") owner.webContents.mainFrame = { ...owner.mainFrame };
+        if (change === "URL") owner.mainFrame.url = "https://example.test/";
+        return { canceled: false, filePath: "/tmp/mock-export-target.html" };
+      });
+
+      await expect(invoke("export:document", {
+        format: "html", html: "<p>Fixture</p>", suggestedName: "export.html",
+      })).resolves.toMatchObject({ ok: false, error: { code: "FORBIDDEN_SENDER" } });
+      expect(electron.dialog.showSaveDialog).toHaveBeenCalledWith(owner, expect.any(Object));
     },
   );
 
@@ -521,17 +571,26 @@ describe("main process", () => {
       "file:open-path",
       "file:choose-save-target",
       "file:release-document",
+      "export:document",
       "link:open-external",
       "file:open-requests-ready",
       "menu:contribute",
       "workspace:choose-root",
       "workspace:list-children",
       "workspace:open-file",
+      "window:toggle-full-screen",
+      "window:set-full-screen",
       "session:load",
       "session:close-result",
       "settings:read",
       "settings:write",
     ]);
+    electron.dialog.showSaveDialog.mockResolvedValueOnce({ canceled: true });
+    await expect(invoke("export:document", {
+      format: "html",
+      html: "<!doctype html><p>Export</p>",
+      suggestedName: "export.html",
+    })).resolves.toEqual({ ok: true, value: undefined });
     await expect(invoke("settings:read", {})).resolves.toMatchObject({
       ok: true,
       value: { editor: { background: "#123456" } },
@@ -649,7 +708,6 @@ describe("main process", () => {
         secure: true,
         supportFetchAPI: true,
         allowServiceWorkers: false,
-        codeCache: true,
       },
     }, {
       scheme: "doc-asset",
@@ -841,6 +899,220 @@ describe("main process", () => {
     expect(electron.shell.openExternal).toHaveBeenCalledWith(
       "https://github.com/isumer/solidmd/releases/tag/v1.2.3",
     );
+  });
+
+  function clickHelpCheckUpdates(): void {
+    type MenuNode = { id?: string; click?: () => void; submenu?: MenuNode[] };
+    const pending = [...electron.menuTemplate] as MenuNode[];
+    while (pending.length > 0) {
+      const item = pending.shift();
+      if (item?.id === "help-check-updates") {
+        item.click?.();
+        return;
+      }
+      pending.push(...(item?.submenu ?? []));
+    }
+    throw new Error("missing help-check-updates menu item");
+  }
+
+  function mockAppImageRelease(artifact: Uint8Array): void {
+    const digest = createHash("sha256").update(artifact).digest("hex");
+    const checksums = [
+      `${digest}  SolidMD-1.2.3-x86_64.AppImage`,
+      `${digest}  SolidMD-1.2.3-arm64.AppImage`,
+      "",
+    ].join("\n");
+    electron.net.fetch.mockImplementation(async (url: string) => {
+      if (url === "https://api.github.com/repos/isumer/solidmd/releases/latest") {
+        return new Response(JSON.stringify({
+          tag_name: "v1.2.3",
+          html_url: "https://github.com/isumer/solidmd/releases/tag/v1.2.3",
+          body: "Release notes.",
+        }), { status: 200 });
+      }
+      if (url.endsWith("/SHA256SUMS.txt")) {
+        return new Response(checksums, { status: 200 });
+      }
+      return new Response(Buffer.from(artifact), { status: 200 });
+    });
+  }
+
+  it("AC-R9-09: stages an AppImage update from the Help menu and applies it on quit", async () => {
+    electron.app.isPackaged = true;
+    process.env.APPIMAGE = path.join("/opt", "SolidMD.AppImage");
+    mockAppImageRelease(new TextEncoder().encode("appimage-v1.2.3"));
+    electron.dialog.showMessageBox
+      .mockResolvedValueOnce({ checkboxChecked: false, response: 0 })
+      .mockResolvedValueOnce({ checkboxChecked: false, response: 1 });
+
+    await withPlatform("linux", async () => {
+      await loadMain();
+      await readyApplication();
+      clickHelpCheckUpdates();
+      await vi.waitFor(() => expect(electron.dialog.showMessageBox).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "Update ready" }),
+      ));
+      const quitEvent = { preventDefault: vi.fn() };
+      electron.emitApp("will-quit", quitEvent);
+      await vi.waitFor(() => expect(electron.app.exit).toHaveBeenCalledOnce());
+
+      expect(quitEvent.preventDefault).toHaveBeenCalledOnce();
+      expect(electron.app.quit).not.toHaveBeenCalled();
+      expect(fileSystem.rename).toHaveBeenCalledWith(
+        expect.stringMatching(/\.solidmd-update-.*\.AppImage$/u),
+        process.env.APPIMAGE,
+      );
+      expect(electron.dialog.showMessageBox).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it("installs without restarting on a normal quit after the update restart was cancelled", async () => {
+    electron.app.isPackaged = true;
+    process.env.APPIMAGE = path.join("/opt", "SolidMD.AppImage");
+    mockAppImageRelease(new TextEncoder().encode("appimage-v1.2.3"));
+    electron.dialog.showMessageBox.mockResolvedValue({ checkboxChecked: false, response: 0 });
+    const child = Object.assign(new EventEmitter(), { unref: vi.fn() });
+    spawnUpdate.mockImplementation(() => {
+      queueMicrotask(() => child.emit("spawn"));
+      return child;
+    });
+
+    try {
+      await withPlatform("linux", async () => {
+        await loadMain();
+        await readyApplication();
+        await invoke("file:open-requests-ready", {});
+        const window = electron.BrowserWindowMock.instances[0];
+        if (!window) throw new Error("missing application window");
+
+        clickHelpCheckUpdates();
+        await vi.waitFor(() => expect(electron.app.quit).toHaveBeenCalledOnce());
+        electron.emitApp("before-quit");
+        const rejected = { preventDefault: vi.fn() };
+        window.windowHandlers.get("close")?.(rejected);
+        await invoke("session:close-result", { allow: false, documents: [], id: 1 });
+        expect(rejected.preventDefault).toHaveBeenCalledOnce();
+        expect(window.close).not.toHaveBeenCalled();
+        expect(fileSystem.rename).not.toHaveBeenCalled();
+
+        electron.emitApp("before-quit");
+        window.windowHandlers.get("close")?.({ preventDefault: vi.fn() });
+        await invoke("session:close-result", { allow: true, documents: [], id: 2 });
+        await vi.waitFor(() => expect(window.close).toHaveBeenCalledOnce());
+        electron.emitApp("will-quit", { preventDefault: vi.fn() });
+        await vi.waitFor(() => expect(electron.app.exit).toHaveBeenCalledOnce());
+        expect(fileSystem.rename).toHaveBeenCalledWith(
+          expect.stringMatching(/\.solidmd-update-.*\.AppImage$/u), process.env.APPIMAGE,
+        );
+        expect(spawnUpdate).not.toHaveBeenCalled();
+      });
+    } finally {
+      spawnUpdate.mockReset();
+    }
+  });
+
+  it("AC-R9-09 AC-R9-11: reports uncertain AppImage durability on quit without restarting", async () => {
+    electron.app.isPackaged = true;
+    process.env.APPIMAGE = path.join("/opt", "SolidMD.AppImage");
+    mockAppImageRelease(new TextEncoder().encode("appimage-v1.2.3"));
+    fileSystem.handle.sync
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("dir sync failed"));
+    electron.dialog.showMessageBox.mockResolvedValue({ checkboxChecked: false, response: 0 });
+
+    await withPlatform("linux", async () => {
+      await loadMain();
+      await readyApplication();
+      clickHelpCheckUpdates();
+      await vi.waitFor(() => expect(electron.app.quit).toHaveBeenCalledOnce());
+      const quitEvent = { preventDefault: vi.fn() };
+      electron.emitApp("will-quit", quitEvent);
+      await vi.waitFor(() => expect(electron.app.exit).toHaveBeenCalledOnce());
+
+      expect(quitEvent.preventDefault).toHaveBeenCalledOnce();
+      expect(electron.dialog.showMessageBox).toHaveBeenLastCalledWith({
+        type: "error",
+        title: "Update failed",
+        message: "The AppImage file was replaced.",
+        detail: "The replacement could not be confirmed durable. SolidMD did not restart automatically.",
+        buttons: ["OK"],
+      });
+    });
+  });
+
+  it("AC-R9-11: reports an update replacement failure on quit", async () => {
+    electron.app.isPackaged = true;
+    process.env.APPIMAGE = path.join("/opt", "SolidMD.AppImage");
+    mockAppImageRelease(new TextEncoder().encode("appimage-v1.2.3"));
+    fileSystem.rename.mockRejectedValueOnce(new Error("rename failed"));
+    electron.dialog.showMessageBox
+      .mockResolvedValueOnce({ checkboxChecked: false, response: 0 })
+      .mockResolvedValueOnce({ checkboxChecked: false, response: 1 })
+      .mockResolvedValueOnce({ checkboxChecked: false, response: 0 });
+
+    await withPlatform("linux", async () => {
+      await loadMain();
+      await readyApplication();
+      clickHelpCheckUpdates();
+      await vi.waitFor(() => expect(electron.dialog.showMessageBox).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "Update ready" }),
+      ));
+      electron.emitApp("will-quit", { preventDefault: vi.fn() });
+      await vi.waitFor(() => expect(electron.app.exit).toHaveBeenCalledOnce());
+
+      expect(electron.dialog.showMessageBox).toHaveBeenLastCalledWith({
+        type: "error",
+        title: "Update failed",
+        message: "The update could not be installed.",
+        detail: "The running version is unchanged. Try again later.",
+        buttons: ["OK"],
+      });
+    });
+  });
+
+  it("AC-R9-09: offers an installer update on packaged Windows without APPIMAGE", async () => {
+    electron.app.isPackaged = true;
+    delete process.env.APPIMAGE;
+    electron.net.fetch.mockResolvedValueOnce(new Response(JSON.stringify({
+      tag_name: "v1.2.3",
+      html_url: "https://github.com/isumer/solidmd/releases/tag/v1.2.3",
+      body: "Release notes.",
+    }), { status: 200 }));
+    electron.dialog.showMessageBox.mockResolvedValueOnce({ checkboxChecked: false, response: 1 });
+
+    await withPlatform("win32", async () => {
+      await loadMain();
+      await readyApplication();
+      clickHelpCheckUpdates();
+      await vi.waitFor(() => expect(electron.dialog.showMessageBox).toHaveBeenCalledWith(
+        expect.objectContaining({ buttons: ["Download Update", "Later"] }),
+      ));
+
+      expect(electron.net.fetch).toHaveBeenCalledOnce();
+    });
+  });
+
+  it("AC-R2-04 AC-SEC-10: reports full-screen changes only to the app frame", async () => {
+    await loadMain();
+    await readyApplication();
+    const window = electron.BrowserWindowMock.instances[0];
+    if (window === undefined) throw new Error("Window missing");
+
+    window.windowHandlers.get("enter-full-screen")?.();
+    expect(window.webContents.send).toHaveBeenLastCalledWith(
+      "window:full-screen-changed",
+      { fullScreen: true },
+    );
+    window.windowHandlers.get("leave-full-screen")?.();
+    expect(window.webContents.send).toHaveBeenLastCalledWith(
+      "window:full-screen-changed",
+      { fullScreen: false },
+    );
+
+    window.webContents.send.mockClear();
+    window.mainFrame.url = "app://bundle/index.html/extra";
+    window.windowHandlers.get("enter-full-screen")?.();
+    expect(window.webContents.send).not.toHaveBeenCalled();
   });
 
   it("AC-R5-17 AC-SEC-10: sends io-worker ports only to the app frame and logs worker exits", async () => {

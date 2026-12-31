@@ -2,6 +2,7 @@ import { ChangeSet, Text } from "@codemirror/state";
 
 import type {
   RenderAttachMessage,
+  RenderBlock,
   RenderChangeMessage,
   RenderChangeSetJson,
   RenderFillReadyMessage,
@@ -23,6 +24,7 @@ interface BufferedResync {
 interface CachedRender {
   state: IncrementalRenderState;
   request: RenderRequest | null;
+  fillDeferredByEdit: boolean;
   fillToken: number;
   fillTimer: ReturnType<typeof setTimeout> | undefined;
 }
@@ -34,6 +36,8 @@ type RenderText = (source: string, env?: RenderEnvironment) => string;
 // loop between batches instead of flooding the main thread with appends. The
 // preview acknowledges each applied batch, so at most one batch is in flight.
 const FILL_DELAY_MS = 1;
+// Restart progressive fill only after a typing burst stops competing with it.
+const EDIT_FILL_DELAY_MS = 250;
 
 function applyChanges(document: Text, changes: RenderChangeSetJson): Text {
   return ChangeSet.fromJSON(changes).apply(document);
@@ -41,6 +45,15 @@ function applyChanges(document: Text, changes: RenderChangeSetJson): Text {
 
 function text(value: string): Text {
   return Text.of(value.split("\n"));
+}
+
+function completedBlocks(blocks: readonly RenderBlock[]): readonly RenderBlock[] {
+  return blocks.map(({ id, startLine, endLine, html }) => ({
+    id,
+    startLine,
+    endLine,
+    html,
+  }));
 }
 
 export class RenderWorkerHandler {
@@ -160,6 +173,7 @@ export class RenderWorkerHandler {
       message.toVersion,
       message.changes,
     );
+    cache.fillDeferredByEdit = true;
   }
 
   private render(request: RenderRequest): void {
@@ -176,8 +190,13 @@ export class RenderWorkerHandler {
     cache.request = request;
     try {
       this.cancelFill(cache);
-      this.postResponse(this.resultFor(cache.state, request));
-      this.scheduleFill(cache);
+      const result = this.resultFor(cache.state, request);
+      this.postResponse(result);
+      this.scheduleFill(
+        cache,
+        cache.fillDeferredByEdit ? EDIT_FILL_DELAY_MS : FILL_DELAY_MS,
+      );
+      cache.fillDeferredByEdit = false;
     } catch (error) {
       // A failed patch or fill may already have advanced the cache (rendered
       // chunks, moved cursor) without delivering their blocks. Rebuild the
@@ -213,6 +232,7 @@ export class RenderWorkerHandler {
         this.renderText,
       ),
       request: null,
+      fillDeferredByEdit: false,
       fillToken: 0,
       fillTimer: undefined,
     };
@@ -233,7 +253,7 @@ export class RenderWorkerHandler {
         version: request.version,
         ok: true,
         mode: "replace",
-        blocks: batch.blocks,
+        blocks: batch.complete ? completedBlocks(batch.blocks) : batch.blocks,
         complete: batch.complete,
       };
     }
@@ -252,7 +272,7 @@ export class RenderWorkerHandler {
     };
   }
 
-  private scheduleFill(cache: CachedRender): void {
+  private scheduleFill(cache: CachedRender, delay = FILL_DELAY_MS): void {
     if (cache.state.complete || cache.request === null) {
       return;
     }
@@ -260,7 +280,7 @@ export class RenderWorkerHandler {
       return;
     }
     const token = cache.fillToken;
-    cache.fillTimer = setTimeout(() => this.fillBatch(cache, token), FILL_DELAY_MS);
+    cache.fillTimer = setTimeout(() => this.fillBatch(cache, token), delay);
   }
 
   private fillBatch(cache: CachedRender, token: number): void {

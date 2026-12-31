@@ -18,8 +18,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A reference table of the 36 languages code blocks are highlighted in, with a small sample file for each, as groundwork for opening source files.
 - Export groundwork: the editor can build one self-contained HTML page from the rendered preview, and print HTML to PDF in a hidden window that runs no script and loads no local files. The file chooser and menu commands come later.
 - A workspace sidebar: choose a folder with Open Folder and browse its subfolders and Markdown files. A folder loads its contents when you expand it, a filter narrows the list by name, and clicking a file opens it in a tab.
+- A second editor view sits beside the first. Move to Other View and Clone to Other View open it, and a clone shares its text, undo history, cursor and scroll with its partner.
 - The app and its Windows, macOS and Linux packages now show the SolidMD icon instead of the default Electron icon.
+- The File menu has Export HTML… and Export PDF…: the preview becomes one self-contained HTML file (light or dark styles, images keep their relative paths), or a multi-page PDF where you choose the page size, margins and whether the background prints. Typing stays responsive while a large export runs; cancelling the file chooser changes nothing.
 - Help > Check for Updates tells you what it found: a new version with its release notes, that you are up to date, or why the check failed. A new version opens the download page only after you agree. The app also checks once a day at startup, and you can turn that off from the update dialog.
+- A View menu switches between side by side, editor only and preview only (Ctrl+1, Ctrl+2, Ctrl+3; Cmd on macOS), and Full Screen uses the window's own full-screen state. Drag the divider to set the pane widths; double-click it to go back to half and half. The app keeps the divider position and your scroll place when you switch modes, and a wide preview keeps a 900-pixel text column.
 
 ### Changed
 
@@ -28,11 +31,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Documents above 4 MiB now open without Markdown syntax highlighting, Markdown indentation on input and fold markers, so they open without a long freeze. Bracket matching still works.
 - Typing in a large document now updates only the preview blocks you changed. Other blocks stay as they are.
 - The preview keeps up with typing on 50 KB and 500 KB documents. The scroll stays smooth.
+- Typing now checks for unsaved changes at most once per frame instead of on every keystroke.
 - Opening a 20 MB document shows the first screen quickly. The rest of the preview fills in without freezing the editor.
 - A large preview update now lands in small batches instead of one long step, so the window stays responsive while a big document paints.
 - Opening and scrolling a very large document no longer causes short freezes on slower computers. The preview fills in one step per screen frame.
-- A file named on the command line is editable sooner after launch. Open, Save, Undo, Redo and the File menu are ready at once. Compare and merge load just after the first screen.
-- The app now reuses the compiled renderer code from one launch to the next, so a cold start is faster.
 - Keyboard shortcuts now come from one place in the editor: Ctrl+O, Ctrl+S, Ctrl+Shift+S, Ctrl+Z, Ctrl+Shift+Z and Ctrl+Y (Cmd on macOS) open, save, undo and redo, and also work with a non-Latin keyboard layout such as Russian. The File menu still shows these shortcuts. On Windows, AltGr letters (Ctrl+Alt) are always typed, never taken as shortcuts.
 - The menu now has Edit (Cut, Copy, Paste, Select All), Window and Help menus; on macOS it has the standard application menu.
 - The app now loads from its own private address instead of a local file, serves only its own files, and no longer lets the page load images from local file paths.
@@ -46,11 +48,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Save now acts on the view you last used, and the title bar and unsaved dot follow the active view instead of always showing the first one.
 - Opening a very large document no longer copies its whole text twice before the preview starts, so the first screen appears sooner.
 - A message saying a save failed no longer disappears as soon as the preview updates after your next edit.
 - If the background file service crashes and restarts, a save you make after the crash now waits for it and writes the file. Before, it could fail with "the file service restarted".
 - When two tabs save under the same new file name at the same moment, the second save now refuses with a message instead of overwriting the first save's content.
 - Opening a file, or restoring a draft, while another tab is still saving that same file now shows a message and does not open a second tab for that file.
+- Text is readable in the light and dark themes in every view: the workspace sidebar, tabs, status line, compare and merge views, and the editor now take their colours from the current theme. In dark mode the sidebar text no longer sits on a light background.
+- The editor's code colours now follow the theme, so Markdown markers and code stay readable in dark mode.
 
 ### Security
 

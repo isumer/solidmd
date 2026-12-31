@@ -1,3 +1,4 @@
+import type { DocumentRecord } from "../core/document";
 import type {
   FeatureContext,
   FeatureHooks,
@@ -5,13 +6,16 @@ import type {
   FeatureRewriteContext,
   InstalledFeatures,
 } from "../editor/featureWiring";
+import { markerMergeExtension } from "../editor/markerMergeState";
 import * as featureList from "./list";
 
 const registrations: readonly FeatureRegistration[] = Object.values(featureList);
 
-export const featureEditorExtensions = registrations.flatMap(
-  (registration) => registration.editorExtensions,
-);
+// Editor states can outlive the first Merge command.
+export const featureEditorExtensions = [
+  markerMergeExtension,
+  ...registrations.flatMap((registration) => registration.editorExtensions),
+];
 
 export function rewriteFeatureHtml(
   html: string,
@@ -41,40 +45,45 @@ function runCommand(hooks: readonly FeatureHooks[], commandId: string): void {
 }
 
 export interface DeferredInstalledFeatures extends InstalledFeatures {
-  installDeferred(registrations: readonly FeatureRegistration[]): void;
+  installDeferred(registration: FeatureRegistration): void;
 }
 
 export function installFeatures(context: FeatureContext): DeferredInstalledFeatures {
-  const installed = new Set(registrations);
   const hooks = registrations.map((registration) => registration.create(context));
+  const installed = new Set(registrations);
+  const pendingMarkerSources = new WeakMap<DocumentRecord, string>();
   let started = false;
-  const installDeferred = (
-    deferred: readonly FeatureRegistration[],
-  ): void => {
-    const additions = deferred.filter((registration) => !installed.has(registration));
-    for (const registration of additions) installed.add(registration);
-    const addedHooks = additions.map((registration) => registration.create(context));
-    hooks.push(...addedHooks);
-    if (started) callHooks(addedHooks, (hook) => hook.start?.());
-    for (const document of context.documents()) {
-      const source = document.state.doc.toString();
-      callHooks(addedHooks, (hook) => hook.documentCreated?.(document, source));
-      if (context.isActive(document)) {
-        callHooks(addedHooks, (hook) => hook.documentActivated?.(document));
-      }
-    }
-  };
   return {
     start: () => {
       if (started) return;
       started = true;
       callHooks(hooks, (hook) => hook.start?.());
     },
-    installDeferred,
-    documentActivated: (document) =>
-      callHooks(hooks, (hook) => hook.documentActivated?.(document)),
-    documentCreated: (document, source) =>
-      callHooks(hooks, (hook) => hook.documentCreated?.(document, source)),
+    installDeferred: (registration) => {
+      if (installed.has(registration)) return;
+      const hook = registration.create(context);
+      hooks.push(hook);
+      installed.add(registration);
+      if (started) hook.start?.();
+      if (hook.documentCreated === undefined && hook.documentActivated === undefined) return;
+      for (const document of context.documents()) {
+        const source = pendingMarkerSources.get(document);
+        if (hook.documentCreated !== undefined && source !== undefined) {
+          pendingMarkerSources.delete(document);
+          hook.documentCreated(document, source);
+        }
+        if (context.isActive(document)) hook.documentActivated?.(document, document.scrollTop);
+      }
+    },
+    documentActivated: (document, scrollTop = document.scrollTop) =>
+      callHooks(hooks, (hook) => hook.documentActivated?.(document, scrollTop)),
+    documentCreated: (document, source) => {
+      // Merge detection must use the opened text even when its feature loads later.
+      if (source.includes("<<<<<<<") && !hooks.some((hook) => hook.documentCreated !== undefined)) {
+        pendingMarkerSources.set(document, source);
+      }
+      callHooks(hooks, (hook) => hook.documentCreated?.(document, source));
+    },
     documentRemoved: (documentId) =>
       callHooks(hooks, (hook) => hook.documentRemoved?.(documentId)),
     documentStateChanged: (documentId, state) =>

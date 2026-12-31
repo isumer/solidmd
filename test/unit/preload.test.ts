@@ -80,10 +80,12 @@ describe("preload bridge", () => {
         "contributeMenu",
         "detachDocument",
         "draftDocument",
+        "exportDocument",
         "listDrafts",
         "listWorkspaceChildren",
         "loadSession",
         "loadSettings",
+        "onFullScreenChange",
         "onMenuCommand",
         "onOpenRequest",
         "onSessionCloseRequest",
@@ -97,12 +99,19 @@ describe("preload bridge", () => {
         "saveDocument",
         "saveSettings",
         "sendChanges",
+        "setFullScreen",
+        "toggleFullScreen",
       ]
     `);
     expect(api).not.toHaveProperty("openPath");
     expect(api).not.toHaveProperty("pathForFile");
 
     await api.openFile();
+    await api.exportDocument({
+      format: "html",
+      html: "<p>Export</p>",
+      suggestedName: "note.html",
+    });
     await api.chooseSaveTarget({ grant: "grant-a" });
     await api.releaseDocument({ grant: "grant-a" });
     await api.openExternal("https://example.com");
@@ -113,13 +122,21 @@ describe("preload bridge", () => {
     await api.respondSessionClose({ allow: true, documents: [], id: 1 });
     await api.contributeMenu({
       fileMenuTitle: "File",
+      viewMenuTitle: "View",
       items: [{ id: "file-open", title: "Open", accelerator: "CmdOrCtrl+O" }],
     });
+    await api.toggleFullScreen();
+    await api.setFullScreen({ fullScreen: true });
     await api.chooseWorkspaceRoot();
     await api.listWorkspaceChildren({ path: "notes" });
     await api.openWorkspaceFile({ path: "notes/daily.md" });
     expect(electron.invoke.mock.calls).toEqual([
       ["file:open", {}],
+      ["export:document", {
+        format: "html",
+        html: "<p>Export</p>",
+        suggestedName: "note.html",
+      }],
       ["file:choose-save-target", { grant: "grant-a" }],
       ["file:release-document", { grant: "grant-a" }],
       ["link:open-external", { url: "https://example.com" }],
@@ -130,8 +147,11 @@ describe("preload bridge", () => {
       ["session:close-result", { allow: true, documents: [], id: 1 }],
       ["menu:contribute", {
         fileMenuTitle: "File",
+        viewMenuTitle: "View",
         items: [{ id: "file-open", title: "Open", accelerator: "CmdOrCtrl+O" }],
       }],
+      ["window:toggle-full-screen", {}],
+      ["window:set-full-screen", { fullScreen: true }],
       ["workspace:choose-root", {}],
       ["workspace:list-children", { path: "notes" }],
       ["workspace:open-file", { path: "notes/daily.md" }],
@@ -702,6 +722,19 @@ describe("preload bridge", () => {
     expect(electron.removeListener).toHaveBeenCalledWith(
       "session:request-close",
       closeCall?.[1],
+    );
+
+    const fullScreenListener = vi.fn();
+    const unsubscribeFullScreen = api.onFullScreenChange(fullScreenListener);
+    const fullScreenCall = electron.on.mock.calls.find(
+      ([channel]) => channel === "window:full-screen-changed",
+    );
+    fullScreenCall?.[1]({}, { fullScreen: false });
+    expect(fullScreenListener).toHaveBeenCalledWith({ fullScreen: false });
+    unsubscribeFullScreen();
+    expect(electron.removeListener).toHaveBeenCalledWith(
+      "window:full-screen-changed",
+      fullScreenCall?.[1],
     );
   });
 });

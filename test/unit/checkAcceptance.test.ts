@@ -1,14 +1,14 @@
-import * as fs from "node:fs/promises";
+import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import {
   buildAcceptanceReport,
   parseCriterionFiles,
   parseJUnit,
-  runAcceptanceCheck,
+  readAcceptanceTests,
 } from "../../scripts/check-acceptance.mjs";
 
 const criteriaFixture = `# Fixture
@@ -103,65 +103,62 @@ describe("acceptance report", () => {
     expect(report.missing).toEqual(["AC-PERF-02"]);
   });
 
-  it("reads passing performance tests once from split and merged CI reports", async () => {
+  it("reads passing performance tests from the split JUnit report", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "solidmd-acceptance-"));
-    const previousSummary = process.env.GITHUB_STEP_SUMMARY;
-    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const content = [
+      "### AC-PERF-01 — Fast startup\nstatus: implemented\nGiven an app\n",
+      "### AC-PERF-02 — Fast keystrokes\nstatus: implemented\nGiven a file\n",
+    ].join("\n");
     try {
       await fs.mkdir(path.join(root, "docs", "acceptance"), { recursive: true });
-      await fs.mkdir(path.join(root, "reports"));
+      await fs.mkdir(path.join(root, "reports"), { recursive: true });
       await fs.writeFile(
         path.join(root, "docs", "acceptance", "PERF.md"),
-        "### AC-PERF-02 — Fast keystrokes\nstatus: implemented\nGiven a file\n",
-      );
-      await fs.writeFile(
-        path.join(root, "reports", "perf-e2e-junit.xml"),
-        '<testsuite><testcase name="AC-PERF-02: fast keystrokes" /></testsuite>',
+        content,
       );
       await fs.writeFile(
         path.join(root, "reports", "e2e-junit.xml"),
-        '<testsuite><testcase name="AC-PERF-02: fast keystrokes" /></testsuite>',
-      );
-      delete process.env.GITHUB_STEP_SUMMARY;
-
-      const report = await runAcceptanceCheck(root);
-
-      expect(report.ok).toBe(true);
-      expect(report.missing).toEqual([]);
-      expect(report.markdown.match(/AC-PERF-02: fast keystrokes/g)).toHaveLength(1);
-    } finally {
-      if (previousSummary === undefined) delete process.env.GITHUB_STEP_SUMMARY;
-      else process.env.GITHUB_STEP_SUMMARY = previousSummary;
-      log.mockRestore();
-      await fs.rm(root, { recursive: true, force: true });
-    }
-  });
-
-  it("reads a performance test that lives only in the split performance report", async () => {
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), "solidmd-acceptance-"));
-    const previousSummary = process.env.GITHUB_STEP_SUMMARY;
-    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
-    try {
-      await fs.mkdir(path.join(root, "docs", "acceptance"), { recursive: true });
-      await fs.mkdir(path.join(root, "reports"));
-      await fs.writeFile(
-        path.join(root, "docs", "acceptance", "PERF.md"),
-        "### AC-PERF-02 — Fast keystrokes\nstatus: implemented\nGiven a file\n",
+        '<testcase name="AC-PERF-01: starts quickly" />',
       );
       await fs.writeFile(
         path.join(root, "reports", "perf-e2e-junit.xml"),
-        '<testsuite><testcase name="AC-PERF-02: fast keystrokes" /></testsuite>',
+        '<testcase name="AC-PERF-02: stays responsive" />',
       );
-      delete process.env.GITHUB_STEP_SUMMARY;
 
-      const report = await runAcceptanceCheck(root);
+      const tests = await readAcceptanceTests(root);
+      const report = buildAcceptanceReport(
+        parseCriterionFiles([{ path: "PERF.md", content }]),
+        tests,
+      );
 
       expect(report.ok).toBe(true);
-      expect(report.missing).toEqual([]);
+      expect(report.markdown).toContain(
+        "| AC-PERF-02 | implemented | AC-PERF-02: stays responsive | pass |",
+      );
     } finally {
-      if (previousSummary === undefined) delete process.env.GITHUB_STEP_SUMMARY;
-      else process.env.GITHUB_STEP_SUMMARY = previousSummary;
-      log.mockRestore();
+      await fs.rm(root, { force: true, recursive: true });
+    }
+  });
+
+  it("keeps a current E2E failure when a split report has a stale pass", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "solidmd-acceptance-"));
+    const content = "### AC-PERF-07 — Fast preview\nstatus: implemented\nGiven a large document\n";
+    const testCase = '<testcase name="fast preview @AC-PERF-07">';
+    try {
+      await fs.mkdir(path.join(root, "reports"));
+      await Promise.all([
+        fs.writeFile(path.join(root, "reports", "e2e-junit.xml"),
+          testCase + "<failure /></testcase>"),
+        fs.writeFile(path.join(root, "reports", "perf-e2e-junit.xml"),
+          testCase + "</testcase>"),
+      ]);
+      const tests = await readAcceptanceTests(root);
+      const report = buildAcceptanceReport(
+        parseCriterionFiles([{ path: "PERF.md", content }]), tests,
+      );
+      expect(report.ok).toBe(false);
+      expect(report.missing).toEqual(["AC-PERF-07"]);
+    } finally {
       await fs.rm(root, { recursive: true, force: true });
     }
   });

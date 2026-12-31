@@ -31,13 +31,19 @@ import type {
   SettingsWriteResponse,
 } from "../../shared/ipc/settings";
 import type {
+  FullScreenChangedMessage,
+  SetFullScreenRequest,
+} from "../../shared/ipc/window";
+import type {
   ChooseWorkspaceRootResponse,
   ListWorkspaceChildrenResponse,
   OpenWorkspaceFileResponse,
   WorkspacePathRequest,
 } from "../../shared/ipc/workspace";
+import type { ExportDocumentRequest } from "../../shared/ipc/export";
 
 interface Api {
+  exportDocument(request: ExportDocumentRequest): Promise<Result<void>>;
   openFile(): Promise<Result<DocumentReference | null>>;
   chooseSaveTarget(request: ChooseSaveTargetRequest): Promise<Result<DocumentReference | null>>;
   readDocument(grant: string): Promise<Result<ReadDocumentResponse>>;
@@ -66,6 +72,9 @@ interface Api {
   openWorkspaceFile(request: WorkspacePathRequest): Promise<
     Result<OpenWorkspaceFileResponse>
   >;
+  toggleFullScreen(): Promise<Result<void>>;
+  setFullScreen(request: SetFullScreenRequest): Promise<Result<void>>;
+  onFullScreenChange(listener: (message: FullScreenChangedMessage) => void): () => void;
 }
 
 declare global {
