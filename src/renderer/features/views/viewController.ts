@@ -339,6 +339,7 @@ export class ViewController {
       const clamped = this.editorModeStart !== null && editor.clientHeight > 0 &&
         this.editorScrollTop > maxTop + 1 && Math.abs(top - maxTop) <= 1 &&
         this.editorStateMatches(this.editorModeStart.state);
+      (globalThis as unknown as { __r201Hook?: (event: object) => void }).__r201Hook?.({ kind: "capture", t: performance.now(), top, maxTop, previous: this.editorScrollTop, target: clamped ? this.editorScrollTop : top, clamped });
       if (!clamped) this.editorScrollTop = top;
     }
     if (this.mode !== "editor" && this.options.preview) {

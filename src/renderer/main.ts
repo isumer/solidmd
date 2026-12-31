@@ -390,6 +390,7 @@ installedFeatures = installFeatures({
   isActive: (document) => activeDocument === document,
   openDocument: (reference) => lifecycle.openReference(reference),
   saveEditorScrollBeforeHide: (scrollTop) => {
+    (globalThis as unknown as { __r201Hook?: (event: object) => void }).__r201Hook?.({ kind: "save-before-hide", t: performance.now(), scrollTop, hasDocument: Boolean(activeDocument) });
     if (activeDocument) saveEditorViewState(activeDocument, 1, editor, scrollTop);
   },
   showStatus,
