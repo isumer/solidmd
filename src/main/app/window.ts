@@ -8,6 +8,7 @@ import {
 } from "../ipc/handle";
 import { WINDOW_CHANNELS } from "../../shared/ipc/window";
 import { APP_ENTRY_URL } from "./appProtocol";
+import { loadWithResizeWorkDiagnostic } from "./resizeWorkDiagnostic";
 
 let mainWindow: BrowserWindow | null = null;
 
@@ -141,6 +142,11 @@ export function createWindow(
       mainWindow = null;
     }
   });
-  void window.loadURL(APP_ENTRY_URL);
+  if (!app.isPackaged && app.commandLine.hasSwitch("solidmd-resize-work-diagnostic")) {
+    void loadWithResizeWorkDiagnostic(window, APP_ENTRY_URL,
+      (code) => dependencies.logProcessEvent("resize-work-diagnostic", code));
+  } else {
+    void window.loadURL(APP_ENTRY_URL);
+  }
   return window;
 }

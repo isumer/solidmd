@@ -120,6 +120,14 @@ const electron = vi.hoisted(() => {
     }
   }
 
+  const debuggerMock = {
+    attach: vi.fn(),
+    detach: vi.fn(),
+    isAttached: vi.fn(() => true),
+    sendCommand: vi.fn<(method: string, params?: { source: string }) => Promise<void>>()
+      .mockResolvedValue(undefined),
+  };
+
   class BrowserWindowMock {
     static instances: BrowserWindowMock[] = [];
     static getAllWindows = vi.fn(() => BrowserWindowMock.instances);
@@ -144,6 +152,7 @@ const electron = vi.hoisted(() => {
       this.mainFrame.url = url;
     });
     webContents = {
+      debugger: debuggerMock,
       mainFrame: this.mainFrame,
       isDestroyed: () => this.destroyed,
       on: vi.fn((event: string, handler: (...args: any[]) => unknown) => {
@@ -182,6 +191,7 @@ const electron = vi.hoisted(() => {
     getPath: vi.fn(() => "/profiles/default"),
     getVersion: vi.fn(() => "0.0.1"),
     isPackaged: false,
+    commandLine: { hasSwitch: vi.fn(() => false) },
     requestSingleInstanceLock: vi.fn(() => true),
     setPath: vi.fn(),
     whenReady: vi.fn(() => new Promise<void>((resolve) => { resolveReady = resolve; })),
@@ -224,6 +234,7 @@ const electron = vi.hoisted(() => {
     app,
     appHandlers,
     BrowserWindowMock,
+    debuggerMock,
     MessageChannelMainMock,
     dialog,
     ipcHandlers,
@@ -251,6 +262,11 @@ const electron = vi.hoisted(() => {
       appListeners.clear();
       protocolHandlers.clear();
       app.isPackaged = false;
+      app.commandLine.hasSwitch.mockReset().mockReturnValue(false);
+      debuggerMock.attach.mockReset();
+      debuggerMock.detach.mockReset();
+      debuggerMock.isAttached.mockReset().mockReturnValue(true);
+      debuggerMock.sendCommand.mockReset().mockResolvedValue(undefined);
       resolveReady = undefined;
       menuTemplate = [];
       BrowserWindowMock.instances.length = 0;
@@ -661,6 +677,47 @@ describe("main process", () => {
       grant: "grant",
       relativePath: "images/pic.png",
     })]);
+  });
+
+  it.each([false, true])("loads normally without CDP when diagnostics are inactive (packaged=%s)", async (packaged) => {
+    electron.app.isPackaged = packaged;
+    electron.app.commandLine.hasSwitch.mockReturnValue(packaged);
+    await loadMain();
+    await readyApplication();
+    expect(electron.BrowserWindowMock.instances[0]?.loadURL).toHaveBeenCalledExactlyOnceWith("app://bundle/index.html");
+    expect(electron.debuggerMock.attach).not.toHaveBeenCalled();
+  });
+
+  it("installs the diagnostic script before navigation and detaches after it", async () => {
+    electron.app.commandLine.hasSwitch.mockReturnValue(true);
+    await loadMain();
+    await readyApplication();
+    const window = electron.BrowserWindowMock.instances[0];
+    if (!window) throw new Error("Application window missing");
+    const load = window.loadURL;
+    expect(load).toHaveBeenCalledExactlyOnceWith("app://bundle/index.html");
+    expect(electron.debuggerMock.sendCommand).toHaveBeenNthCalledWith(1, "Page.enable");
+    expect(electron.debuggerMock.sendCommand).toHaveBeenNthCalledWith(2, "Page.addScriptToEvaluateOnNewDocument", {
+      source: expect.stringContaining("resizeWorkDiagnostic"),
+    });
+    expect(electron.debuggerMock.sendCommand).toHaveBeenCalledBefore(load);
+    expect(load).toHaveBeenCalledBefore(electron.debuggerMock.detach);
+  });
+
+  it.each(["attach", "command", "detach"])("loads once when diagnostic %s fails", async (stage) => {
+    electron.app.commandLine.hasSwitch.mockReturnValue(true);
+    const failure = new Error("diagnostic failure");
+    if (stage === "command") electron.debuggerMock.sendCommand.mockRejectedValueOnce(failure);
+    else electron.debuggerMock[stage === "attach" ? "attach" : "detach"].mockImplementationOnce(() => {
+      throw failure;
+    });
+    await loadMain();
+    await readyApplication();
+    expect(electron.BrowserWindowMock.instances[0]?.loadURL).toHaveBeenCalledExactlyOnceWith("app://bundle/index.html");
+    expect(electron.debuggerMock.detach).toHaveBeenCalledTimes(stage === "attach" ? 0 : 1);
+    if (stage === "command") {
+      expect(electron.BrowserWindowMock.instances[0]?.loadURL).toHaveBeenCalledBefore(electron.debuggerMock.detach);
+    }
   });
 
   it("AC-R5-01 AC-R5-08 AC-PERF-01: creates a secure ready-to-show window and menu", async () => {
