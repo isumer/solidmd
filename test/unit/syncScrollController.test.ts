@@ -4,6 +4,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SyncScrollController } from "../../src/renderer/features/sync-scroll/controller";
+import type { R3PreparationEvent } from "../../src/renderer/features/sync-scroll/r3PreparationTrace";
 import { resizeScrollDirection } from "../../src/renderer/features/sync-scroll/resizeInput";
 
 import { ViewController } from "../../src/renderer/features/views/viewController";
@@ -127,6 +128,24 @@ getResizeEpoch?: () => string | undefined, captureEditorAnchor?: () => () => num
     scrollEditorToLine,
     setEditorLine: (line: number) => { editorLine = line; },
   };
+}
+
+interface PreparationTraceRun {
+  readonly events: R3PreparationEvent[];
+  readonly previewTops: number[];
+}
+
+function capturePreparationTraces(readPreviewTop: () => number): PreparationTraceRun[] {
+  const traces: PreparationTraceRun[] = [];
+  window.beginR3PreparationTrace = () => {
+    const trace: PreparationTraceRun = { events: [], previewTops: [] };
+    traces.push(trace);
+    return (event: R3PreparationEvent): void => {
+      trace.events.push(event);
+      trace.previewTops.push(readPreviewTop());
+    };
+  };
+  return traces;
 }
 
 describe("resize scroll input", () => {
@@ -3383,5 +3402,150 @@ describe("target beyond a skipped section", () => {
       state.controller.dispose();
       vi.useRealTimers();
     }
+  });
+
+  it("traces cold preparation durations before the preview write", async () => {
+    const state = setup([{ line: 1, height: 100 }]);
+    const chapter = document.createElement("div");
+    chapter.className = "preview-chapter";
+    chapter.style.setProperty("content-visibility", "auto");
+    const section = document.createElement("div");
+    section.className = "preview-section";
+    chapter.append(section);
+    state.addPage({ line: 10, height: 200 }, 2, section);
+    const target = section.querySelector<HTMLElement>(".preview-page");
+    const block = target?.firstElementChild;
+    if (!(target instanceof HTMLElement) || !(block instanceof HTMLElement)) {
+      throw new Error("Missing cold target page");
+    }
+    Object.defineProperty(block, "checkVisibility", { value: () => false });
+    state.root.append(chapter);
+    await Promise.resolve();
+    state.controller.refreshAnchors();
+    const traces = capturePreparationTraces(() => state.preview.scrollTop);
+    let time = 0;
+    let nowCalls = 0;
+    const now = vi.spyOn(performance, "now").mockImplementation(() => {
+      nowCalls += 1;
+      time += 5;
+      return time;
+    });
+    try {
+      state.setEditorLine(11);
+      state.editorScroll.scrollTop = 10;
+      state.editorScroll.dispatchEvent(new Event("scroll"));
+      state.flush();
+    } finally {
+      delete window.beginR3PreparationTrace;
+      now.mockRestore();
+      state.controller.dispose();
+    }
+
+    expect(traces[0]?.events).toEqual([[1], [2, 11, 1, 5, 5, 5], [3]]);
+    expect(traces[0]?.previewTops).toEqual([0, 0, 200]);
+    expect(nowCalls).toBe(5);
+  });
+
+  it("traces a repeatedly skipped measured target with mode two", async () => {
+    const state = setup([{ line: 1, height: 100 }]);
+    const section = document.createElement("div");
+    section.className = "preview-section";
+    state.addPage({ line: 10, height: 200 }, 2, section);
+    state.root.append(section);
+    await Promise.resolve();
+    state.controller.refreshAnchors();
+    const block = section.querySelector<HTMLElement>(".preview-block");
+    if (!(block instanceof HTMLElement)) throw new Error("Missing measured target block");
+    Object.defineProperty(block, "checkVisibility", { value: () => false });
+    const traces = capturePreparationTraces(() => state.preview.scrollTop);
+    try {
+      for (let index = 0; index < 2; index += 1) {
+        state.setEditorLine(11);
+        state.editorScroll.scrollTop += 10;
+        state.editorScroll.dispatchEvent(new Event("scroll"));
+        state.flush();
+        state.flush();
+        state.flush();
+        state.flush();
+      }
+    } finally {
+      delete window.beginR3PreparationTrace;
+      state.controller.dispose();
+    }
+    expect(traces.map(({ events }) => events[1]?.[0] === 2 ? events[1][2] : -1)).toEqual([2, 2]);
+  });
+
+  it("traces a hot visible page without preparation", () => {
+    const state = setup();
+    state.controller.refreshAnchors();
+    const traces = capturePreparationTraces(() => state.preview.scrollTop);
+    try {
+      state.setEditorLine(20);
+      state.editorScroll.scrollTop = 10;
+      state.editorScroll.dispatchEvent(new Event("scroll"));
+      state.flush();
+    } finally {
+      delete window.beginR3PreparationTrace;
+      state.controller.dispose();
+    }
+    const event = traces[0]?.events[1];
+    expect(event?.slice(0, 3)).toEqual([2, 20, 0]);
+    expect(event?.slice(3).every((duration) => Number.isFinite(duration) && duration >= 0)).toBe(true);
+  });
+
+  it("traces a plain document with no preview pages", () => {
+    const state = setup([]);
+    const first = document.createElement("div");
+    const target = document.createElement("div");
+    first.className = target.className = "preview-block";
+    first.dataset["line"] = "1";
+    target.dataset["line"] = "10";
+    vi.spyOn(first, "getBoundingClientRect").mockReturnValue(rect(0, 100));
+    vi.spyOn(target, "getBoundingClientRect").mockReturnValue(rect(100, 100));
+    state.root.append(first, target);
+    state.controller.refreshAnchors();
+    const traces = capturePreparationTraces(() => state.preview.scrollTop);
+    try {
+      state.setEditorLine(10);
+      state.editorScroll.scrollTop = 10;
+      state.editorScroll.dispatchEvent(new Event("scroll"));
+      state.flush();
+    } finally {
+      delete window.beginR3PreparationTrace;
+      state.controller.dispose();
+    }
+    const event = traces[0]?.events[1];
+    expect(event?.slice(0, 3)).toEqual([2, 10, 0]);
+    expect(event?.slice(3).every((duration) => Number.isFinite(duration) && duration >= 0)).toBe(true);
+    expect(traces[0]?.previewTops).toEqual([0, 0, state.preview.scrollTop]);
+    expect(state.preview.scrollTop).toBeGreaterThan(0);
+  });
+
+  it("preserves preview scroll when sync diagnostic callbacks throw", () => {
+    const state = setup();
+    state.controller.refreshAnchors();
+    const diagnostics: Array<{ kind: number; phase: number; time: number }> = [];
+    const scope = window as Window & {
+      __recordSyncScrollDiagnostic?: (kind: number, phase: 0 | 1, time: number) => void;
+    };
+    scope.__recordSyncScrollDiagnostic = (kind, phase, time) => {
+      diagnostics.push({ kind, phase, time });
+      throw new Error("temporary diagnostic callback failed");
+    };
+    try {
+      state.preview.scrollTop = 100;
+      state.preview.dispatchEvent(new Event("scroll"));
+      state.flush();
+    } finally {
+      delete scope.__recordSyncScrollDiagnostic;
+      state.controller.dispose();
+    }
+
+    expect(state.scrollEditorToLine).toHaveBeenCalledExactlyOnceWith(10);
+    expect(diagnostics.map(({ kind, phase }) => [kind, phase])).toEqual([
+      [3, 0], [4, 0], [4, 1], [3, 1],
+    ]);
+    expect(diagnostics.every(({ time }) => Number.isFinite(time) && time >= 0)).toBe(true);
+    expect([state.editorScroll.scrollTop, state.preview.scrollTop]).toEqual([0, 100]);
   });
 });

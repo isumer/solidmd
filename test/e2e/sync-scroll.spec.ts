@@ -297,6 +297,7 @@ test("AC-R3-05: sync scroll keeps both panes within the frame budget", {
     expect(initial.previewRange).toBeGreaterThan(0);
     const measurements = await runR3ScrollMeasurement(page);
     console.log("R3 preparation trace", JSON.stringify(measurements.preparation));
+    console.log("R3 visible inner line (zero-based)", measurements.previewInnerLine);
     expect.soft(r3FrameProbeFailureReasons(measurements)).toEqual([]);
     expect(measurements.editorTop).not.toBe(initial.editorTop);
     expect(measurements.previewTop).not.toBe(initial.previewTop);
