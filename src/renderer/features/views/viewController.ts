@@ -1,5 +1,5 @@
+/* eslint-disable max-lines -- View transitions and resize restoration share the same input and teardown lifecycle. */
 import { visiblePreviewBlock } from "../../core/visiblePreviewBlock";
-import type {} from "../../core/resizeTrace";
 import type { FeatureContext } from "../../editor/featureWiring";
 
 type EditorState = FeatureContext["editor"]["state"];
@@ -208,14 +208,14 @@ export class ViewController {
       await this.leaveFullScreen();
       return;
     }
-    this.refreshPreviewWidth();
+    this.refreshAfterPaneChange();
   }
 
   async leaveFocusMode(): Promise<void> {
     if (!this.focusMode) return;
     await this.leaveFullScreen();
     document.body.classList.remove("focus-mode");
-    this.refreshPreviewWidth();
+    this.refreshAfterPaneChange();
   }
 
   async toggleFocusMode(): Promise<void> {
@@ -237,16 +237,25 @@ export class ViewController {
     if (!this.dragging) return;
     this.dragging = false;
     localStorage.setItem(STORAGE_KEY, String(this.share));
-    this.refreshPreviewWidth();
+    this.refreshAfterPaneChange();
   };
 
   private readonly resetDivider = (): void => {
     this.cancelScrollRestore();
+    const anchor = this.mode === "split" ? this.capturePreviewAnchor() : null;
     this.share = DEFAULT_SHARE;
     this.applyShare();
     localStorage.setItem(STORAGE_KEY, String(this.share));
-    this.refreshPreviewWidth();
+    this.refreshAfterPaneChange(anchor);
   };
+
+  private refreshAfterPaneChange(anchor: PreviewAnchor | null = null): void {
+    this.refreshPreviewWidth(anchor);
+    const preview = this.options.preview;
+    if (!this.disposed && this.mode === "split" && preview && !this.dragging) {
+      this.captureSettledAnchor(preview, preview.firstElementChild);
+    }
+  }
 
   private readonly invalidateSettledAnchor = (): void => {
     this.settledAnchor = null;
@@ -317,7 +326,7 @@ export class ViewController {
   };
 
   private captureSettledAnchor(preview: HTMLElement, root: Element | null, protectResize = false): void {
-    const anchor = this.capturePreviewAnchor("pre-resize-anchor");
+    const anchor = this.capturePreviewAnchor();
     this.invalidateSettledAnchor();
     if (anchor === null || anchor.width !== this.settledPreviewWidth) return;
     this.settledAnchor = { anchor, root, scrollTop: preview.scrollTop };
@@ -330,8 +339,6 @@ export class ViewController {
       this.cancelResizeCleanup();
       this.resizeEpoch += 1;
       this.options.workspace.dataset["resizeEpoch"] = String(this.resizeEpoch);
-      this.options.editorScroll?.dispatchEvent(new Event("resizeepochchange"));
-      window.recordResizeTrace?.("epoch-start");
       this.scrollendGeneration += 1;
       this.resizeAnchor = this.settledAnchor;
       const snapshot = this.resizeAnchor;
@@ -340,7 +347,7 @@ export class ViewController {
         // A resize event can arrive after the pane already reflowed. Refresh the
         // baseline only while its measured width still matches.
         if (viewport.width === snapshot.anchor.width) {
-          const anchor = this.capturePreviewAnchor("resize-start-anchor", viewport);
+          const anchor = this.capturePreviewAnchor(viewport);
           this.resizeAnchor = anchor === null ? null : { ...snapshot, anchor };
         }
       }
@@ -355,20 +362,19 @@ export class ViewController {
     // The OS can leave full screen by itself; focus mode must follow it.
     if (document.fullscreenElement === null && this.focusMode) {
       document.body.classList.remove("focus-mode");
-      this.refreshPreviewWidth();
+      this.refreshAfterPaneChange();
     }
   };
 
   private readonly nativeFullScreenChanged = (fullScreen: boolean): void => {
     if (!fullScreen && this.focusMode) {
       document.body.classList.remove("focus-mode");
-      this.refreshPreviewWidth();
+      this.refreshAfterPaneChange();
     }
   };
 
   private readonly finishResize = (): void => {
     this.resizeTimer = null;
-    window.recordResizeTrace?.("finish-resize");
     const previousWidth = this.settledPreviewWidth;
     let finalCheck: ResizeAnchor | null = null;
     if (this.mode === "split") {
@@ -391,9 +397,7 @@ export class ViewController {
         this.correctSettlingPreview(finalCheck);
       }
       this.cancelResizeCleanup();
-      window.recordResizeTrace?.("epoch-clear");
       delete this.options.workspace.dataset["resizeEpoch"];
-      this.options.editorScroll?.dispatchEvent(new Event("resizeepochchange"));
     };
     // Layout can deliver editor scroll events after the first frame.
     // Keep input gating through the existing bounded settle window.
@@ -412,11 +416,8 @@ export class ViewController {
     const drift = bounds.top - viewport.top - offset;
     if (Math.abs(drift) < 1) return false;
     const target = scrollTop + drift;
-    window.recordResizeTrace?.("resize-settle-write", { block: (block as HTMLElement).dataset["blockId"], target });
     preview.scrollTop = target;
-    const moved = preview.scrollTop !== scrollTop;
     this.captureSettledAnchor(preview, root);
-    if (moved) preview.dispatchEvent(new Event("resizepreviewsettled"));
     return true;
   }
 
@@ -441,6 +442,10 @@ export class ViewController {
     window.removeEventListener("resize", this.resize);
     document.removeEventListener("fullscreenchange", this.fullScreenChanged);
     this.unsubscribeFullScreen?.();
+    const editor = this.options.editorScroll;
+    editor?.removeEventListener("wheel", this.forgetClampedEditorScroll);
+    editor?.removeEventListener("pointerdown", this.forgetClampedEditorScroll);
+    editor?.removeEventListener("keydown", this.editorNavigation, true);
     for (const pane of [this.options.editorScroll, this.options.preview]) {
       pane?.removeEventListener("keydown", this.cancelScrollRestore, true);
       pane?.removeEventListener("wheel", this.cancelScrollRestore);
@@ -448,11 +453,13 @@ export class ViewController {
     }
   };
 
-  private readonly cancelScrollRestore = (): void => {
-    this.resizeAnchor = null;
-    this.invalidateSettledAnchor();
+  private readonly cancelScrollRestore = (event?: Event): void => {
+    if (!event || event.currentTarget !== this.options.editorScroll) {
+      this.resizeAnchor = null;
+      this.invalidateSettledAnchor();
+      this.scrollendGeneration += 1;
+    }
     this.restoreGeneration += 1;
-    this.scrollendGeneration += 1;
     this.stopEditorWidthWatch?.();
     this.stopEditorWidthWatch = undefined;
   };
@@ -524,10 +531,7 @@ export class ViewController {
     }
   }
 
-  private capturePreviewAnchor(
-    event: "pre-resize-anchor" | "resize-start-anchor",
-    bounds?: DOMRect,
-  ): PreviewAnchor | null {
+  private capturePreviewAnchor(bounds?: DOMRect): PreviewAnchor | null {
     const preview = this.options.preview;
     if (preview === undefined) return null;
     const viewport = bounds ?? preview.getBoundingClientRect();
@@ -535,10 +539,6 @@ export class ViewController {
     if (block === null) return null;
     const blockTop = block.getBoundingClientRect().top;
     const offset = blockTop - viewport.top;
-    window.recordResizeTrace?.(event, {
-      block: (block as HTMLElement).dataset["blockId"], anchorOffset: offset, blockTop,
-      viewportTop: viewport.top, width: viewport.width, previewTop: preview.scrollTop,
-    });
     return { block, offset, preview, width: viewport.width };
   }
 
@@ -553,13 +553,6 @@ export class ViewController {
     const previewTop = anchor.preview.getBoundingClientRect().top;
     const before = anchor.preview.scrollTop;
     const target = before + (blockTop - previewTop - offset);
-    window.recordResizeTrace?.("restore-write", {
-      block: (anchor.block as HTMLElement).dataset["blockId"], target,
-    });
-    window.recordResizeTrace?.("anchor-at-restore", {
-      block: (anchor.block as HTMLElement).dataset["blockId"], target,
-      previewTop: before, blockTop, viewportTop: previewTop, anchorOffset: offset,
-    });
     anchor.preview.scrollTop = target;
     return target !== before && anchor.preview.scrollTop !== before;
   }

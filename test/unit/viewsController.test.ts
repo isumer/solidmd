@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+/* eslint-disable max-lines -- The view scenarios share simulated geometry, editor state and frame scheduling. */
 
 import { EditorState } from "@codemirror/state";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -52,12 +53,15 @@ function resizeFixture(initialWidth = 390) {
       return { ...rect(610, 390), top, y: top, height: 40, bottom: top + 40 };
     });
   });
-  const controller = new ViewController({ divider, preview, workspace });
+  const editorScroll = document.createElement("div");
+  const listen = vi.spyOn(editorScroll, "addEventListener");
+  const remove = vi.spyOn(editorScroll, "removeEventListener");
+  const controller = new ViewController({ divider, editorScroll, preview, workspace, leaveFullScreen: async () => undefined });
   vi.advanceTimersByTime(50);
   preview.scrollTop = 500;
   preview.dispatchEvent(new Event("scrollend"));
   vi.advanceTimersByTime(50);
-  return { controller, divider, preview, moveBlocks: (offset: number) => { shift = offset; } };
+  return { controller, divider, editorScroll, listen, remove, preview, workspace, moveBlocks: (offset: number) => { shift = offset; } };
 }
 
 function returningWidthFixture({ restoreShift = -112, endWidth = 490, clampRestore = false } = {}) {
@@ -86,6 +90,7 @@ function returningWidthFixture({ restoreShift = -112, endWidth = 490, clampResto
 
 type ResizeFixture = ReturnType<typeof resizeFixture>;
 
+/* eslint-disable-next-line max-lines-per-function -- The suite shares one setup for controller lifecycle tests. */
 describe("view controller", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -795,6 +800,7 @@ describe("view controller", () => {
     }
   });
 
+  /* eslint-disable-next-line max-lines-per-function -- Both consecutive resize writes use the same measured preview. */
   it("AC-R2-05: the trailing resize keeps the visible preview block fixed", () => {
     vi.useFakeTimers();
     try {
@@ -807,7 +813,6 @@ describe("view controller", () => {
       const block = document.createElement("div");
       block.className = "preview-block";
       block.dataset["blockId"] = "visible";
-      const readBlockDetail = vi.spyOn(block, "dataset", "get");
       page.append(block);
       preview.append(page);
       vi.spyOn(page, "getBoundingClientRect").mockReturnValue(rect(610, 390));
@@ -839,20 +844,97 @@ describe("view controller", () => {
       vi.advanceTimersByTime(500);
 
       expect(preview.scrollTop).toBe(530);
-      expect(readBlockDetail).not.toHaveBeenCalled();
       expect(measureEditor).not.toHaveBeenCalled();
       blockTop = 100;
-      const writes: { before: number; detail: unknown }[] = [];
-      window.recordResizeTrace = (event, detail) => {
-        if (event === "restore-write") writes.push({ before: preview.scrollTop, detail });
-      };
+      const writes: number[] = [];
+      let position = preview.scrollTop;
+      Object.defineProperty(preview, "scrollTop", {
+        configurable: true,
+        get: () => position,
+        set: (target: number) => { writes.push(target); position = target; },
+      });
       window.dispatchEvent(new Event("resize"));
       blockTop = 130;
       vi.advanceTimersByTime(500);
-      expect(writes).toEqual([{ before: 530, detail: { block: "visible", target: 560 } }]);
+      expect(writes).toEqual([560]);
       expect(preview.scrollTop).toBe(560);
     } finally {
-      delete window.recordResizeTrace;
+      window.dispatchEvent(new Event("pagehide"));
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["keydown", "wheel", "pointerdown"])("keeps the preview anchor after editor %s", (type) => {
+    vi.useFakeTimers();
+    try {
+      const { editorScroll, preview, moveBlocks } = resizeFixture();
+      editorScroll.dispatchEvent(type === "keydown" ? new KeyboardEvent(type, { key: "a" }) : new Event(type));
+      window.dispatchEvent(new Event("resize"));
+      moveBlocks(-30);
+      vi.advanceTimersByTime(500);
+      expect(preview.scrollTop).toBe(470);
+    } finally {
+      window.dispatchEvent(new Event("pagehide"));
+      vi.useRealTimers();
+    }
+  });
+
+  it("restores the preview offset across a double-click divider reset", () => {
+    vi.useFakeTimers();
+    try {
+      localStorage.setItem("view.dividerShare", "0.3");
+      const { divider, preview, workspace, moveBlocks } = resizeFixture();
+      vi.mocked(preview.getBoundingClientRect).mockImplementation(() => {
+        const custom = workspace.hasAttribute("data-divider-custom");
+        moveBlocks(custom ? 0 : 60);
+        return rect(610, custom ? 390 : 300);
+      });
+      divider.dispatchEvent(new MouseEvent("dblclick"));
+      expect(preview.scrollTop).toBe(560);
+    } finally {
+      window.dispatchEvent(new Event("pagehide"));
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["drag", "focus exit"])("anchors the next resize after %s without another scroll", async (action) => {
+    vi.useFakeTimers();
+    try {
+      const { controller, divider, workspace, preview, moveBlocks } = resizeFixture();
+      vi.mocked(preview.getBoundingClientRect).mockReturnValue(rect(610, 340));
+      if (action === "drag") {
+        vi.spyOn(workspace, "getBoundingClientRect").mockReturnValue(rect(0, 1000));
+        divider.dispatchEvent(new MouseEvent("pointerdown"));
+        window.dispatchEvent(new MouseEvent("pointermove", { clientX: 454 }));
+        window.dispatchEvent(new MouseEvent("pointerup"));
+      } else {
+        document.body.classList.add("focus-mode");
+        await controller.leaveFocusMode();
+        expect(document.body.classList.contains("focus-mode")).toBe(false);
+      }
+      vi.mocked(preview.getBoundingClientRect).mockReturnValue(rect(610, 310));
+      moveBlocks(-30);
+      window.dispatchEvent(new Event("resize"));
+      vi.advanceTimersByTime(500);
+      expect(preview.scrollTop).toBe(470);
+    } finally {
+      document.body.classList.remove("focus-mode");
+      window.dispatchEvent(new Event("pagehide"));
+      vi.useRealTimers();
+    }
+  });
+
+  it("detaches every editor input handler on pagehide", () => {
+    vi.useFakeTimers();
+    try {
+      const { listen, remove } = resizeFixture();
+      window.dispatchEvent(new Event("pagehide"));
+      expect(listen.mock.calls.length).toBeGreaterThan(0);
+      for (const [type, listener, options] of listen.mock.calls) {
+        if (options === true) expect(remove).toHaveBeenCalledWith(type, listener, true);
+        else expect(remove).toHaveBeenCalledWith(type, listener);
+      }
+    } finally {
       vi.useRealTimers();
     }
   });

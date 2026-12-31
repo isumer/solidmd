@@ -7,6 +7,7 @@ import { probeResizePosition } from "./resizePosition";
 import { startResizeTrace } from "./resizeTrace";
 
 for (const scenario of ["narrow", "return", "grow", "shrink", "before-resize", "repeat-late", "return-before-finish", "return-after-finish", "return-after-no-drift"] as const) {
+  /* eslint-disable-next-line max-lines-per-function, complexity -- Each native resize scenario uses one window and one ordered sequence of geometry checks. */
   test(`resize preserves the settled preview block (${scenario})`, async () => {
     test.setTimeout(120_000);
     const repeated = scenario === "repeat-late";
@@ -75,7 +76,7 @@ for (const scenario of ["narrow", "return", "grow", "shrink", "before-resize", "
         expect(current.position).not.toEqual(baseline.position);
         expected = current.position;
       }
-      const control = await preview.evaluateHandle((pane, { blockId, mode, startWidth, narrowWidth }) => {
+      const control = await preview.evaluateHandle((pane, { blockId, mode, startWidth, narrowWidth, observer }) => {
         const block = pane.querySelector<HTMLElement>(`[data-block-id="${blockId}"]`);
         const previewPage = block?.closest<HTMLElement>(".preview-page");
         const precedingPage = previewPage?.previousElementSibling;
@@ -106,10 +107,8 @@ for (const scenario of ["narrow", "return", "grow", "shrink", "before-resize", "
           precedingPage.style.paddingBottom = "112px";
           after = read();
         };
-        const record = window.recordResizeTrace;
-        window.recordResizeTrace = (name, detail) => {
-          record?.(name, detail);
-          if (name !== "restore-write" || !mode.startsWith("return-after-") ||
+        observer.afterRestore(() => {
+          if (!mode.startsWith("return-after-") ||
               innerWidth !== startWidth || late === undefined || interrupted) return;
           interrupted = true;
           requestAnimationFrame(() => {
@@ -131,7 +130,7 @@ for (const scenario of ["narrow", "return", "grow", "shrink", "before-resize", "
             notice.observe(previewPage, { box: "border-box" });
             previewPage.style.paddingBottom = "6px";
           });
-        };
+        });
         const onResize = () => {
           if (innerWidth === narrowWidth && first === undefined) {
             first = read();
@@ -153,11 +152,11 @@ for (const scenario of ["narrow", "return", "grow", "shrink", "before-resize", "
           read: () => ({ before, first, late, moved, beforeReturn, after, unchanged, firstPageGrowth, final: read() }),
           stop: () => {
             notice?.disconnect();
-            window.recordResizeTrace = record;
+            observer.afterRestore();
             window.removeEventListener("resize", onResize);
           },
         };
-      }, { blockId: baseline.position.blockId, mode: scenario, startWidth, narrowWidth });
+      }, { blockId: baseline.position.blockId, mode: scenario, startWidth, narrowWidth, observer: trace });
       try {
         const resize = (width: number, contentHeight: number) => application.evaluate(({ BrowserWindow }, target) => {
           const editorWindow = BrowserWindow.getAllWindows()[0];
@@ -170,6 +169,9 @@ for (const scenario of ["narrow", "return", "grow", "shrink", "before-resize", "
           await page.waitForFunction((observer) =>
             observer.read().entries.some(([event]) => event === "restore-write"), trace);
           await expect.poll(() => page.locator("#workspace").getAttribute("data-resize-epoch")).toBeNull();
+          const first = await preview.evaluate(probeResizePosition, null);
+          if (first.phase !== "baseline") throw new Error("Missing first restore position");
+          expect(first.position).toEqual(expected);
         }
         await resize(narrowWidth, height);
         await page.waitForFunction((target) => innerWidth === target &&
@@ -201,7 +203,7 @@ for (const scenario of ["narrow", "return", "grow", "shrink", "before-resize", "
           expect(secondEpoch).toBeGreaterThan(0);
           expect(firstClear).toBeLessThan(secondEpoch);
           expect(firstClear).toBeGreaterThan(firstEpoch);
-          expect(firstRestore?.[2]).toMatchObject({ block: expected.blockId, target: baseline.geometry.scrollTop });
+          expect(firstRestore?.[2]).toMatchObject({ target: baseline.geometry.scrollTop });
         }
         if (scenario === "grow" || scenario === "shrink" || repeated) {
           expect(samples.late?.epoch).toBe(samples.first?.epoch);
@@ -222,7 +224,7 @@ for (const scenario of ["narrow", "return", "grow", "shrink", "before-resize", "
             const correction = corrections[0];
             if (!correction) throw new Error("Missing settling correction");
             expect(events.entries.some(([name, at]) => name === "epoch-clear" && at > correction[1])).toBe(true);
-            expect(events.entries.filter(([name, at]) => name === "preview-to-editor-write" && at >= correction[1]))
+            expect(events.entries.filter(([name, at]) => name === "editor-write" && at >= correction[1]))
               .toHaveLength(0);
             expect(samples.after?.epoch).toBeDefined();
             expect((samples.after?.offset ?? 0) - (samples.beforeReturn?.offset ?? 0)).toBeCloseTo(112, 0);
