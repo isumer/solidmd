@@ -102,7 +102,7 @@ describe("view controller", () => {
       frames.push(callback);
       return frames.length;
     });
-    vi.spyOn(editor, "getBoundingClientRect").mockReturnValue(rect(220, 390));
+    const measureEditor = vi.spyOn(editor, "getBoundingClientRect").mockReturnValue(rect(220, 390));
     const measurePreview = vi.spyOn(preview, "getBoundingClientRect");
     measurePreview.mockReturnValue(rect(610, 390));
 
@@ -119,7 +119,11 @@ describe("view controller", () => {
       frames[0]?.(0);
       expect(measurePreview).not.toHaveBeenCalled();
       frames[1]?.(16);
-      expect(workspace.dataset["stablePaneWidths"]).toBe("true");
+      expect(measurePreview).toHaveBeenCalledOnce();
+      expect(measureEditor).not.toHaveBeenCalled();
+      expect(workspace.dataset["stablePaneWidths"]).toBeUndefined();
+      expect(workspace.style.getPropertyValue("--editor-resize-width")).toBe("");
+      expect(workspace.style.getPropertyValue("--preview-resize-width")).toBe("");
     } finally {
       vi.unstubAllGlobals();
     }
@@ -166,25 +170,6 @@ describe("view controller", () => {
     divider.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
     expect(workspace.style.getPropertyValue("--editor-share")).toBe("50%");
     expect(localStorage.getItem("view.dividerShare")).toBe("0.5");
-  });
-
-  it("AC-R2-02: a drag resizes the panes past the frozen widths", () => {
-    const { divider, workspace } = fixture();
-    const editor = document.querySelector<HTMLElement>("#editor");
-    const preview = document.querySelector<HTMLElement>("#preview");
-    if (editor === null || preview === null) throw new Error("Missing pane fixture");
-    vi.spyOn(workspace, "getBoundingClientRect").mockReturnValue(rect(0, 1_000));
-    vi.spyOn(editor, "getBoundingClientRect").mockReturnValue(rect(220, 390));
-    vi.spyOn(preview, "getBoundingClientRect").mockReturnValue(rect(610, 390));
-    new ViewController({ divider, preview, workspace });
-    expect(workspace.dataset["stablePaneWidths"]).toBe("true");
-
-    divider.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
-    expect(workspace.dataset["stablePaneWidths"]).toBeUndefined();
-
-    window.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 454 }));
-    window.dispatchEvent(new MouseEvent("pointerup", { bubbles: true }));
-    expect(workspace.dataset["stablePaneWidths"]).toBe("true");
   });
 
   it("AC-R2-02: restores a valid divider position", () => {
@@ -825,13 +810,10 @@ describe("view controller", () => {
       const readBlockDetail = vi.spyOn(block, "dataset", "get");
       page.append(block);
       preview.append(page);
+      vi.spyOn(page, "getBoundingClientRect").mockReturnValue(rect(610, 390));
       let blockTop = 100;
-      let finishing = false;
       vi.spyOn(workspace, "getBoundingClientRect").mockReturnValue(rect(0, 1_000));
-      vi.spyOn(editor, "getBoundingClientRect").mockImplementation(() => {
-        if (finishing) blockTop = 130;
-        return rect(220, 390);
-      });
+      const measureEditor = vi.spyOn(editor, "getBoundingClientRect").mockReturnValue(rect(220, 390));
       vi.spyOn(divider, "getBoundingClientRect").mockReturnValue(rect(607, 6));
       vi.spyOn(preview, "getBoundingClientRect").mockReturnValue(rect(610, 390));
       vi.spyOn(block, "getBoundingClientRect").mockImplementation(() => ({
@@ -848,20 +830,24 @@ describe("view controller", () => {
         value: 500,
         writable: true,
       });
-      finishing = true;
+      preview.dispatchEvent(new Event("scrollend"));
+      vi.advanceTimersByTime(50);
 
       window.dispatchEvent(new Event("resize"));
       window.dispatchEvent(new Event("resize"));
+      blockTop = 130;
       vi.advanceTimersByTime(500);
 
       expect(preview.scrollTop).toBe(530);
       expect(readBlockDetail).not.toHaveBeenCalled();
+      expect(measureEditor).not.toHaveBeenCalled();
       blockTop = 100;
       const writes: { before: number; detail: unknown }[] = [];
       window.recordResizeTrace = (event, detail) => {
         if (event === "restore-write") writes.push({ before: preview.scrollTop, detail });
       };
       window.dispatchEvent(new Event("resize"));
+      blockTop = 130;
       vi.advanceTimersByTime(500);
       expect(writes).toEqual([{ before: 530, detail: { block: "visible", target: 560 } }]);
       expect(preview.scrollTop).toBe(560);
@@ -1381,8 +1367,7 @@ describe("view controller", () => {
     try {
       const { divider, workspace } = fixture();
       const preview = workspace.querySelector<HTMLElement>("#preview");
-      const editor = workspace.querySelector<HTMLElement>("#editor");
-      if (!preview || !editor) throw new Error("Missing panes");
+      if (!preview) throw new Error("Missing preview");
       const block = document.createElement("div");
       block.className = "preview-block";
       preview.append(block);
@@ -1395,12 +1380,11 @@ describe("view controller", () => {
       new ViewController({ divider, preview, workspace });
       vi.advanceTimersByTime(50);
       preview.scrollTop = 500;
-      vi.spyOn(editor, "getBoundingClientRect").mockImplementation(() => {
-        height = 35;
-        return rect(220, 390);
-      });
+      preview.dispatchEvent(new Event("scrollend"));
+      vi.advanceTimersByTime(50);
 
       window.dispatchEvent(new Event("resize"));
+      height = 35;
       vi.advanceTimersByTime(500);
 
       expect(preview.scrollTop).toBe(474);
@@ -1414,9 +1398,8 @@ describe("view controller", () => {
     vi.useFakeTimers();
     try {
       const { divider, workspace } = fixture();
-      const editor = document.querySelector<HTMLElement>("#editor");
       const preview = document.querySelector<HTMLElement>("#preview");
-      if (editor === null || preview === null) throw new Error("Missing pane fixture");
+      if (preview === null) throw new Error("Missing pane fixture");
       const doc = document.createElement("div");
       doc.className = "preview-document";
       const sectionAbove = document.createElement("div");
@@ -1442,7 +1425,6 @@ describe("view controller", () => {
       preview.append(doc);
 
       let anchorTop = -52;
-      let finishing = false;
       const box = (top: number, height: number): DOMRect => ({
         ...rect(610, 394),
         bottom: top + height,
@@ -1451,10 +1433,6 @@ describe("view controller", () => {
         y: top,
       });
       vi.spyOn(workspace, "getBoundingClientRect").mockReturnValue(rect(0, 1_000));
-      vi.spyOn(editor, "getBoundingClientRect").mockImplementation(() => {
-        if (finishing) anchorTop = -22;
-        return rect(220, 394);
-      });
       vi.spyOn(preview, "getBoundingClientRect").mockReturnValue(box(0, 677));
       vi.spyOn(doc, "getBoundingClientRect").mockReturnValue(box(-133_000, 270_000));
       vi.spyOn(sectionAbove, "getBoundingClientRect").mockReturnValue(box(-133_000, 100_000));
@@ -1471,9 +1449,11 @@ describe("view controller", () => {
 
       new ViewController({ divider, preview, workspace });
       vi.advanceTimersByTime(50);
-      finishing = true;
+      preview.dispatchEvent(new Event("scrollend"));
+      vi.advanceTimersByTime(50);
 
       window.dispatchEvent(new Event("resize"));
+      anchorTop = -22;
       vi.advanceTimersByTime(500);
 
       expect(skippedBlockRect).not.toHaveBeenCalled();

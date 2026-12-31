@@ -48,12 +48,8 @@ function firstVisibleBlock(
 }
 
 export function visiblePreviewBlock(
-  preview: HTMLElement, top = preview.getBoundingClientRect().top, scanFallback = true,
+  preview: HTMLElement, top = preview.getBoundingClientRect().top,
 ): Element | null {
   let bottom: number | undefined;
-  const block = firstVisibleBlock(preview, top, () => (bottom ??= preview.getBoundingClientRect().bottom));
-  if (block !== null || !scanFallback) return block;
-  return [...preview.querySelectorAll(".preview-block")]
-    .find((candidate) => candidate.checkVisibility?.(autoVisibility) !== false &&
-      candidate.getBoundingClientRect().bottom > top) ?? null;
+  return firstVisibleBlock(preview, top, () => (bottom ??= preview.getBoundingClientRect().bottom));
 }

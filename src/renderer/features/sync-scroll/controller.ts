@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- The two scroll directions share frame ownership, resize state and the page geometry cache. */
 import type {} from "../../core/resizeTrace";
 import {
   previewTopForLine,
@@ -5,6 +6,7 @@ import {
   type PageGeometry,
   type SyncAnchor,
 } from "./mapping";
+import { PreparedPageStyles } from "./preparedPageStyles";
 import { resizeScrollDirection } from "./resizeInput";
 
 const ENABLED_STORAGE_KEY = "syncScroll.enabled";
@@ -39,6 +41,11 @@ interface DeferredSectionGeometry {
   liveHeight: number | undefined;
 }
 
+interface PreviewVisibilitySubscription {
+  flush(): void;
+  disconnect(): void;
+}
+
 export interface SyncScrollControllerOptions {
   readonly blockLine: (element: HTMLElement) => number;
   readonly editorScroll: HTMLElement;
@@ -46,7 +53,12 @@ export interface SyncScrollControllerOptions {
   readonly getResizeEpoch?: () => string | undefined;
   readonly isActive?: () => boolean;
   readonly preview: HTMLElement;
+  readonly previewVisibility?: {
+    isHidden(): boolean;
+    observe(changed: () => void): PreviewVisibilitySubscription;
+  };
   readonly requestFrame?: (callback: FrameRequestCallback) => number;
+  readonly isBlankSourceLine?: (line: number) => boolean;
   readonly sourceLineAtEditorTop: () => number;
   readonly scrollEditorToLine: (line: number) => void;
 }
@@ -57,6 +69,7 @@ export class SyncScrollController {
   private pendingEditorFrame: (() => void) | null = null;
   private previewFrame: { readonly epoch: string | undefined } | null = null;
   private pendingRefresh: (() => void) | null = null;
+  private previewGeometryNeedsRefresh = false;
   private readEditorAnchorTop: (() => number | null) | null = null;
   private editorLayoutTop: number | null = null;
   private editorWriteTop: number | null = null;
@@ -70,12 +83,12 @@ export class SyncScrollController {
   private readonly pageSet = new Set<HTMLElement>();
   private readonly pendingPages = new Set<HTMLElement>();
   private readonly backgroundPages = new Set<HTMLElement>();
-  private readonly sectionEndOffsets = new WeakMap<HTMLElement, number>();
+  private sectionEndOffsets = new WeakMap<HTMLElement, number>();
   private readonly deferredPages = new Set<HTMLElement>();
   // A provisional cache entry needs a real boundary only if it participates in interpolation.
   private readonly unmeasuredPages = new Set<HTMLElement>();
   private deferredSections = new Map<HTMLElement, DeferredSectionGeometry>();
-  private readonly measuredPages = new WeakMap<
+  private measuredPages = new WeakMap<
     HTMLElement, { width: number; pageWidth: number; geometry: PageGeometry }
   >();
   private pageGeometry: PageGeometry[] = [];
@@ -87,17 +100,25 @@ export class SyncScrollController {
   private lastPreviewLine: number | null = null;
   private previewCanDriveEditor = true;
   private resizeInput: ResizeScrollPermit | null = null;
+  private observedResizeEpoch: string | undefined;
   private editorResizePosition: { epoch: string; top: number } | null = null;
   private readonly blockedResizeTop: Record<SyncPane, number | undefined> = { editor: undefined, preview: undefined };
+  private readonly preparedPageStyles: PreparedPageStyles;
   private disposed = false;
   private readonly requestFrame: (callback: FrameRequestCallback) => number;
   private readonly isActive: () => boolean;
   private readonly mutationObserver: MutationObserver;
   private readonly resizeObserver: ResizeObserver | null;
+  private readonly previewVisibilitySubscription: PreviewVisibilitySubscription | undefined;
 
   constructor(private readonly options: SyncScrollControllerOptions) {
     this.requestFrame = options.requestFrame ?? ((callback) => requestAnimationFrame(callback));
-    this.isActive = options.isActive ?? (() => true);
+    this.isActive = () => !options.previewVisibility?.isHidden() && (options.isActive?.() ?? true);
+    this.preparedPageStyles = new PreparedPageStyles(
+      (callback) => this.requestFrame(callback),
+      () => this.isActive(),
+    );
+    this.observedResizeEpoch = options.getResizeEpoch?.();
     this.documentRoot = options.preview.firstElementChild;
     window.addEventListener("pagehide", this.onPageHide, { once: true });
     options.editorScroll.addEventListener("scroll", this.onEditorScroll, { passive: true });
@@ -124,6 +145,7 @@ export class SyncScrollController {
       ? null
       : new ResizeObserver(() => this.scheduleDelayedRefresh(true));
     this.resizeObserver?.observe(options.preview);
+    this.previewVisibilitySubscription = options.previewVisibility?.observe(this.onPreviewVisibilityChanged);
     this.scheduleAnchorRefresh();
   }
 
@@ -132,6 +154,7 @@ export class SyncScrollController {
   }
 
   setEnabled(enabled: boolean): void {
+    this.preparedPageStyles.clear();
     this.enabled = enabled;
     this.cancelResizePreviewMove();
     this.invalidateEditorAnchor();
@@ -151,6 +174,8 @@ export class SyncScrollController {
   }
 
   refreshAnchors(): void {
+    if (this.options.previewVisibility?.isHidden()) return;
+    this.previewGeometryNeedsRefresh = false;
     this.visiblePageGeometry = null;
     const preview = this.options.preview;
     const previewTop = preview.getBoundingClientRect().top;
@@ -166,6 +191,7 @@ export class SyncScrollController {
   }
 
   dispose(): void {
+    this.preparedPageStyles.clear();
     this.disposed = true;
     this.cancelResizePreviewMove();
     this.unmeasuredPages.clear();
@@ -193,14 +219,54 @@ export class SyncScrollController {
     );
     this.mutationObserver.disconnect();
     this.resizeObserver?.disconnect();
-    if (this.anchorTimer !== null) clearTimeout(this.anchorTimer);
+    this.previewVisibilitySubscription?.disconnect();
+    this.cancelAnchorRefresh();
   }
+
+  private readonly onPreviewVisibilityChanged = (): void => {
+    this.preparedPageStyles.clear();
+    this.pendingEditorFrame = null;
+    this.cancelResizePreviewMove();
+    this.previewFrame = null;
+    this.cancelAnchorRefresh();
+    this.invalidateEditorAnchor();
+    this.editorWriteTop = null;
+    this.editorTargetLine = null;
+    this.previewWriteTop = null;
+    this.previewTargetTop = null;
+    this.advancedPreviewTop = null;
+    this.lastPreviewLine = null;
+    this.closingPreviewTop = undefined;
+    this.editorResizePosition = null;
+    this.resizeInput = null;
+    this.blockedResizeTop.editor = undefined;
+    this.blockedResizeTop.preview = undefined;
+    this.previewCanDriveEditor = true;
+    delete this.options.preview.dataset["syncScrollOwner"];
+
+    this.previewGeometryNeedsRefresh = true;
+    this.anchors = [];
+    this.pageGeometry = [];
+    this.visiblePageGeometry = null;
+    this.deferredPages.clear();
+    this.unmeasuredPages.clear();
+    this.deferredSections.clear();
+    this.backgroundPages.clear();
+    this.sectionEndOffsets = new WeakMap();
+    this.measuredPages = new WeakMap();
+    this.scheduleAnchorRefresh();
+  };
 
   private readonly onPageHide = (): void => this.dispose();
 
   private readonly onResizeEpochChange = (): void => {
-    this.invalidateEditorAnchor();
+    this.preparedPageStyles.clear();
     const epoch = this.options.getResizeEpoch?.();
+    const previousEpoch = this.observedResizeEpoch;
+    // Visibility resets editor geometry, but resize ownership spans hide and reveal.
+    this.observedResizeEpoch = epoch;
+    if (this.options.previewVisibility?.isHidden()) return;
+    this.invalidateEditorAnchor();
     if (this.previewFrame !== null && this.previewFrame.epoch !== epoch) this.previewFrame = null;
     if (epoch !== undefined) {
       this.cancelResizePreviewMove();
@@ -212,7 +278,7 @@ export class SyncScrollController {
     const position = this.editorResizePosition;
     this.editorResizePosition = null;
     const move = this.resizePreviewMove;
-    if (move !== null && position?.epoch === move.epoch) this.closeResizePreview(move);
+    if (move !== null && move.epoch === previousEpoch) this.closeResizePreview(move);
     if (position === null || !this.enabled || !this.isActive()) return;
     const top = this.options.editorScroll.scrollTop;
     if (position.top === top) return;
@@ -283,7 +349,9 @@ export class SyncScrollController {
     }
   }
 
+  // eslint-disable-next-line max-lines-per-function -- Keep input acceptance and the frame that owns the preview write in the same closure.
   private readonly onEditorScroll = (event: Event): void => {
+    this.previewVisibilitySubscription?.flush();
     if (!this.enabled || !this.isActive() || this.pendingEditorFrame !== null) return;
     const top = this.options.editorScroll.scrollTop;
     if (top === this.editorLayoutTop && this.options.preview.firstElementChild === this.documentRoot) return;
@@ -305,32 +373,43 @@ export class SyncScrollController {
       window.recordResizeTrace?.("editor-sync-frame", { epoch: this.options.getResizeEpoch?.() });
       if (this.disposed || !this.enabled || !this.isActive() ||
         this.options.getResizeEpoch?.() !== epoch) return;
+      this.refreshRevealedPreview();
       const line = this.options.sourceLineAtEditorTop();
       if (this.editorTargetLine !== null && Math.abs(line - this.editorTargetLine) <= 1) return;
       this.editorTargetLine = null;
       this.previewTargetTop = null;
       this.lastPreviewLine = null;
-      const target = previewTopForLine(
-        this.anchorsForLine(line),
-        line,
-        this.previewMaxTop,
-      );
-      window.recordResizeTrace?.("editor-sync-write", { epoch, line, target });
-      window.recordScrollPositionTrace?.("editor-to-preview-write", {
-        epoch, line, target, editorTop: this.options.editorScroll.scrollTop,
-        previewTop: this.options.preview.scrollTop,
-      });
-      const preview = this.options.preview;
-      const previousTop = preview.scrollTop;
-      const previousOwner = preview.dataset["syncScrollOwner"];
-      const claimOwnership = epoch === undefined && target !== previousTop && previousOwner !== "editor";
-      // Disable native anchoring before writing, but undo the claim if the browser clamps to the old position.
-      if (claimOwnership) preview.dataset["syncScrollOwner"] = "editor";
-      preview.scrollTop = target;
-      this.previewWriteTop = preview.scrollTop;
-      if (claimOwnership && this.previewWriteTop === previousTop) {
-        if (previousOwner === undefined) delete preview.dataset["syncScrollOwner"];
-        else preview.dataset["syncScrollOwner"] = previousOwner;
+      this.preparedPageStyles.clear();
+      try {
+        const target = previewTopForLine(
+          this.anchorsForLine(line, epoch === undefined),
+          line,
+          this.previewMaxTop,
+          epoch === undefined ? this.options.isBlankSourceLine : undefined,
+        );
+        window.recordResizeTrace?.("editor-sync-write", { epoch, line, target });
+        window.recordScrollPositionTrace?.("editor-to-preview-write", {
+          epoch, line, target, editorTop: this.options.editorScroll.scrollTop,
+          previewTop: this.options.preview.scrollTop,
+        });
+        const preview = this.options.preview;
+        const previousTop = preview.scrollTop;
+        const previousOwner = preview.dataset["syncScrollOwner"];
+        const claimOwnership = epoch === undefined && target !== previousTop && previousOwner !== "editor";
+        // Disable native anchoring before writing, but undo the claim if the browser clamps to the old position.
+        if (claimOwnership) preview.dataset["syncScrollOwner"] = "editor";
+        preview.scrollTop = target;
+        this.previewWriteTop = preview.scrollTop;
+        window.recordScrollPositionTrace?.("editor-to-preview-applied", {
+          previewTop: this.previewWriteTop,
+        });
+        if (claimOwnership && this.previewWriteTop === previousTop) {
+          if (previousOwner === undefined) delete preview.dataset["syncScrollOwner"];
+          else preview.dataset["syncScrollOwner"] = previousOwner;
+        }
+      } catch (error) {
+        this.preparedPageStyles.clear();
+        throw error;
       }
     };
     this.pendingEditorFrame = frame;
@@ -338,6 +417,9 @@ export class SyncScrollController {
   };
 
   private readonly onEditorInput = (event: Event): void => {
+    this.previewVisibilitySubscription?.flush();
+    if (event.type !== "pointermove") this.preparedPageStyles.clear();
+    if (this.options.previewVisibility?.isHidden()) return;
     this.cancelResizePreviewOnInput(event);
     if (event.isTrusted && event.type !== "pointermove") {
       window.recordResizeTrace?.("editor-input", {
@@ -360,6 +442,9 @@ export class SyncScrollController {
   };
 
   private readonly onPreviewInput = (event: Event): void => {
+    this.previewVisibilitySubscription?.flush();
+    if (event.type !== "pointermove") this.preparedPageStyles.clear();
+    if (this.options.previewVisibility?.isHidden()) return;
     this.cancelResizePreviewOnInput(event);
     if (event.isTrusted && event.type !== "pointermove") {
       window.recordResizeTrace?.("preview-input", {
@@ -424,7 +509,10 @@ export class SyncScrollController {
     this.previewTargetTop = null;
   };
 
+  // eslint-disable-next-line max-lines-per-function -- Keep resize ownership checks and the matching queued frame together.
   private readonly onPreviewScroll = (event: Event): void => {
+    this.previewVisibilitySubscription?.flush();
+    if (this.options.previewVisibility?.isHidden()) return;
     if (this.anchorTimer !== null) this.scheduleDelayedRefresh(true, 250);
     const preview = this.options.preview;
     const top = preview.scrollTop;
@@ -445,7 +533,7 @@ export class SyncScrollController {
     }
     this.previewWriteTop = null;
     if (!this.enabled || !this.isActive() || !this.previewCanDriveEditor ||
-      this.previewFrame !== null || !this.hasAnchors()) {
+      this.previewFrame !== null || (!this.hasAnchors() && !this.previewGeometryNeedsRefresh)) {
       return;
     }
     const epoch = this.options.getResizeEpoch?.();
@@ -477,6 +565,7 @@ export class SyncScrollController {
       if (this.previewFrame !== frame) return;
       this.previewFrame = null;
       window.recordResizeTrace?.("preview-sync-frame", { epoch: this.options.getResizeEpoch?.() });
+      this.refreshRevealedPreview();
       this.applyPreviewTarget(false, repeatsAdvancedTop);
     });
   };
@@ -555,6 +644,12 @@ export class SyncScrollController {
     return liveTop;
   }
 
+  private refreshRevealedPreview(): void {
+    if (!this.previewGeometryNeedsRefresh || !this.isActive()) return;
+    this.pendingRefresh = null;
+    this.refreshAnchors();
+  }
+
   private refreshAndReapply(): void {
     if (this.disposed || !this.isActive()) return;
     this.refreshAnchors();
@@ -567,7 +662,7 @@ export class SyncScrollController {
       this.anchors.length > 0;
   }
 
-  private anchorsForLine(line: number): readonly SyncAnchor[] {
+  private anchorsForLine(line: number, prepareTarget: boolean): readonly SyncAnchor[] {
     if (this.pageGeometry.length === 0) return this.anchors;
     let low = 0;
     let high = this.pageGeometry.length - 1;
@@ -577,7 +672,38 @@ export class SyncScrollController {
       if (geometry.sourceLine <= line) low = middle + 1;
       else high = middle - 1;
     }
-    return this.nearbyPageAnchors(Math.max(0, high), { sourceLine: line }) ?? [];
+    const index = Math.max(0, high);
+    const geometry = this.pageGeometry[index];
+    const prepared = prepareTarget && geometry !== undefined &&
+      (this.unmeasuredPages.has(geometry.page) ||
+        geometry.page.parentElement?.classList.contains("preview-section") === true &&
+        geometry.page.firstElementChild?.checkVisibility?.({ contentVisibilityAuto: true }) === false);
+    if (prepared) this.preparePage(geometry, index);
+    return this.nearbyPageAnchors(index, { sourceLine: line }, true, prepared) ?? [];
+  }
+
+  private preparePage(geometry: PageGeometry, index: number): void {
+    const page = geometry.page;
+    const pages = [page];
+    const section = page.parentElement;
+    const sectioned = section !== null && section.classList.contains("preview-section");
+    const viewportHeight = this.options.preview.clientHeight;
+    const withinApproach = geometry.top - viewportHeight - Math.min(geometry.height, viewportHeight);
+    for (let previous = index - 1; sectioned && previous >= 0; previous -= 1) {
+      const entry = this.pageGeometry[previous];
+      if (entry === undefined || entry.page.parentElement !== section ||
+        entry.top + entry.height <= withinApproach) break;
+      if (entry.page.firstElementChild?.checkVisibility?.({ contentVisibilityAuto: true }) === false) {
+        pages.push(entry.page);
+      }
+    }
+    const ancestors: HTMLElement[] = [];
+    if (sectioned) {
+      ancestors.push(section);
+      const chapter = section.parentElement;
+      if (chapter?.classList.contains("preview-chapter")) ancestors.push(chapter);
+    }
+    this.preparedPageStyles.open(pages, ancestors);
   }
 
   private lineForPreviewTop(
@@ -733,6 +859,7 @@ export class SyncScrollController {
       sourceLine: this.options.blockLine(first) + 1,
       blockTop: bounds.top + origin,
       blockHeight: bounds.height,
+      synthetic: true,
     } : undefined;
   }
 
@@ -740,6 +867,7 @@ export class SyncScrollController {
     index: number,
     position: { sourceLine: number } | { cachedTop: number; shift: number; duringResize: boolean },
     readDeferred = true,
+    prepared = false,
   ): readonly SyncAnchor[] | null {
     const anchors: SyncAnchor[] = [];
     for (let offset = 0; offset < 2; offset += 1) {
@@ -754,7 +882,7 @@ export class SyncScrollController {
           continue;
         }
         this.appendUnmeasuredBoundary(anchors, page, position);
-      } else if (readDeferred && this.deferredPages.has(page) &&
+      } else if (offset === 0 && prepared || readDeferred && this.deferredPages.has(page) &&
         ("sourceLine" in position || page.checkVisibility?.({ contentVisibilityAuto: true }) === true)) {
         // Read just the target and interpolation neighbour before the first write.
         const preview = this.options.preview;
@@ -801,8 +929,8 @@ export class SyncScrollController {
       ? Number.MAX_SAFE_INTEGER
       : this.options.blockLine(first) + 1;
     const top = bounds.top - previewTop + scrollTop;
-    const fallback = bounds.height > 0 && first !== null
-      ? [{ sourceLine, blockTop: top, blockHeight: bounds.height }]
+    const fallback: SyncAnchor[] = bounds.height > 0 && first !== null
+      ? [{ sourceLine, blockTop: top, blockHeight: bounds.height, synthetic: true }]
       : [];
     const anchors = blockAnchors.length > 0 ? blockAnchors : fallback;
     return {
@@ -829,7 +957,7 @@ export class SyncScrollController {
     const lineStep = previous === null
       ? 1
       : Math.max(1, lastLine - (this.options.blockLine(previous) + 1));
-    const terminal = { sourceLine: lastLine + lineStep, blockTop: bottom, blockHeight: 0 };
+    const terminal: SyncAnchor = { sourceLine: lastLine + lineStep, blockTop: bottom, blockHeight: 0, synthetic: true };
     return anchors.at(-1)?.blockTop !== undefined && bottom > (anchors.at(-1)?.blockTop ?? bottom)
       ? [...anchors, terminal]
       : anchors;
@@ -851,6 +979,7 @@ export class SyncScrollController {
       });
   }
 
+  // eslint-disable-next-line max-lines-per-function -- Carry section offsets and deferred page shifts in one ordered pass.
   private refreshPageGeometry(
     previewTop: number,
     scrollTop: number,
@@ -882,7 +1011,7 @@ export class SyncScrollController {
           next.push(measured);
         } else {
           const bounds = page.getBoundingClientRect();
-          const first = cached === undefined && !this.measuredPages.has(page)
+          const first = (cached === undefined || pageVisible === true) && !this.measuredPages.has(page)
             ? page.querySelector<HTMLElement>(".preview-block")
             : null;
           const unmeasured = first?.checkVisibility?.({ contentVisibilityAuto: true }) === false;
@@ -1017,6 +1146,7 @@ export class SyncScrollController {
   private onPreviewMutation(records: readonly MutationRecord[]): void {
     const nextRoot = this.options.preview.firstElementChild;
     if (nextRoot !== this.documentRoot) {
+      this.preparedPageStyles.clear();
       this.documentRoot = nextRoot;
       this.cancelResizePreviewMove();
       this.invalidateEditorAnchor();
@@ -1065,6 +1195,7 @@ export class SyncScrollController {
     const canContainPages = root === this.options.preview ||
       root instanceof HTMLElement &&
       (root.classList.contains("preview-section") ||
+        root.classList.contains("preview-chapter") ||
         root.classList.contains("preview-document"));
     if (!canContainPages) return;
     for (const page of root.querySelectorAll<HTMLElement>(".preview-page")) {
@@ -1097,8 +1228,16 @@ export class SyncScrollController {
     this.pageSet.add(page);
   }
 
+  private cancelAnchorRefresh(): void {
+    this.pendingRefresh = null;
+    if (this.anchorTimer !== null) {
+      clearTimeout(this.anchorTimer);
+      this.anchorTimer = null;
+    }
+  }
+
   private scheduleAnchorRefresh(): void {
-    if (this.pendingRefresh !== null) return;
+    if (this.disposed || this.options.previewVisibility?.isHidden() || this.pendingRefresh !== null) return;
     const refresh = (): void => {
       if (this.pendingRefresh !== refresh) return;
       this.pendingRefresh = null;
@@ -1134,6 +1273,7 @@ export class SyncScrollController {
   }
 
   private scheduleDelayedRefresh(restart = false, delay = 100): void {
+    if (this.disposed || this.options.previewVisibility?.isHidden()) return;
     if (this.anchorTimer !== null) {
       if (!restart) return;
       clearTimeout(this.anchorTimer);

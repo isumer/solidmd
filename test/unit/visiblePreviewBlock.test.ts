@@ -30,7 +30,7 @@ describe("visible preview block", () => {
       preview.append(trailingPage, nextPage);
     }
     const scan = vi.spyOn(preview, "querySelectorAll");
-    expect(visiblePreviewBlock(preview, 34, false)).toBe(target);
+    expect(visiblePreviewBlock(preview, 34)).toBe(target);
     expect(target.getBoundingClientRect().top - 34).toBe(10.015625);
 
     // Removing 434 px of trailing space sends the saved block above the viewport.
@@ -40,7 +40,7 @@ describe("visible preview block", () => {
     vi.mocked(nextPage.getBoundingClientRect).mockReturnValue(new DOMRect(0, -389.984375, 400, 539.984375));
     vi.mocked(before.getBoundingClientRect).mockReturnValue(trailingPage.getBoundingClientRect());
     vi.mocked(after.getBoundingClientRect).mockReturnValue(nextPage.getBoundingClientRect());
-    expect(visiblePreviewBlock(preview, 34, false)).toBe(later);
+    expect(visiblePreviewBlock(preview, 34)).toBe(later);
     expect(later.getBoundingClientRect().top - 34).toBe(-9);
     expect(scan).not.toHaveBeenCalled();
   });
@@ -56,7 +56,7 @@ describe("visible preview block", () => {
     const target = box("preview-block", 20, 40);
     next.append(target);
     preview.append(empty, hidden, next);
-    expect(visiblePreviewBlock(preview, 0, false)).toBe(target);
+    expect(visiblePreviewBlock(preview, 0)).toBe(target);
     expect(hiddenBlock.getBoundingClientRect).not.toHaveBeenCalled();
   });
 
@@ -72,7 +72,7 @@ describe("visible preview block", () => {
       const target = box("preview-block", 10, 90);
       visible.append(target);
       preview.append(skipped, visible);
-      expect(visiblePreviewBlock(preview, 0, false)).toBe(target);
+      expect(visiblePreviewBlock(preview, 0)).toBe(target);
       expect(skippedBlock.getBoundingClientRect).not.toHaveBeenCalled();
     },
   );
@@ -84,12 +84,12 @@ describe("visible preview block", () => {
     const block = box("preview-block", 100, 200);
     beyond.append(block);
     preview.append(end, beyond);
-    expect(visiblePreviewBlock(preview, 0, false)).toBeNull();
+    expect(visiblePreviewBlock(preview, 0)).toBeNull();
     expect(block.getBoundingClientRect).not.toHaveBeenCalled();
     beyond.remove();
-    expect(visiblePreviewBlock(preview, 0, false)).toBeNull();
+    expect(visiblePreviewBlock(preview, 0)).toBeNull();
     end.remove();
-    expect(visiblePreviewBlock(preview, 0, false)).toBeNull();
+    expect(visiblePreviewBlock(preview, 0)).toBeNull();
   });
 
   it("keeps the first intersecting block and bounds reads in a large document", () => {
@@ -102,7 +102,7 @@ describe("visible preview block", () => {
     });
     preview.append(...pages);
     const scan = vi.spyOn(preview, "querySelectorAll");
-    expect(visiblePreviewBlock(preview, 0, false)).toBe(pages[512]?.firstElementChild);
+    expect(visiblePreviewBlock(preview, 0)).toBe(pages[512]?.firstElementChild);
     expect(pages.reduce((count, page) => count + vi.mocked(page.getBoundingClientRect).mock.calls.length, 0))
       .toBeLessThanOrEqual(12);
     expect(pages[513]?.firstElementChild?.getBoundingClientRect).not.toHaveBeenCalled();

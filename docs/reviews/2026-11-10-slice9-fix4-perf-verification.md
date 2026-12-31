@@ -92,4 +92,3 @@ The coverage ratchet passed all four metrics.
 Type checking passed after the final test edits.
 
 `viewsController.test.ts` exceeds 400 lines because its scenarios share one DOM fixture.
-

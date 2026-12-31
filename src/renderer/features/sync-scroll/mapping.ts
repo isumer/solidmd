@@ -2,6 +2,7 @@ export interface SyncAnchor {
   readonly sourceLine: number;
   readonly blockTop: number;
   readonly blockHeight: number;
+  readonly synthetic?: true;
 }
 
 export interface PageGeometry {
@@ -56,6 +57,7 @@ export function previewTopForLine(
   anchors: readonly SyncAnchor[],
   sourceLine: number,
   maxTop: number,
+  isBlankSourceLine?: (line: number) => boolean,
 ): number {
   const first = anchors[0];
   const last = anchors[anchors.length - 1];
@@ -74,6 +76,12 @@ export function previewTopForLine(
   const next = anchors[anchorIndex + 1];
   if (anchor === undefined || next === undefined) {
     return 0;
+  }
+  // A source separator has no preview geometry. Use the adjacent rendered block
+  // when it starts on the following line, rather than landing inside the old block.
+  if (sourceLine > anchor.sourceLine && next.sourceLine === sourceLine + 1 &&
+    !next.synthetic && next.blockHeight > 0 && isBlankSourceLine?.(sourceLine)) {
+    return clampTop(next.blockTop, maxTop);
   }
   const progress =
     (sourceLine - anchor.sourceLine) / (next.sourceLine - anchor.sourceLine);

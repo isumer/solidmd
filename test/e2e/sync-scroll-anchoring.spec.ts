@@ -3,6 +3,7 @@ import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 
 import { closeEditor, launchEditor, repositoryRoot } from "./helpers";
+import { waitForSettledSplitPaneWidths } from "./splitPaneWidths";
 
 const source = path.join(repositoryRoot, "test/fixtures/views/sync-scroll.md");
 
@@ -29,11 +30,7 @@ for (const delta of [469, -469]) {
         container.before(spacer);
       }, Math.max(0, -delta));
 
-      await expect.poll(() => page.evaluate(() => {
-        const workspace = document.querySelector<HTMLElement>("#workspace");
-        return workspace !== null && workspace.dataset["stablePaneWidths"] === "true" &&
-          !workspace.hasAttribute("data-resize-epoch");
-      }), { timeout: 2_000 }).toBe(true);
+      await waitForSettledSplitPaneWidths(page);
       await page.getByTestId("editor").locator(".cm-scroller").evaluate((editor) => {
         const line = editor.querySelector(".cm-line");
         if (!line) throw new Error("The editor has no visible line");

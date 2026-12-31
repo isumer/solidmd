@@ -49,10 +49,10 @@ getResizeEpoch?: () => string | undefined, captureEditorAnchor?: () => () => num
   const pages: PageFixture[] = [];
   let blockRectCount = 0;
   let pageRectCount = 0;
-  const addPage = (fixture: PageFixture, blockCount = 1): void => {
+  const addPage = (fixture: PageFixture, blockCount = 1, parent = root, index = pages.length): void => {
     const page = document.createElement("div");
     page.className = "preview-page";
-    pages.push(fixture);
+    pages.splice(index, 0, fixture);
     vi.spyOn(page, "getBoundingClientRect").mockImplementation(() => {
       recordLayoutRead();
       pageRectCount += 1;
@@ -79,7 +79,7 @@ getResizeEpoch?: () => string | undefined, captureEditorAnchor?: () => () => num
       });
       page.append(block);
     }
-    root.append(page);
+    parent.append(page);
   };
   for (const fixture of initial) addPage(fixture, initialBlockCount);
   const frames: FrameRequestCallback[] = [];
@@ -164,6 +164,45 @@ describe("resize scroll input", () => {
 });
 
 describe("sync scroll controller", () => {
+  it("does not read geometry or schedule refresh while the preview is hidden", () => {
+    vi.useFakeTimers();
+    const editorScroll = document.createElement("div");
+    const preview = document.createElement("div");
+    const page = document.createElement("div");
+    page.className = "preview-page";
+    preview.append(page);
+    document.body.append(editorScroll, preview);
+    const previewRect = vi.spyOn(preview, "getBoundingClientRect");
+    const pageRect = vi.spyOn(page, "getBoundingClientRect");
+    const requestFrame = vi.fn(() => 1);
+    const controller = new SyncScrollController({
+      blockLine: () => 1,
+      editorScroll,
+      isActive: () => true,
+      preview,
+      previewVisibility: { isHidden: () => true, observe: () => ({ flush: () => {}, disconnect: () => {} }) },
+      requestFrame,
+      sourceLineAtEditorTop: () => 1,
+      scrollEditorToLine: vi.fn(),
+    });
+    try {
+      expect(requestFrame).not.toHaveBeenCalled();
+      preview.dispatchEvent(new Event("contentvisibilityautostatechange", { bubbles: true }));
+      controller.refreshAnchors();
+      editorScroll.dispatchEvent(new Event("resizeepochchange"));
+      page.dispatchEvent(new Event("contentvisibilityautostatechange", { bubbles: true }));
+
+      expect(previewRect).not.toHaveBeenCalled();
+      expect(pageRect).not.toHaveBeenCalled();
+      expect(requestFrame).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      controller.dispose();
+      editorScroll.remove();
+      preview.remove();
+      vi.useRealTimers();
+    }
+  });
   beforeEach(() => {
     localStorage.clear();
     vi.useRealTimers();
@@ -1005,6 +1044,51 @@ describe("sync scroll controller", () => {
     }
   });
 
+  it.each(["removed", "moved to the end"] as const)(
+    "keeps the deferred editor target on the same preview page when the first page is %s",
+    async (change) => {
+      vi.useFakeTimers();
+      const state = setup([
+        { line: 1, height: 100 },
+        { line: 101, height: 150 },
+        { line: 201, height: 150 },
+        { line: 301, height: 100 },
+      ]);
+      try {
+        const [first, , , target] = state.root.querySelectorAll<HTMLElement>(".preview-page");
+        const firstFixture = state.pages[0];
+        const firstBlock = first?.querySelector<HTMLElement>(".preview-block");
+        if (!first || !target || !firstFixture || !firstBlock) throw new Error("Missing page fixtures");
+
+        Object.defineProperty(target, "checkVisibility", { value: () => false });
+        target.dispatchEvent(new Event("contentvisibilityautostatechange", { bubbles: true }));
+        await vi.advanceTimersByTimeAsync(50);
+        state.flush();
+
+        first.remove();
+        state.pages.shift();
+        await Promise.resolve();
+        if (change === "moved to the end") {
+          firstBlock.dataset["line"] = "401";
+          state.pages.push(firstFixture);
+          state.root.append(first);
+          await Promise.resolve();
+        }
+        state.flush();
+
+        state.setEditorLine(301);
+        state.editorScroll.dispatchEvent(new Event("scroll"));
+        state.flush();
+
+        expect(state.preview.scrollTop).toBe(300);
+        expect(target.getBoundingClientRect().top).toBe(0);
+      } finally {
+        state.controller.dispose();
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("uses cached anchors while a deferred section has no visible box", async () => {
     vi.useFakeTimers();
     const { controller, flush, preview, root, scrollEditorToLine } = setup(
@@ -1445,6 +1529,239 @@ describe("sync scroll controller", () => {
     state.flush();
 
     expect(state.scrollEditorToLine).toHaveBeenCalledWith(1);
+  });
+
+  it.each(["settled", "wheel", "disable", "dispose", "document", "view", "resize", "overlap", "error"])(
+    "prepares only the cold editor target and restores its styles after %s", async (stop) => {
+      let active = true;
+      let resizeEpoch: string | undefined;
+      const state = setup([{ line: 1, height: 100 }], 1, () => active, () => resizeEpoch);
+      const chapter = document.createElement("div");
+      chapter.className = "preview-chapter";
+      const section = document.createElement("div");
+      section.className = "preview-section";
+      chapter.append(section);
+      state.addPage({ line: 10, height: 200 }, 2, section);
+      state.addPage({ line: 20, height: 200 }, 2, section);
+      const [page, neighbor] = section.querySelectorAll<HTMLElement>(".preview-page");
+      if (!page || !neighbor || !page.firstElementChild) throw new Error("Missing cold pages");
+      const pageVisibility = vi.fn(() => false);
+      Object.defineProperty(page.firstElementChild, "checkVisibility", { value: pageVisibility });
+      Object.defineProperty(neighbor.firstElementChild, "checkVisibility", { value: () => false });
+      chapter.style.setProperty("content-visibility", "auto", "important");
+      page.style.setProperty("contain", "paint", "important");
+      section.style.setProperty("contain", "style");
+      state.root.append(chapter);
+      await Promise.resolve();
+      state.controller.refreshAnchors();
+
+      const scroll = (line: number): void => {
+        state.setEditorLine(line);
+        state.editorScroll.scrollTop += 10;
+        state.editorScroll.dispatchEvent(new Event("scroll"));
+        state.flush();
+      };
+      if (stop === "error") {
+        vi.spyOn(page, "getBoundingClientRect").mockImplementationOnce(() => {
+          expect(page.style.getPropertyValue("contain")).toBe("layout");
+          throw new Error("geometry unavailable");
+        });
+        expect(() => scroll(11)).toThrow("geometry unavailable");
+      } else {
+        scroll(11);
+        expect(state.preview.scrollTop).toBe(200);
+        for (const node of [page, section, chapter]) {
+          expect(node.style.getPropertyValue("content-visibility")).toBe("visible");
+        }
+        expect(neighbor.style.getPropertyValue("content-visibility")).toBe("");
+        expect(page.style.getPropertyValue("contain")).toBe("layout");
+        expect(page.style.getPropertyPriority("contain")).toBe("important");
+        expect(neighbor.style.getPropertyValue("contain")).toBe("");
+        expect(section.style.getPropertyValue("contain")).toBe("style");
+        expect(chapter.style.getPropertyValue("contain")).toBe("");
+        if (stop === "wheel") state.preview.dispatchEvent(new WheelEvent("wheel", { deltaY: 20 }));
+        if (stop === "disable") state.controller.setEnabled(false);
+        if (stop === "dispose") state.controller.dispose();
+        if (stop === "document") {
+          state.root.replaceWith(document.createElement("div"));
+          await Promise.resolve();
+        }
+        if (stop === "view") {
+          active = false;
+          state.flush();
+        }
+        if (stop === "resize") {
+          resizeEpoch = "resize";
+          state.editorScroll.dispatchEvent(new Event("resizeepochchange"));
+        }
+        if (stop === "overlap") {
+          pageVisibility.mockReturnValue(true);
+          scroll(21);
+          expect(page.style.getPropertyValue("content-visibility")).toBe("");
+          expect(neighbor.style.getPropertyValue("content-visibility")).toBe("visible");
+          expect(page.style.getPropertyValue("contain")).toBe("paint");
+          expect(neighbor.style.getPropertyValue("contain")).toBe("layout");
+          // Let the older target callback run while the newer target owns its styles.
+          state.flush();
+          expect(neighbor.style.getPropertyValue("contain")).toBe("layout");
+        }
+        if (stop === "settled" || stop === "overlap") {
+          if (stop === "settled") state.flush();
+          state.flush();
+          expect(chapter.style.getPropertyValue("content-visibility")).toBe("visible");
+          state.flush();
+        }
+      }
+      expect(chapter.style.getPropertyValue("content-visibility")).toBe("auto");
+      expect(chapter.style.getPropertyPriority("content-visibility")).toBe("important");
+      for (const node of [page, neighbor, section]) {
+        expect(node.style.getPropertyValue("content-visibility")).toBe("");
+      }
+      expect(page.style.getPropertyValue("contain")).toBe("paint");
+      expect(page.style.getPropertyPriority("contain")).toBe("important");
+      expect(section.style.getPropertyValue("contain")).toBe("style");
+      expect(section.style.getPropertyPriority("contain")).toBe("");
+      expect(neighbor.style.getPropertyValue("contain")).toBe("");
+      expect(chapter.style.getPropertyValue("contain")).toBe("");
+      state.controller.dispose();
+    },
+  );
+
+  it("preserves layout only on the target and skipped predecessors that it opens", async () => {
+    const state = setup([]);
+    const section = document.createElement("div");
+    section.className = "preview-section";
+    for (const [line, height] of [[1, 200], [10, 500], [20, 150], [30, 200], [40, 150]] as const) {
+      state.addPage({ line, height }, 1, section);
+    }
+    const [distant, visible, preceding, target, next] = [...section.children];
+    for (const page of [distant, preceding, target, next]) {
+      if (!page?.firstElementChild) throw new Error("Missing preview block");
+      Object.defineProperty(page.firstElementChild, "checkVisibility", { value: () => false });
+    }
+    if (!(preceding instanceof HTMLElement) || !(target instanceof HTMLElement) ||
+      !(distant instanceof HTMLElement) || !(visible instanceof HTMLElement) ||
+      !(next instanceof HTMLElement)) throw new Error("Missing preview page");
+    preceding.style.setProperty("contain", "style");
+    state.root.append(section);
+    await Promise.resolve();
+    state.controller.refreshAnchors();
+    const writeTop = vi.spyOn(state.preview, "scrollTop", "set");
+    const writeStyle = vi.spyOn(CSSStyleDeclaration.prototype, "setProperty");
+
+    state.setEditorLine(30);
+    state.editorScroll.dispatchEvent(new Event("scroll"));
+    state.flush();
+
+    expect(writeTop).toHaveBeenCalledTimes(1);
+    expect(writeStyle.mock.calls).toEqual([
+      ["contain", "layout", "important"],
+      ["contain", "layout", "important"],
+      ["content-visibility", "visible", "important"],
+      ["content-visibility", "visible", "important"],
+      ["content-visibility", "visible", "important"],
+    ]);
+    expect(preceding.style.getPropertyValue("contain")).toBe("layout");
+    expect(target.style.getPropertyValue("contain")).toBe("layout");
+    for (const node of [distant, visible, next, section]) {
+      expect(node.style.getPropertyValue("contain")).toBe("");
+    }
+    writeStyle.mockClear();
+    state.controller.dispose();
+    expect(writeStyle.mock.calls).toEqual([
+      ["contain", "", ""],
+      ["contain", "style", ""],
+      ["content-visibility", "", ""],
+      ["content-visibility", "", ""],
+      ["content-visibility", "", ""],
+    ]);
+    expect(preceding.style.getPropertyValue("contain")).toBe("style");
+    expect(preceding.style.getPropertyPriority("contain")).toBe("");
+    expect(target.style.getPropertyValue("contain")).toBe("");
+  });
+
+  it("tracks pages in batched chapters, an inserted chapter, and a replaced document root", async () => {
+    const state = setup([{ line: 1, height: 100 }]);
+    const makeChapter = (fixtures: readonly PageFixture[], firstPageIndex: number): HTMLElement => {
+      const chapter = document.createElement("div");
+      chapter.className = "preview-chapter";
+      const section = document.createElement("div");
+      section.className = "preview-section";
+      chapter.append(section);
+      fixtures.forEach((fixture, offset) =>
+        state.addPage(fixture, 1, section, firstPageIndex + offset));
+      return chapter;
+    };
+    const initialPage = state.root.querySelector<HTMLElement>(".preview-page");
+    if (initialPage === null) throw new Error("Missing initial preview page");
+    const initialChapter = document.createElement("div");
+    initialChapter.className = "preview-chapter";
+    const initialSection = document.createElement("div");
+    initialSection.className = "preview-section";
+    initialSection.append(initialPage);
+    initialChapter.append(initialSection);
+    state.root.append(initialChapter);
+    await Promise.resolve();
+    state.flush();
+    const earlier = makeChapter([
+      { line: 101, height: 100 },
+      { line: 151, height: 100 },
+    ], 1);
+    const later = makeChapter([
+      { line: 201, height: 100 },
+      { line: 251, height: 100 },
+    ], 3);
+    state.root.append(earlier, later);
+    await Promise.resolve();
+    state.flush();
+    let editorScrollTop = 0;
+    const scrollToLine = (line: number): void => {
+      state.setEditorLine(line);
+      state.editorScroll.scrollTop = ++editorScrollTop;
+      state.editorScroll.dispatchEvent(new Event("scroll"));
+      state.flush();
+    };
+
+    scrollToLine(226);
+    expect(state.preview.scrollTop).toBe(350);
+
+    scrollToLine(126);
+    expect(state.preview.scrollTop).toBe(150);
+
+    const middle = makeChapter([{ line: 176, height: 100 }], 3);
+    state.root.insertBefore(middle, later);
+    await Promise.resolve();
+    state.flush();
+    scrollToLine(176);
+    expect(state.preview.scrollTop).toBe(300);
+
+    const replacement = document.createElement("div");
+    replacement.className = "preview-document";
+    replacement.append(...state.root.childNodes);
+    state.preview.replaceChild(replacement, state.root);
+    await Promise.resolve();
+    state.flush();
+    scrollToLine(226);
+    expect(state.preview.scrollTop).toBe(450);
+    state.controller.dispose();
+  });
+
+  it("collects a normally appended section with a live page", async () => {
+    const state = setup([{ line: 1, height: 100 }]);
+    const section = document.createElement("div");
+    section.className = "preview-section";
+    state.addPage({ line: 101, height: 100 }, 1, section);
+    state.root.append(section);
+    await Promise.resolve();
+    state.flush();
+
+    state.setEditorLine(101);
+    state.editorScroll.scrollTop = 1;
+    state.editorScroll.dispatchEvent(new Event("scroll"));
+    state.flush();
+
+    expect(state.preview.scrollTop).toBe(100);
+    state.controller.dispose();
   });
 
   it("skips an empty final page while finding an editor line", async () => {
@@ -2138,6 +2455,65 @@ describe("sync scroll controller", () => {
     },
   );
 
+  it.each([
+    ["missing block", "missing", 30, 60],
+    ["zero block and page", "zero", 0, 60],
+    ["positive page box", "zero", 30, 75],
+    ["positive block box", "real", 0, 75],
+  ] as const)("keeps the editor target with an unmeasured neighbour: %s", async (_name, kind, pageHeight, expected) => {
+    const state = setup([{ line: 1, height: 60 }, { line: 9, height: 30 }]);
+    try {
+      const nextFixture = { line: 11, height: 30 };
+      state.addPage(nextFixture);
+      const page = state.root.lastElementChild as HTMLElement;
+      const block = page.querySelector<HTMLElement>(".preview-block");
+      if (block === null) throw new Error("Missing neighbour block");
+      Object.defineProperty(block, "checkVisibility", { value: () => false });
+      await Promise.resolve();
+      state.controller.refreshAnchors();
+      state.flush();
+      nextFixture.height = pageHeight;
+      if (kind === "missing") block.remove();
+      else vi.mocked(block.getBoundingClientRect).mockImplementation(() =>
+        rect(90 - state.preview.scrollTop, kind === "real" ? 30 : 0));
+      state.setEditorLine(10);
+      const write = vi.spyOn(state.preview, "scrollTop", "set");
+      state.editorScroll.dispatchEvent(new Event("scroll"));
+      state.flush();
+      expect(write).toHaveBeenCalledExactlyOnceWith(expected);
+    } finally {
+      state.controller.dispose();
+    }
+  });
+
+  it.each([475, 425])("refreshes an unmeasured page box without reading skipped blocks at width %i", async (width) => {
+    const state = setup([{ line: 1, height: 100 }]);
+    Object.defineProperty(state.preview, "clientWidth", { value: 475, configurable: true });
+    const fixture = { line: 10, height: 200 };
+    state.addPage(fixture, 4);
+    const page = state.root.lastElementChild as HTMLElement;
+    const first = page.firstElementChild as HTMLElement;
+    const visible = vi.fn(() => false);
+    Object.defineProperty(page, "checkVisibility", { value: () => true });
+    Object.defineProperty(first, "checkVisibility", { value: visible });
+    await Promise.resolve();
+    state.controller.refreshAnchors();
+
+    const before = [state.pageRects(), state.blockRects()] as const;
+    fixture.height = 240;
+    Object.defineProperty(state.preview, "clientWidth", { value: width });
+    page.dispatchEvent(new Event("contentvisibilityautostatechange", { bubbles: true }));
+    state.controller.refreshAnchors();
+    expect(state.pageRects()).toBe(before[0] + 1);
+    expect(state.blockRects()).toBe(before[1]);
+
+    visible.mockReturnValue(true);
+    page.dispatchEvent(new Event("contentvisibilityautostatechange", { bubbles: true }));
+    state.controller.refreshAnchors();
+    expect(state.blockRects()).toBe(before[1] + 4);
+    state.controller.dispose();
+  });
+
   it("delays a pending page refresh until preview scrolling settles", async () => {
     vi.useFakeTimers();
     const state = setup();
@@ -2745,11 +3121,15 @@ describe("sync scroll controller", () => {
     state.flush();
     const pageReads = state.pageRects();
     const blockReads = state.blockRects();
+    const readStyle = vi.spyOn(CSSStyleDeclaration.prototype, "getPropertyValue");
+    const readPriority = vi.spyOn(CSSStyleDeclaration.prototype, "getPropertyPriority");
     state.setEditorLine(640);
     state.editorScroll.dispatchEvent(new Event("scroll"));
     state.flush();
     expect(state.pageRects()).toBe(pageReads);
     expect(state.blockRects()).toBe(blockReads);
+    expect(readStyle).not.toHaveBeenCalled();
+    expect(readPriority).not.toHaveBeenCalled();
   });
 
   it("AC-R2-01: an editor interaction ignores a non-interactive preview scroll", () => {
@@ -2823,6 +3203,50 @@ describe("sync scroll controller", () => {
 });
 
 describe("target beyond a skipped section", () => {
+
+  it.each([
+    { boxHeight: 0, targetTop: 200 },
+    { boxHeight: 140, targetTop: 240 },
+  ])("maps the following page to $targetTop px with a $boxHeight px section box", async ({
+    boxHeight, targetTop,
+  }) => {
+    vi.useFakeTimers();
+    const state = setup([
+      { line: 1, height: 100 },
+      { line: 101, height: 100 },
+      { line: 201, height: 100 },
+    ]);
+    try {
+      const page = state.root.children[1];
+      const fixture = state.pages[1];
+      if (!page || !fixture) throw new Error("Missing section page fixture");
+      const section = document.createElement("section");
+      section.className = "preview-section";
+      state.root.insertBefore(section, page);
+      section.append(page);
+      Object.defineProperty(section, "checkVisibility", { value: () => true });
+      const sectionRect = vi.spyOn(section, "getBoundingClientRect").mockImplementation(() =>
+        rect(100 - state.preview.scrollTop, boxHeight));
+      await Promise.resolve();
+      state.flush();
+
+      if (boxHeight > 0) fixture.height = boxHeight;
+      Object.defineProperty(page, "checkVisibility", { value: () => false });
+      section.dispatchEvent(new Event("contentvisibilityautostatechange", { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(50);
+      state.flush();
+      expect(sectionRect).toHaveBeenCalledOnce();
+
+      state.setEditorLine(201);
+      state.editorScroll.dispatchEvent(new Event("scroll"));
+      state.flush();
+      expect(state.preview.scrollTop).toBe(targetTop);
+    } finally {
+      state.controller.dispose();
+      vi.useRealTimers();
+    }
+  });
+
   it.each([
     [40, "none", false], [-40, "none", false], [0, "none", false],
     [40, "first", false], [-40, "first", false], [0, "first", false],
