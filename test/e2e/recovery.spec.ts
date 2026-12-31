@@ -13,6 +13,7 @@ import {
   fixturePath,
   launchEditor,
   removeProfileDirectory,
+  runWithCleanup,
   stubOpenDialog,
 } from "./helpers";
 
@@ -55,7 +56,7 @@ test("quitting with dirty tabs prompts, and Save writes every document", {
   const secondPath = path.join(directory, "second.md");
   await fs.writeFile(secondPath, "# Second\n", "utf8");
   const { application, page, userDataDir } = await launchEditor(document);
-  try {
+  await runWithCleanup(async () => {
     await appendText(page, "QUIT-FIRST");
     await openWithMenu(application, page, secondPath);
     await appendText(page, "QUIT-SECOND");
@@ -70,10 +71,10 @@ test("quitting with dirty tabs prompts, and Save writes every document", {
 
     await expect.poll(() => fs.readFile(document, "utf8")).toContain("QUIT-FIRST");
     await expect.poll(() => fs.readFile(secondPath, "utf8")).toContain("QUIT-SECOND");
-  } finally {
-    await removeProfileDirectory(userDataDir);
-    await fs.rm(directory, { recursive: true, force: true });
-  }
+  }, [
+    () => removeProfileDirectory(userDataDir),
+    () => fs.rm(directory, { recursive: true, force: true }),
+  ]);
 });
 
 test("quitting with dirty tabs can discard without writing files", {
@@ -83,7 +84,7 @@ test("quitting with dirty tabs can discard without writing files", {
   const { directory, document } = await copyFixture();
   const original = await fs.readFile(document, "utf8");
   const { application, page, userDataDir } = await launchEditor(document);
-  try {
+  await runWithCleanup(async () => {
     await appendText(page, "DISCARD-ON-QUIT");
 
     const closing = application.close();
@@ -93,10 +94,10 @@ test("quitting with dirty tabs can discard without writing files", {
     await closing;
 
     await expect.poll(() => fs.readFile(document, "utf8")).toBe(original);
-  } finally {
-    await removeProfileDirectory(userDataDir);
-    await fs.rm(directory, { recursive: true, force: true });
-  }
+  }, [
+    () => removeProfileDirectory(userDataDir),
+    () => fs.rm(directory, { recursive: true, force: true }),
+  ]);
 });
 
 test("a renderer crash recovers the last draft", {
