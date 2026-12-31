@@ -252,6 +252,132 @@ test("AC-R2-04: focus mode hides chrome and Escape restores each view mode", asy
   }
 });
 
+async function preparePaneWindow(
+  application: import("@playwright/test").ElectronApplication,
+  delta: number,
+) {
+  return application.evaluate(({ BrowserWindow, screen }, widthDelta) => {
+    const window = BrowserWindow.getAllWindows()[0];
+    if (!window) throw new Error("Missing editor window");
+    const bounds = window.getBounds();
+    const content = window.getContentBounds();
+    const { workAreaSize } = screen.getDisplayMatching(bounds);
+    // Leave room for window-manager adjustments and keep the 30% drag on a whole pixel.
+    const maxContentWidth = workAreaSize.width - (bounds.width - content.width) - 20;
+    const baselineLimit = maxContentWidth - Math.max(0, widthDelta);
+    const width = Math.min(1200, Math.floor(baselineLimit / 10) * 10);
+    const height = Math.min(800, workAreaSize.height - (bounds.height - content.height) - 50);
+    window.setContentSize(width, height);
+    return { width, height };
+  }, delta);
+}
+
+async function resizePaneWindow(
+  application: import("@playwright/test").ElectronApplication,
+  size: { width: number; height: number },
+): Promise<void> {
+  await application.evaluate(({ BrowserWindow }, { width, height }) => {
+    const window = BrowserWindow.getAllWindows()[0];
+    if (!window) throw new Error("Missing editor window");
+    window.setContentSize(width, height);
+  }, size);
+}
+
+async function dragDividerToThirtyPercent(page: import("@playwright/test").Page): Promise<void> {
+  const workspace = page.locator("#workspace");
+  const bounds = await workspace.boundingBox();
+  const sidebar = await page.locator("#workspace-sidebar").boundingBox();
+  if (bounds === null || sidebar === null) throw new Error("Missing workspace bounds");
+  const sidebarRight = sidebar.x + sidebar.width;
+  await page.getByTestId("divider").hover();
+  await page.mouse.down();
+  try {
+    await page.mouse.move(sidebarRight + (bounds.width - sidebar.width) * 0.3, bounds.y + 100);
+  } finally {
+    await page.mouse.up();
+  }
+  await expect.poll(() => workspace.evaluate((element) =>
+    element.style.getPropertyValue("--editor-share"))).toBe("30%");
+}
+
+async function observePaneFill(page: import("@playwright/test").Page, baselineWidth: number) {
+  return page.evaluateHandle((width) => {
+    const workspace = document.querySelector("#workspace");
+    const sidebar = document.querySelector("#workspace-sidebar");
+    const editor = document.querySelector("#editor");
+    const preview = document.querySelector("#preview");
+    const divider = document.querySelector("#divider");
+    if (!workspace || !sidebar || !editor || !preview || !divider) throw new Error("Missing pane");
+
+    const read = () => ({
+      workspace: workspace.getBoundingClientRect().toJSON() as DOMRect,
+      sidebar: sidebar.getBoundingClientRect().toJSON() as DOMRect,
+      editor: editor.getBoundingClientRect().toJSON() as DOMRect,
+      preview: preview.getBoundingClientRect().toJSON() as DOMRect,
+      divider: divider.getBoundingClientRect().toJSON() as DOMRect,
+    });
+    const samples: { first?: ReturnType<typeof read>; active?: ReturnType<typeof read> } = {};
+    let frame = 0;
+    const tick = () => {
+      if (innerWidth !== width) {
+        samples.first ??= read();
+        if (workspace.hasAttribute("data-resize-epoch")) samples.active ??= read();
+      }
+      if (!samples.active) frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+    return { samples, read, stop: () => cancelAnimationFrame(frame) };
+  }, baselineWidth);
+}
+
+for (const share of [30, 50]) {
+  for (const delta of [100, -100]) {
+    test(`AC-R2-05: panes fill the first resized frame at ${share}% when width changes by ${delta} px`, async () => {
+      const { application, page } = await launchEditor(fixturePath);
+      try {
+        const workspace = page.locator("#workspace");
+        const epoch = () => workspace.getAttribute("data-resize-epoch");
+        const content = await preparePaneWindow(application, delta);
+        const viewportWidth = () => page.evaluate(() => innerWidth);
+        await expect.poll(viewportWidth, { message: "Viewport must match the initial content width" })
+          .toBe(content.width);
+        await expect.poll(epoch).toBeNull();
+        if (share === 30) await dragDividerToThirtyPercent(page);
+
+        const probe = await observePaneFill(page, content.width);
+        try {
+          const targetWidth = content.width + delta;
+          await resizePaneWindow(application, { width: targetWidth, height: content.height });
+          await expect.poll(viewportWidth, { message: `Viewport must change by ${delta} px` })
+            .toBe(targetWidth);
+          await expect.poll(() => probe.evaluate((entry) => entry.samples.active !== undefined)).toBe(true);
+          await expect.poll(epoch).toBeNull();
+          const frames = await probe.evaluate((entry) => ({ ...entry.samples, settled: entry.read() }));
+          for (const phase of ["first", "active", "settled"] as const) {
+            const frame = frames[phase];
+            if (!frame) throw new Error(`Missing ${phase} pane geometry`);
+            const { workspace, sidebar, editor, preview, divider } = frame;
+            const paneWidth = workspace.right - sidebar.right;
+            expect(Math.abs(editor.left - sidebar.right), `${phase} editor left`).toBeLessThan(5);
+            expect(Math.abs(editor.right - preview.left), `${phase} pane seam`).toBeLessThan(5);
+            expect(Math.abs(preview.right - workspace.right), `${phase} preview right`).toBeLessThan(5);
+            expect(Math.abs((divider.left + divider.right) / 2 - editor.right),
+              `${phase} divider alignment`).toBeLessThan(5);
+            expect(Math.abs(editor.width - paneWidth * share / 100), `${phase} editor width`).toBeLessThan(8);
+            expect(Math.abs(preview.width - paneWidth * (100 - share) / 100),
+              `${phase} preview width`).toBeLessThan(8);
+          }
+        } finally {
+          await probe.evaluate((entry) => entry.stop());
+          await probe.dispose();
+        }
+      } finally {
+        await closeEditor(application, page);
+      }
+    });
+  }
+}
+
 test("AC-R2-05: continuous resize preserves the preview block and frame budget", async () => {
   test.setTimeout(120_000);
   await expectWithinBudget("AC-R2-05 resize", async () => {

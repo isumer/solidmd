@@ -29,12 +29,10 @@ import {
   setEditorDarkTheme,
   type EditorCallbacks,
 } from "./editor/editor";
-import type { InstalledFeatures } from "./editor/featureWiring";
-import {
-  createBackgroundSettingsController,
-} from "./features/background/settingsController";
+import { deferDocumentCommand, deferFeature } from "./features/deferFeature";
 import { beginStartup } from "./features/background/startup";
 import {
+  type DeferredInstalledFeatures,
   featureEditorExtensions,
   installFeatures,
   rewriteFeatureHtml,
@@ -61,6 +59,16 @@ import { RenderController } from "./tabs/renderController";
 import { TabStrip } from "./tabs/tabStrip";
 import { DocumentViews, type DocumentViewId } from "./tabs/documentViews";
 import "./styles.css";
+
+const startupMarks = new Set<string>();
+
+function markStartup(name: string): void {
+  if (startupMarks.has(name)) return;
+  startupMarks.add(name);
+  performance.mark(name);
+}
+
+markStartup("renderer-script-start");
 
 // This composition root exceeds 400 lines because it owns document lifecycle and view wiring.
 
@@ -97,7 +105,7 @@ const documentViews = new DocumentViews();
 const stateViews = new Map<string, DocumentViewId>();
 let lifecycle: DocumentLifecycle;
 let documentCommands: DocumentCommands | null = null;
-let installedFeatures: InstalledFeatures;
+let installedFeatures: DeferredInstalledFeatures;
 let flushBackgroundSettings: () => Promise<void> = () => Promise.resolve();
 
 function showStatus(message = ""): void {
@@ -277,6 +285,7 @@ const secondaryCallbacks: EditorCallbacks = {
   },
 };
 editorTwo = createEditor(editorTwoHost, secondaryDocumentState, secondaryCallbacks);
+markStartup("editor-mounted");
 
 function hydrateEditor(view: DocumentViewId): void {
   const target = view === 1 ? editor : editorTwo;
@@ -309,9 +318,12 @@ function saveEditorViewState(
   document: DocumentRecord,
   view: DocumentViewId,
   source: EditorView,
+  scrollTop = view === 1 && workspace.dataset["viewMode"] === "preview"
+    ? documentViews.state(document.id, view)?.scrollTop ?? document.scrollTop
+    : source.scrollDOM.scrollTop,
 ): void {
   documentViews.saveState(document.id, view, {
-    scrollTop: source.scrollDOM.scrollTop,
+    scrollTop,
     selection: source.state.selection,
   });
 }
@@ -388,6 +400,9 @@ installedFeatures = installFeatures({
   hasDocument: (documentId) => registry.get(documentId) !== undefined,
   isActive: (document) => activeDocument === document,
   openDocument: (reference) => lifecycle.openReference(reference),
+  saveEditorScrollBeforeHide: (scrollTop) => {
+    if (activeDocument) saveEditorViewState(activeDocument, 1, editor, scrollTop);
+  },
   showStatus,
 });
 
@@ -454,20 +469,16 @@ function activateDocument(document: DocumentRecord): void {
   documentState.applyingDocument = true;
   editor.setState(editorStateForView(document, 1));
   documentState.applyingDocument = false;
+  if (document.grant !== null) markStartup("file-text-shown");
   syncDocumentState(document);
   const scrollTop = documentViews.state(document.id, 1)?.scrollTop ?? document.scrollTop;
-  editor.scrollDOM.scrollTop = scrollTop;
-  requestAnimationFrame(() => {
-    if (activeDocument === document) {
-      editor.scrollDOM.scrollTop = scrollTop;
-    }
-  });
   updateTitle();
   tabStrip.render();
   showPreviewError();
   renderController.activate(document);
-  installedFeatures.documentActivated(document);
+  installedFeatures.documentActivated(document, scrollTop);
   editor.focus();
+  if (document.grant !== null) markStartup("editor-editable");
 }
 
 function activateSecondaryDocument(document: DocumentRecord): void {
@@ -579,7 +590,11 @@ function newDocument(input: {
   if (!isLineFeedOnly) {
     renderController.attach(document, text);
   }
-  window.setTimeout(() => installedFeatures?.documentCreated(document, text), 0);
+  window.setTimeout(() => {
+    if (registry.get(document.id) !== document) return;
+    installedFeatures.documentCreated(document, text);
+    if (text.includes("<<<<<<<")) void deferredMerge.load().catch(showUnexpectedError);
+  }, 0);
   void attachDocument({ ...version, text }).then((result) => {
     valueOrStatus(result, document.name);
   }).catch(showUnexpectedError);
@@ -698,8 +713,25 @@ lifecycle = new DocumentLifecycle({
   showStatus,
   syncDirty,
 });
+const deferredCompare = deferFeature(
+  () => import("./features/compare/wiring").then(({ compareFeature }) => compareFeature),
+  installedFeatures,
+);
+const deferredMerge = deferFeature(
+  () => import("./features/merge/wiring").then(({ mergeFeature }) => mergeFeature),
+  installedFeatures,
+);
+const deferredCommandContext = {
+  active: () => activeDocument,
+  documents: () => registry.all(),
+  showStatus,
+};
+const openCompare = deferDocumentCommand(deferredCompare, "file.compareOpen", deferredCommandContext);
+const openMerge = deferDocumentCommand(deferredMerge, "file.mergeOpen", deferredCommandContext);
 documentCommands = new DocumentCommands({
-  compare: () => installedFeatures.runCommand("file.compareOpen"),
+  compare: () => { void openCompare().catch(showUnexpectedError); },
+  exportHtml: () => installedFeatures.runCommand("file.exportHtml"),
+  exportPdf: () => installedFeatures.runCommand("file.exportPdf"),
   editor: () => editorTwo.hasFocus ? editorTwo : editor,
   featureCommand: (commandId) => installedFeatures.runCommand(commandId),
   onError: showUnexpectedError,
@@ -707,7 +739,7 @@ documentCommands = new DocumentCommands({
     valueOrStatus(result);
   },
   open: () => lifecycle.open(),
-  merge: () => installedFeatures.runCommand("file.mergeOpen"),
+  merge: () => { void openMerge().catch(showUnexpectedError); },
   otherView: runDocumentViewCommand,
   redo: () => runHistory("redo"),
   save: async (saveAs) => {
@@ -741,6 +773,7 @@ window.addEventListener("drop", (event) => {
 });
 
 async function loadBackgroundSettings(): Promise<void> {
+  const { createBackgroundSettingsController } = await import("./features/background/settingsController");
   const controller = createBackgroundSettingsController({
     load: loadSettings,
     save: saveSettings,

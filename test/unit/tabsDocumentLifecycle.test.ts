@@ -280,7 +280,12 @@ describe("document lifecycle", () => {
       expect(api.respondSessionClose).toHaveBeenCalledTimes(3);
       context.host.querySelector<HTMLButtonElement>('[data-action="cancel"]')?.click();
       await closing;
-      expect(vi.getTimerCount()).toBe(0);
+      expect(api.respondSessionClose).toHaveBeenLastCalledWith({
+        allow: false, documents: [], id: 6,
+      });
+      expect(api.respondSessionClose).toHaveBeenCalledTimes(4);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(api.respondSessionClose).toHaveBeenCalledTimes(4);
     } finally {
       vi.useRealTimers();
     }

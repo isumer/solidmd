@@ -29,6 +29,11 @@ for (const delta of [469, -469]) {
         container.before(spacer);
       }, Math.max(0, -delta));
 
+      await expect.poll(() => page.evaluate(() => {
+        const workspace = document.querySelector<HTMLElement>("#workspace");
+        return workspace !== null && workspace.dataset["stablePaneWidths"] === "true" &&
+          !workspace.hasAttribute("data-resize-epoch");
+      }), { timeout: 2_000 }).toBe(true);
       await page.getByTestId("editor").locator(".cm-scroller").evaluate((editor) => {
         const line = editor.querySelector(".cm-line");
         if (!line) throw new Error("The editor has no visible line");

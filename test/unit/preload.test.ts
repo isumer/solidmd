@@ -80,6 +80,7 @@ describe("preload bridge", () => {
         "contributeMenu",
         "detachDocument",
         "draftDocument",
+        "exportDocument",
         "listDrafts",
         "listWorkspaceChildren",
         "loadSession",
@@ -106,6 +107,11 @@ describe("preload bridge", () => {
     expect(api).not.toHaveProperty("pathForFile");
 
     await api.openFile();
+    await api.exportDocument({
+      format: "html",
+      html: "<p>Export</p>",
+      suggestedName: "note.html",
+    });
     await api.chooseSaveTarget({ grant: "grant-a" });
     await api.releaseDocument({ grant: "grant-a" });
     await api.openExternal("https://example.com");
@@ -126,6 +132,11 @@ describe("preload bridge", () => {
     await api.openWorkspaceFile({ path: "notes/daily.md" });
     expect(electron.invoke.mock.calls).toEqual([
       ["file:open", {}],
+      ["export:document", {
+        format: "html",
+        html: "<p>Export</p>",
+        suggestedName: "note.html",
+      }],
       ["file:choose-save-target", { grant: "grant-a" }],
       ["file:release-document", { grant: "grant-a" }],
       ["link:open-external", { url: "https://example.com" }],

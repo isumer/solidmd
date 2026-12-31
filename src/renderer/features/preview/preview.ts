@@ -254,6 +254,7 @@ function updateBlock(
   if (measurePhases) {
     performance.mark("preview-sanitize-start");
   }
+  let exportHtml: string | undefined;
   if (wiring.rewriteFragment !== undefined) {
     if (isSafeTextBlock(block.html)) {
       if (measurePhases) {
@@ -263,6 +264,7 @@ function updateBlock(
         performance.mark("preview-dom-start");
       }
       updateBlockHtml(element, block.html);
+      exportHtml = block.html;
     } else {
       const fragment = sanitizeRenderedFragment(block.html);
       if (measurePhases) {
@@ -290,10 +292,18 @@ function updateBlock(
       performance.mark("preview-dom-start");
     }
     updateBlockHtml(element, rewritten);
+    exportHtml = rewritten;
   }
   if (measurePhases) {
     performance.mark("preview-dom-end");
   }
+  publishExportBlockHtml(element, exportHtml);
+}
+
+function publishExportBlockHtml(element: HTMLDivElement, html?: string): void {
+  document.dispatchEvent(new CustomEvent("solidmd:preview-block-html", {
+    detail: { element, get html() { return html ?? element.innerHTML; } },
+  }));
 }
 
 interface AppendOutcome {
@@ -353,6 +363,7 @@ function appendBlocks(
           element = prebuilt[prebuiltCursor] as HTMLDivElement;
           prebuiltCursor += 1;
           initBlockElement(element, block, version, shifts, wiring);
+          publishExportBlockHtml(element);
         } else {
           element = createBlock(block, version, shifts, wiring);
         }

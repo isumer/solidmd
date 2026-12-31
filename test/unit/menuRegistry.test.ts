@@ -219,6 +219,8 @@ it("keeps the type union and runtime validator on the same registry", () => {
     | "file-open"
     | "file-save"
     | "file-save-as"
+    | "file-export-html"
+    | "file-export-pdf"
     | "file-compare-open"
     | "file-merge-open"
     | "view-split"

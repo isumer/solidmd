@@ -63,6 +63,11 @@ test("AC-R3-01: editor scrolling brings the matching heading into preview", asyn
   try {
     await expect(page.getByTestId("preview").getByRole("heading", { name: "Heading 40" }))
       .toBeAttached();
+    await expect.poll(() => page.evaluate(() => {
+      const workspace = document.querySelector<HTMLElement>("#workspace");
+      return workspace !== null && workspace.dataset["stablePaneWidths"] === "true" &&
+        !workspace.hasAttribute("data-resize-epoch");
+    }), { timeout: 2_000 }).toBe(true);
     await scrollEditorToLine(page, 96);
 
     await expect.poll(() => page.getByTestId("preview").evaluate((preview) => {
@@ -80,6 +85,11 @@ test("AC-R3-02: preview scrolling brings the matching line into the editor", asy
   try {
     const heading = page.getByTestId("preview").getByRole("heading", { name: "Heading 20" });
     await expect(heading).toBeAttached();
+    await expect.poll(() => page.evaluate(() => {
+      const workspace = document.querySelector<HTMLElement>("#workspace");
+      return workspace !== null && workspace.dataset["stablePaneWidths"] === "true" &&
+        !workspace.hasAttribute("data-resize-epoch");
+    }), { timeout: 2_000 }).toBe(true);
     await heading.evaluate((element) => element.parentElement?.scrollIntoView());
 
     await expect.poll(() => page.getByTestId("editor").locator(".cm-scroller").evaluate((scroller) => {
@@ -140,6 +150,11 @@ test("AC-R3-03: synchronized scrolling does not feed back", async () => {
   try {
     await expect(page.getByTestId("preview").getByRole("heading", { name: "Heading 40" }))
       .toBeAttached();
+    await expect.poll(() => page.evaluate(() => {
+      const workspace = document.querySelector<HTMLElement>("#workspace");
+      return workspace !== null && workspace.dataset["stablePaneWidths"] === "true" &&
+        !workspace.hasAttribute("data-resize-epoch");
+    }), { timeout: 2_000 }).toBe(true);
     trace = await page.evaluateHandle(startResizeTrace, { limit: 128, watchScroll: true });
     await scrollEditorToLine(page, 110);
     let firstPositivePoll = { editor: -1, preview: -1, at: 0 };

@@ -239,11 +239,6 @@ body {
   grid-template-columns: 220px minmax(0, var(--editor-width)) minmax(0, 1fr);
 }
 
-#workspace[data-stable-pane-widths="true"] {
-  grid-template-columns:
-    220px minmax(0, var(--editor-resize-width)) minmax(0, var(--preview-resize-width));
-}
-
 #workspace-sidebar {
   min-width: 0;
   overflow: auto;
@@ -361,11 +356,6 @@ body.focus-mode #workspace {
 
 body.focus-mode #workspace[data-divider-custom="true"] {
   grid-template-columns: minmax(0, var(--editor-share)) minmax(0, 1fr);
-}
-
-body.focus-mode #workspace[data-stable-pane-widths="true"] {
-  grid-template-columns:
-    minmax(0, var(--editor-resize-width)) minmax(0, var(--preview-resize-width));
 }
 
 body.focus-mode #workspace[data-view-mode="editor"],

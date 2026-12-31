@@ -11,6 +11,13 @@ const ENABLED_STORAGE_KEY = "syncScroll.enabled";
 const RESIZE_INPUT_MS = 50;
 type SyncPane = "editor" | "preview";
 
+function matchesEditorScrollTop(expected: number, actual: number): boolean {
+  const scale = window.devicePixelRatio;
+  // Chromium rounds to a device pixel and exposes the CSS offset at float precision.
+  const pixels = Math.round(Math.fround(expected * scale));
+  return actual === Math.fround(pixels / scale);
+}
+
 interface ResizeScrollPermit {
   readonly epoch: string;
   readonly pane: SyncPane;
@@ -19,9 +26,23 @@ interface ResizeScrollPermit {
   readonly direction: number;
 }
 
+interface ResizePreviewMove {
+  phase: "queued" | "unresolved" | "closing";
+  readonly epoch: string;
+  readonly top: number;
+  readonly root: Element | null;
+}
+
+interface DeferredSectionGeometry {
+  readonly top: number;
+  end: number;
+  liveHeight: number | undefined;
+}
+
 export interface SyncScrollControllerOptions {
   readonly blockLine: (element: HTMLElement) => number;
   readonly editorScroll: HTMLElement;
+  readonly captureEditorAnchor?: () => () => number | null;
   readonly getResizeEpoch?: () => string | undefined;
   readonly isActive?: () => boolean;
   readonly preview: HTMLElement;
@@ -33,24 +54,40 @@ export interface SyncScrollControllerOptions {
 export class SyncScrollController {
   private anchors: readonly SyncAnchor[] = [];
   private enabled = localStorage.getItem(ENABLED_STORAGE_KEY) !== "false";
-  private editorFrame = false;
-  private previewFrame = false;
-  private refreshFrame = false;
+  private pendingEditorFrame: (() => void) | null = null;
+  private previewFrame: { readonly epoch: string | undefined } | null = null;
+  private pendingRefresh: (() => void) | null = null;
+  private readEditorAnchorTop: (() => number | null) | null = null;
+  private editorLayoutTop: number | null = null;
   private editorWriteTop: number | null = null;
   private editorTargetLine: number | null = null;
   private previewWriteTop: number | null = null;
+  private resizePreviewMove: ResizePreviewMove | null = null;
+  private closingPreviewTop: number | undefined;
   private anchorTimer: ReturnType<typeof setTimeout> | null = null;
   private documentRoot: Element | null;
   private pages: HTMLElement[] = [];
   private readonly pageSet = new Set<HTMLElement>();
   private readonly pendingPages = new Set<HTMLElement>();
+  private readonly backgroundPages = new Set<HTMLElement>();
+  private readonly sectionEndOffsets = new WeakMap<HTMLElement, number>();
+  private readonly deferredPages = new Set<HTMLElement>();
+  // A provisional cache entry needs a real boundary only if it participates in interpolation.
+  private readonly unmeasuredPages = new Set<HTMLElement>();
+  private deferredSections = new Map<HTMLElement, DeferredSectionGeometry>();
+  private readonly measuredPages = new WeakMap<
+    HTMLElement, { width: number; pageWidth: number; geometry: PageGeometry }
+  >();
   private pageGeometry: PageGeometry[] = [];
+  private visiblePageGeometry: { geometry: PageGeometry; width: number } | null = null;
   private previewMaxTop = 0;
   private previewTargetTop: number | null = null;
+  private advancedPreviewTop: number | null = null;
   private previewTargetEpoch: string | undefined;
   private lastPreviewLine: number | null = null;
   private previewCanDriveEditor = true;
   private resizeInput: ResizeScrollPermit | null = null;
+  private editorResizePosition: { epoch: string; top: number } | null = null;
   private readonly blockedResizeTop: Record<SyncPane, number | undefined> = { editor: undefined, preview: undefined };
   private disposed = false;
   private readonly requestFrame: (callback: FrameRequestCallback) => number;
@@ -64,11 +101,13 @@ export class SyncScrollController {
     this.documentRoot = options.preview.firstElementChild;
     window.addEventListener("pagehide", this.onPageHide, { once: true });
     options.editorScroll.addEventListener("scroll", this.onEditorScroll, { passive: true });
+    options.editorScroll.addEventListener("resizeepochchange", this.onResizeEpochChange);
     options.editorScroll.addEventListener("keydown", this.onEditorInput, true);
     options.editorScroll.addEventListener("wheel", this.onEditorInput, { passive: true });
     options.editorScroll.addEventListener("pointerdown", this.onEditorInput, { passive: true });
     options.editorScroll.addEventListener("pointermove", this.onEditorInput, { passive: true });
     options.preview.addEventListener("scroll", this.onPreviewScroll, { passive: true });
+    options.preview.addEventListener("resizepreviewsettled", this.onResizePreviewSettled);
     options.preview.addEventListener("pointerdown", this.onPreviewInput, { passive: true });
     options.preview.addEventListener("pointermove", this.onPreviewInput, { passive: true });
     options.preview.addEventListener("wheel", this.onPreviewInput, { passive: true });
@@ -94,6 +133,10 @@ export class SyncScrollController {
 
   setEnabled(enabled: boolean): void {
     this.enabled = enabled;
+    this.cancelResizePreviewMove();
+    this.invalidateEditorAnchor();
+    this.closingPreviewTop = undefined;
+    this.advancedPreviewTop = null;
     delete this.options.preview.dataset["syncScrollOwner"];
     this.editorTargetLine = null;
     this.editorWriteTop = null;
@@ -108,6 +151,7 @@ export class SyncScrollController {
   }
 
   refreshAnchors(): void {
+    this.visiblePageGeometry = null;
     const preview = this.options.preview;
     const previewTop = preview.getBoundingClientRect().top;
     const scrollTop = preview.scrollTop;
@@ -123,15 +167,21 @@ export class SyncScrollController {
 
   dispose(): void {
     this.disposed = true;
+    this.cancelResizePreviewMove();
+    this.unmeasuredPages.clear();
+    this.invalidateEditorAnchor();
+    this.closingPreviewTop = undefined;
     delete this.options.preview.dataset["syncScrollOwner"];
     this.resizeInput = null;
     window.removeEventListener("pagehide", this.onPageHide);
     this.options.editorScroll.removeEventListener("scroll", this.onEditorScroll);
+    this.options.editorScroll.removeEventListener("resizeepochchange", this.onResizeEpochChange);
     this.options.editorScroll.removeEventListener("keydown", this.onEditorInput, true);
     this.options.editorScroll.removeEventListener("wheel", this.onEditorInput);
     this.options.editorScroll.removeEventListener("pointerdown", this.onEditorInput);
     this.options.editorScroll.removeEventListener("pointermove", this.onEditorInput);
     this.options.preview.removeEventListener("scroll", this.onPreviewScroll);
+    this.options.preview.removeEventListener("resizepreviewsettled", this.onResizePreviewSettled);
     this.options.preview.removeEventListener("pointerdown", this.onPreviewInput);
     this.options.preview.removeEventListener("pointermove", this.onPreviewInput);
     this.options.preview.removeEventListener("wheel", this.onPreviewInput);
@@ -148,18 +198,110 @@ export class SyncScrollController {
 
   private readonly onPageHide = (): void => this.dispose();
 
+  private readonly onResizeEpochChange = (): void => {
+    this.invalidateEditorAnchor();
+    const epoch = this.options.getResizeEpoch?.();
+    if (this.previewFrame !== null && this.previewFrame.epoch !== epoch) this.previewFrame = null;
+    if (epoch !== undefined) {
+      this.cancelResizePreviewMove();
+      this.closingPreviewTop = undefined;
+      const top = this.editorResizePosition?.top ?? this.options.editorScroll.scrollTop;
+      this.editorResizePosition = { epoch, top };
+      return;
+    }
+    const position = this.editorResizePosition;
+    this.editorResizePosition = null;
+    const move = this.resizePreviewMove;
+    if (move !== null && position?.epoch === move.epoch) this.closeResizePreview(move);
+    if (position === null || !this.enabled || !this.isActive()) return;
+    const top = this.options.editorScroll.scrollTop;
+    if (position.top === top) return;
+    // The layout position can be present before its first scroll event is delivered.
+    this.blockedResizeTop.editor = this.consumeResizeInput("editor", position.epoch, top)
+      ? undefined
+      : top;
+  };
+
+  private closeResizePreview(move: ResizePreviewMove): void {
+    if (move.phase === "closing") return;
+    const needsFrame = move.phase === "unresolved";
+    move.phase = "closing";
+    if (needsFrame) this.requestFrame(() => this.replayResizePreview(move));
+  }
+
+  private replayResizePreview(move: ResizePreviewMove): void {
+    if (this.resizePreviewMove !== move) return;
+    this.resizePreviewMove = null;
+    const preview = this.options.preview;
+    if (this.disposed || !this.enabled || !this.isActive() || !this.previewCanDriveEditor ||
+      this.previewFrame !== null || this.options.getResizeEpoch?.() !== undefined ||
+      this.previewTargetEpoch !== move.epoch || this.previewTargetTop !== move.top ||
+      preview.firstElementChild !== move.root || preview.scrollTop !== move.top ||
+      preview.dataset["syncScrollOwner"] === "editor") return;
+
+    // Refresh without reapplying the old epoch's target.
+    this.previewTargetTop = null;
+    this.pendingRefresh?.();
+    this.previewTargetTop = move.top;
+    this.previewTargetEpoch = undefined;
+    this.applyPreviewTarget(false);
+    if (this.previewTargetTop === move.top) this.advancedPreviewTop = move.top;
+  }
+
+  private cancelResizePreviewMove(): void {
+    this.resizePreviewMove = null;
+    if (this.previewFrame?.epoch !== undefined) this.previewFrame = null;
+  }
+
+  private cancelResizePreviewOnInput(event: Event): void {
+    if (event.type !== "pointermove" || (event instanceof MouseEvent && event.buttons === 1)) {
+      this.cancelResizePreviewMove();
+    }
+  }
+
+  invalidateEditorAnchor(): void {
+    this.readEditorAnchorTop = null;
+    this.editorLayoutTop = null;
+  }
+
+  editorLayoutChanged(): void {
+    const readTop = this.readEditorAnchorTop;
+    if (readTop === null) return;
+    if (this.disposed || !this.enabled || !this.isActive() ||
+      this.options.preview.firstElementChild !== this.documentRoot) {
+      this.invalidateEditorAnchor();
+      return;
+    }
+    const expected = readTop();
+    const top = this.options.editorScroll.scrollTop;
+    if (expected !== null && top !== this.editorWriteTop &&
+      matchesEditorScrollTop(expected, top)) {
+      this.editorLayoutTop = top;
+      this.readEditorAnchorTop = null;
+    } else if (expected !== null || top !== this.editorWriteTop) {
+      this.invalidateEditorAnchor();
+    }
+  }
+
   private readonly onEditorScroll = (event: Event): void => {
-    if (!this.enabled || !this.isActive() || this.editorFrame) return;
+    if (!this.enabled || !this.isActive() || this.pendingEditorFrame !== null) return;
+    const top = this.options.editorScroll.scrollTop;
+    if (top === this.editorLayoutTop && this.options.preview.firstElementChild === this.documentRoot) return;
     if (this.editorWriteTop !== null) {
-      if (Math.abs(this.options.editorScroll.scrollTop - this.editorWriteTop) <= 1) return;
+      if (this.editorLayoutTop === null && Math.abs(top - this.editorWriteTop) <= 1) return;
       this.editorWriteTop = null;
     }
+    this.invalidateEditorAnchor();
     const epoch = this.options.getResizeEpoch?.();
-    if (!this.acceptResizeScroll("editor", epoch, this.options.editorScroll.scrollTop)) return;
+    if (!this.acceptResizeScroll("editor", epoch, top)) return;
+    this.cancelResizePreviewMove();
+    if (this.editorResizePosition !== null && epoch === this.editorResizePosition.epoch) {
+      this.editorResizePosition.top = top;
+    }
     window.recordResizeTrace?.("editor-scroll-accepted", { epoch, trusted: event.isTrusted });
-    this.editorFrame = true;
-    this.requestFrame(() => {
-      this.editorFrame = false;
+    const frame = (): void => {
+      if (this.pendingEditorFrame !== frame) return;
+      this.pendingEditorFrame = null;
       window.recordResizeTrace?.("editor-sync-frame", { epoch: this.options.getResizeEpoch?.() });
       if (this.disposed || !this.enabled || !this.isActive() ||
         this.options.getResizeEpoch?.() !== epoch) return;
@@ -190,10 +332,13 @@ export class SyncScrollController {
         if (previousOwner === undefined) delete preview.dataset["syncScrollOwner"];
         else preview.dataset["syncScrollOwner"] = previousOwner;
       }
-    });
+    };
+    this.pendingEditorFrame = frame;
+    this.requestFrame(frame);
   };
 
   private readonly onEditorInput = (event: Event): void => {
+    this.cancelResizePreviewOnInput(event);
     if (event.isTrusted && event.type !== "pointermove") {
       window.recordResizeTrace?.("editor-input", {
         epoch: this.options.getResizeEpoch?.(), inputType: event.type,
@@ -201,9 +346,12 @@ export class SyncScrollController {
     }
     const permit = this.recordResizeInput("editor", event);
     const scrollInput = permit ||
-      ((this.editorWriteTop !== null || this.blockedResizeTop.editor !== undefined) &&
+      ((this.editorWriteTop !== null || this.editorLayoutTop !== null || this.blockedResizeTop.editor !== undefined) &&
         resizeScrollDirection(event, this.options.editorScroll, false) !== null);
-    if (scrollInput) this.blockedResizeTop.editor = undefined;
+    if (scrollInput) {
+      this.blockedResizeTop.editor = undefined;
+      this.invalidateEditorAnchor();
+    }
     if (this.editorWriteTop !== null && scrollInput) {
       this.editorWriteTop = null;
       this.editorTargetLine = null;
@@ -212,19 +360,22 @@ export class SyncScrollController {
   };
 
   private readonly onPreviewInput = (event: Event): void => {
+    this.cancelResizePreviewOnInput(event);
     if (event.isTrusted && event.type !== "pointermove") {
       window.recordResizeTrace?.("preview-input", {
         epoch: this.options.getResizeEpoch?.(), inputType: event.type,
       });
     }
     const permit = this.recordResizeInput("preview", event);
-    if (this.blockedResizeTop.preview !== undefined &&
+    if ((this.blockedResizeTop.preview !== undefined || this.closingPreviewTop !== undefined) &&
       (permit || resizeScrollDirection(event, this.options.preview, true) !== null)) {
       this.blockedResizeTop.preview = undefined;
+      this.closingPreviewTop = undefined;
     }
     if (event.type !== "pointermove" || permit) {
       delete this.options.preview.dataset["syncScrollOwner"];
       this.previewCanDriveEditor = true;
+      this.advancedPreviewTop = null;
     }
   };
 
@@ -263,10 +414,24 @@ export class SyncScrollController {
     return true;
   }
 
+  private readonly onResizePreviewSettled = (): void => {
+    if (!this.enabled || !this.isActive() || this.options.getResizeEpoch?.() === undefined) return;
+    // The DOM scroll event may arrive after the resize epoch has already cleared.
+    this.cancelResizePreviewMove();
+    this.closingPreviewTop = this.options.preview.scrollTop;
+    this.blockedResizeTop.preview = undefined;
+    this.previewWriteTop = null;
+    this.previewTargetTop = null;
+  };
+
   private readonly onPreviewScroll = (event: Event): void => {
     if (this.anchorTimer !== null) this.scheduleDelayedRefresh(true, 250);
     const preview = this.options.preview;
     const top = preview.scrollTop;
+    const move = this.resizePreviewMove;
+    if (move !== null && move.top !== top) this.cancelResizePreviewMove();
+    if (this.closingPreviewTop === top) return;
+    this.closingPreviewTop = undefined;
     const writtenTop = this.previewWriteTop;
     if (writtenTop !== null && Math.abs(top - writtenTop) <= 1) return;
     if (writtenTop !== null && preview.dataset["syncScrollOwner"] === "editor" && top < writtenTop) {
@@ -280,36 +445,57 @@ export class SyncScrollController {
     }
     this.previewWriteTop = null;
     if (!this.enabled || !this.isActive() || !this.previewCanDriveEditor ||
-      this.previewFrame || !this.hasAnchors()) {
+      this.previewFrame !== null || !this.hasAnchors()) {
       return;
     }
     const epoch = this.options.getResizeEpoch?.();
     if (!this.acceptResizeScroll("preview", epoch, top)) {
-      this.previewTargetTop = null;
+      if (this.resizePreviewMove === null) this.previewTargetTop = null;
       return;
     }
+    const resizeMove: ResizePreviewMove | null = epoch === undefined
+      ? null
+      : { epoch, top, root: this.documentRoot, phase: "queued" };
+    this.resizePreviewMove = resizeMove;
     delete this.options.preview.dataset["syncScrollOwner"];
+    const repeatsAdvancedTop = epoch === undefined && top === this.advancedPreviewTop &&
+      top === this.previewTargetTop;
+    this.advancedPreviewTop = null;
     this.previewTargetTop = top;
     this.previewTargetEpoch = epoch;
     window.recordResizeTrace?.("preview-scroll-accepted", { epoch, trusted: event.isTrusted });
-    this.previewFrame = true;
+    const frame = { epoch };
+    this.previewFrame = frame;
     this.requestFrame(() => {
-      this.previewFrame = false;
+      if (resizeMove?.phase === "closing") {
+        this.replayResizePreview(resizeMove);
+        return;
+      }
+      if (this.previewFrame !== frame) return;
+      // Use current geometry without moving this scroll ahead of queued editor work.
+      this.pendingRefresh?.();
+      if (this.previewFrame !== frame) return;
+      this.previewFrame = null;
       window.recordResizeTrace?.("preview-sync-frame", { epoch: this.options.getResizeEpoch?.() });
-      this.applyPreviewTarget(false);
+      this.applyPreviewTarget(false, repeatsAdvancedTop);
     });
   };
 
   private readonly onContentVisibilityChange = (event: Event): void => {
-    this.markPagesWithin(event.target);
     if (event.target === this.options.preview) {
+      this.markPagesWithin(event.target, this.pendingPages);
       this.scheduleAnchorRefresh();
     } else {
-      this.scheduleDelayedRefresh(true, 50);
+      const includesDeferredPage = this.markPagesWithin(event.target, this.backgroundPages);
+      if (includesDeferredPage && (event as ContentVisibilityAutoStateChangeEvent).skipped !== true) {
+        this.scheduleAnchorRefresh();
+      } else {
+        this.scheduleDelayedRefresh(true, 50);
+      }
     }
   };
 
-  private applyPreviewTarget(skipUnchanged: boolean): void {
+  private applyPreviewTarget(skipUnchanged: boolean, repeatsAdvancedTop = false): void {
     if (this.disposed || !this.enabled || this.previewTargetTop === null || !this.hasAnchors()) return;
     const epoch = this.options.getResizeEpoch?.();
     if (!this.isActive() || !this.previewCanDriveEditor || epoch !== this.previewTargetEpoch ||
@@ -317,27 +503,63 @@ export class SyncScrollController {
       this.previewTargetTop = null;
       return;
     }
-    const anchors = this.anchorsForTop(this.previewTargetTop);
-    if (anchors.length === 0) return;
-    const line = sourceLineForPreviewTop(anchors, this.previewTargetTop);
-    if (skipUnchanged && line === this.lastPreviewLine) return;
+    const canCheckVisible = epoch === undefined &&
+      (this.backgroundPages.size > 0 || this.deferredPages.size > 0);
+    const candidateTop = canCheckVisible && !skipUnchanged
+      ? this.visiblePreviewTarget(this.previewTargetTop)
+      : this.previewTargetTop;
+    const section = canCheckVisible ? this.deferredSectionTarget(candidateTop) : undefined;
+    const shift = section?.shift ?? 0;
+    const checkVisible = canCheckVisible &&
+      (section?.inside === true || this.needsVisiblePage(candidateTop - shift));
+    if ((checkVisible || shift !== 0) && candidateTop !== this.previewTargetTop) {
+      this.advancedPreviewTop = candidateTop;
+      this.previewTargetTop = candidateTop;
+    }
+    const line = this.lineForPreviewTop(this.previewTargetTop, checkVisible, epoch !== undefined, shift);
+    const move = this.resizePreviewMove;
+    if (line === null && move !== null && move.epoch === epoch &&
+      move.top === this.options.preview.scrollTop) {
+      move.phase = "unresolved";
+    } else {
+      this.resizePreviewMove = null;
+    }
+    if (line === undefined || line === null) return;
+    if ((skipUnchanged || repeatsAdvancedTop) && line === this.lastPreviewLine) return;
     this.lastPreviewLine = line;
     this.editorTargetLine = line;
     const editor = this.options.editorScroll;
     const previousTop = editor.scrollTop;
+    const pendingEditorFrame = this.pendingEditorFrame;
+    this.invalidateEditorAnchor();
     this.options.scrollEditorToLine(line);
     window.recordScrollPositionTrace?.("preview-to-editor-write", {
       epoch, line, editorTop: previousTop, previewTop: this.previewTargetTop,
       target: editor.scrollTop,
     });
     // CodeMirror can land on a different source line while wrapping settles.
-    if (editor.scrollTop !== previousTop) this.editorWriteTop = editor.scrollTop;
+    if (editor.scrollTop !== previousTop) {
+      this.editorWriteTop = editor.scrollTop;
+      this.readEditorAnchorTop = this.options.captureEditorAnchor?.() ?? null;
+      // A queued editor read would now see the position written by the preview.
+      if (this.pendingEditorFrame === pendingEditorFrame) this.pendingEditorFrame = null;
+    }
+  }
+
+  private visiblePreviewTarget(queuedTop: number): number {
+    const preview = this.options.preview;
+    const liveTop = preview.scrollTop;
+    const offset = queuedTop - liveTop;
+    if (offset === 0 || (offset > 0 && offset < preview.clientHeight)) return queuedTop;
+    // The queued point has left the viewport; use the latest visible position.
+    return liveTop;
   }
 
   private refreshAndReapply(): void {
     if (this.disposed || !this.isActive()) return;
     this.refreshAnchors();
-    this.applyPreviewTarget(true);
+    const phase = this.resizePreviewMove?.phase;
+    if (this.previewFrame === null && phase !== "unresolved" && phase !== "closing") this.applyPreviewTarget(true);
   }
 
   private hasAnchors(): boolean {
@@ -355,11 +577,65 @@ export class SyncScrollController {
       if (geometry.sourceLine <= line) low = middle + 1;
       else high = middle - 1;
     }
-    return this.nearbyPageAnchors(Math.max(0, high));
+    return this.nearbyPageAnchors(Math.max(0, high), { sourceLine: line }) ?? [];
   }
 
-  private anchorsForTop(top: number): readonly SyncAnchor[] {
-    if (this.pageGeometry.length === 0) return this.anchors;
+  private lineForPreviewTop(
+    top: number,
+    checkVisible: boolean,
+    duringResize: boolean,
+    shift: number,
+  ): number | null | undefined {
+    const cachedTop = top - shift;
+    const index = this.pageIndexForTop(cachedTop);
+    const visible = checkVisible ? this.visibleAnchorsAt(top, index) : undefined;
+    if (visible !== undefined) {
+      return visible.length > 0 ? sourceLineForPreviewTop(visible, top) : undefined;
+    }
+    const anchors = this.pageGeometry.length > 0
+      ? this.nearbyPageAnchors(index, { cachedTop, shift, duringResize }, checkVisible || duringResize)
+      : this.anchors;
+    if (anchors === null) return null;
+    return anchors.length > 0 ? sourceLineForPreviewTop(anchors, cachedTop) : undefined;
+  }
+
+  private needsVisiblePage(top: number): boolean {
+    if (this.backgroundPages.size > 0) return true;
+    const selected = this.pageIndexForTop(top);
+    return this.pageGeometry.slice(Math.max(0, selected - 1), selected + 2)
+      .some(({ page }) => this.deferredPages.has(page) &&
+        !page.parentElement?.classList.contains("preview-section"));
+  }
+
+  private deferredSectionTarget(top: number): { inside: boolean; shift: number } | undefined {
+    if (this.deferredSections.size === 0) return undefined;
+    const preview = this.options.preview;
+    let origin: number | undefined;
+    let shift = 0;
+    for (const [section, cached] of this.deferredSections) {
+      const box = section.checkVisibility?.({ contentVisibilityAuto: true }) === false
+        ? undefined
+        : section.getBoundingClientRect();
+      let end: number;
+      if (box === undefined || box.height <= 0) {
+        end = cached.liveHeight === undefined
+          ? cached.end + shift
+          : cached.top + shift + cached.liveHeight;
+        if (top < end) break;
+      } else {
+        origin ??= preview.scrollTop - preview.getBoundingClientRect().top;
+        if (top < box.top + origin) break;
+        end = box.bottom + origin;
+        cached.liveHeight = box.height;
+        if (top < end) return { inside: true, shift };
+      }
+      // A refresh may already have carried this section's height into the next page.
+      shift = end - cached.end;
+    }
+    return { inside: false, shift };
+  }
+
+  private pageIndexForTop(top: number): number {
     let low = 0;
     let high = this.pageGeometry.length - 1;
     while (low <= high) {
@@ -368,25 +644,156 @@ export class SyncScrollController {
       if (geometry.top <= top) low = middle + 1;
       else high = middle - 1;
     }
-    return this.nearbyPageAnchors(Math.max(0, high));
+    return Math.max(0, high);
   }
 
-  private nearbyPageAnchors(index: number): readonly SyncAnchor[] {
+  private visibleAnchorsAt(top: number, cachedIndex: number): readonly SyncAnchor[] | undefined {
+    const preview = this.options.preview;
+    const document = preview.ownerDocument;
+    if (typeof document.elementFromPoint !== "function") return undefined;
+    const scrollTop = preview.scrollTop;
+    const offset = top - scrollTop;
+    const viewport = preview.getBoundingClientRect();
+    if (offset < 0 || offset >= viewport.height) return undefined;
+    const hit = document.elementFromPoint(viewport.left + viewport.width / 2, viewport.top + offset);
+    const page = hit?.closest<HTMLElement>(".preview-page") ?? null;
+    if (page === null || !this.pageSet.has(page) ||
+      page.checkVisibility?.({ contentVisibilityAuto: true }) === false) return undefined;
+
+    const bounds = page.getBoundingClientRect();
+    const pageTop = bounds.top - viewport.top + scrollTop;
+    if (top < pageTop || top >= pageTop + bounds.height) return undefined;
+    const index = this.pages.indexOf(page);
+    const cached = this.pageGeometry[index];
+    if (!this.deferredPages.has(page) && cached?.page === page && cached.top === pageTop &&
+      cached.height === bounds.height &&
+      this.measuredPages.get(page)?.pageWidth === bounds.width) {
+      return index === cachedIndex
+        ? undefined
+        : this.withNextPageAnchor(cached.anchors, index, top, scrollTop - viewport.top);
+    }
+
+    const visible = this.visiblePageGeometry;
+    if (visible?.geometry.page === page && visible.geometry.top === pageTop &&
+      visible.geometry.height === bounds.height && visible.width === bounds.width) {
+      return this.withNextPageAnchor(visible.geometry.anchors, index, top, scrollTop - viewport.top);
+    }
+    // Keep the ordered cache intact until the scheduled geometry refresh.
+    const geometry = this.measurePage(page, viewport.top, scrollTop, { bounds });
+    if (geometry.anchors.length === 0) return undefined;
+    this.visiblePageGeometry = { geometry, width: bounds.width };
+    return this.withNextPageAnchor(geometry.anchors, index, top, scrollTop - viewport.top);
+  }
+
+  private withNextPageAnchor(
+    anchors: readonly SyncAnchor[],
+    index: number,
+    top: number,
+    viewportOffset: number,
+  ): readonly SyncAnchor[] {
+    const last = anchors.at(-1);
+    if (last === undefined || top <= last.blockTop) return anchors;
+    const nextPage = this.pages[index + 1];
+    if (nextPage !== undefined && this.unmeasuredPages.has(nextPage)) {
+      const boundary = this.unmeasuredPageBoundary(nextPage, viewportOffset);
+      return boundary !== undefined && boundary.blockTop > last.blockTop
+        ? [...anchors, boundary]
+        : anchors;
+    }
+    if (nextPage?.checkVisibility?.({ contentVisibilityAuto: true }) === false) return anchors;
+    const first = nextPage?.querySelector<HTMLElement>(".preview-block");
+    if (first === undefined || first === null ||
+      first.checkVisibility?.({ contentVisibilityAuto: true }) === false) return anchors;
+    const bounds = first.getBoundingClientRect();
+    const blockTop = bounds.top + viewportOffset;
+    if (bounds.height <= 0 || blockTop <= last.blockTop) return anchors;
+    return [...anchors, {
+      sourceLine: this.options.blockLine(first) + 1,
+      blockTop,
+      blockHeight: bounds.height,
+    }];
+  }
+
+  private unmeasuredPageBoundary(page: HTMLElement, origin: number): SyncAnchor | undefined {
+    const blocks = page.querySelectorAll<HTMLElement>(".preview-block");
+    for (const block of blocks) {
+      const bounds = block.getBoundingClientRect();
+      if (bounds.height > 0) {
+        return {
+          sourceLine: this.options.blockLine(block) + 1,
+          blockTop: bounds.top + origin,
+          blockHeight: bounds.height,
+        };
+      }
+    }
+    const first = blocks.item(0);
+    if (first === null) return undefined;
+    const bounds = page.getBoundingClientRect();
+    return bounds.height > 0 ? {
+      sourceLine: this.options.blockLine(first) + 1,
+      blockTop: bounds.top + origin,
+      blockHeight: bounds.height,
+    } : undefined;
+  }
+
+  private nearbyPageAnchors(
+    index: number,
+    position: { sourceLine: number } | { cachedTop: number; shift: number; duringResize: boolean },
+    readDeferred = true,
+  ): readonly SyncAnchor[] | null {
     const anchors: SyncAnchor[] = [];
     for (let offset = 0; offset < 2; offset += 1) {
       const geometry = this.pageGeometry[index + offset];
-      if (geometry !== undefined) anchors.push(...geometry.anchors);
+      if (geometry === undefined) continue;
+      const page = geometry.page;
+      if (offset === 1 && this.unmeasuredPages.has(page)) {
+        if ("duringResize" in position && position.duringResize) {
+          const last = anchors.at(-1);
+          // A provisional page edge cannot stand in for an unknown block anchor during resize.
+          if (last === undefined || position.cachedTop > last.blockTop) return null;
+          continue;
+        }
+        this.appendUnmeasuredBoundary(anchors, page, position);
+      } else if (readDeferred && this.deferredPages.has(page) &&
+        ("sourceLine" in position || page.checkVisibility?.({ contentVisibilityAuto: true }) === true)) {
+        // Read just the target and interpolation neighbour before the first write.
+        const preview = this.options.preview;
+        const measured = this.measurePage(page, preview.getBoundingClientRect().top, preview.scrollTop);
+        this.previewMaxTop = Math.max(0, preview.scrollHeight - preview.clientHeight);
+        anchors.push(...measured.anchors);
+      } else {
+        anchors.push(...geometry.anchors);
+      }
     }
     return anchors;
+  }
+
+  private appendUnmeasuredBoundary(
+    anchors: SyncAnchor[],
+    page: HTMLElement,
+    position: { sourceLine: number } | { cachedTop: number; shift: number },
+  ): void {
+    const last = anchors.at(-1);
+    const editorTarget = "sourceLine" in position;
+    if (last !== undefined &&
+      (editorTarget ? position.sourceLine <= last.sourceLine : position.cachedTop <= last.blockTop)) return;
+    const preview = this.options.preview;
+    const origin = preview.scrollTop - preview.getBoundingClientRect().top - (editorTarget ? 0 : position.shift);
+    const boundary = this.unmeasuredPageBoundary(page, origin);
+    if (boundary !== undefined && (last === undefined || boundary.blockTop > last.blockTop)) {
+      anchors.push(boundary);
+    }
+    if (editorTarget) this.previewMaxTop = Math.max(0, preview.scrollHeight - preview.clientHeight);
   }
 
   private measurePage(
     page: HTMLElement,
     previewTop: number,
     scrollTop: number,
+    geometry: { bounds?: DOMRect; skipBlocks?: boolean } = {},
   ): PageGeometry {
-    const bounds = page.getBoundingClientRect();
-    const blockAnchors = this.blockAnchors(page, previewTop, scrollTop);
+    const { bounds = page.getBoundingClientRect(), skipBlocks = false } = geometry;
+    const blockAnchors = skipBlocks ? [] : this.blockAnchors(page, previewTop, scrollTop);
     const blocks = page.querySelectorAll<HTMLElement>(".preview-block");
     const first = blocks.item(0);
     const last = blocks.item(blocks.length - 1);
@@ -450,43 +857,195 @@ export class SyncScrollController {
   ): void {
     const previous = new Map(this.pageGeometry.map((geometry) => [geometry.page, geometry]));
     const next: PageGeometry[] = [];
+    const width = this.options.preview.clientWidth;
     let shift = 0;
+    let foregroundSection: HTMLElement | null = null;
+    let lastDeferredParent: HTMLElement | null = null;
     for (const page of this.pages) {
       const cached = previous.get(page);
-      if (this.pendingPages.has(page) || cached === undefined) {
-        const measured = this.measurePage(page, previewTop, scrollTop);
-        shift += cached === undefined ? 0 : measured.height - cached.height;
-        next.push(measured);
+      const foreground = this.pendingPages.has(page) || cached === undefined;
+      const background = this.backgroundPages.has(page);
+      const pageVisible = !foreground && background
+        ? page.checkVisibility?.({ contentVisibilityAuto: true }) : undefined;
+      if (pageVisible === false && cached !== undefined) {
+        this.deferredPages.add(page);
+        next.push(this.shiftPage(cached, shift));
+        shift = this.shiftAfterSkippedSection(cached, previewTop, scrollTop, shift);
+      } else if (foreground || background) {
+        const skipped = pageVisible === true ? this.skippedPageBox(page, width) : undefined;
+        if (skipped !== undefined && cached !== undefined) {
+          const { box, source } = skipped;
+          const top = box.top - previewTop + scrollTop;
+          const measured = this.rebaseSkippedPage(cached, source, top, box.height);
+          shift = measured.top - cached.top + measured.height - cached.height -
+            this.consumeMeasuredSectionEnd(page, lastDeferredParent);
+          next.push(measured);
+        } else {
+          const bounds = page.getBoundingClientRect();
+          const first = cached === undefined && !this.measuredPages.has(page)
+            ? page.querySelector<HTMLElement>(".preview-block")
+            : null;
+          const unmeasured = first?.checkVisibility?.({ contentVisibilityAuto: true }) === false;
+          const measured = this.measurePage(page, previewTop, scrollTop, { bounds, skipBlocks: unmeasured });
+          if (!unmeasured) this.measuredPages.set(page, { width, pageWidth: bounds.width, geometry: measured });
+          if (foreground) foregroundSection = page.parentElement;
+          if (cached !== undefined) {
+            const delta = measured.height - cached.height;
+            const measuredEnd = this.deferredPages.has(page) || this.sectionEndOffsets.has(page);
+            shift = measuredEnd
+              ? measured.top - cached.top + delta - this.consumeMeasuredSectionEnd(page, lastDeferredParent)
+              : shift + delta;
+          }
+          if (unmeasured) {
+            this.unmeasuredPages.add(page);
+            this.deferredPages.add(page);
+          } else {
+            this.unmeasuredPages.delete(page);
+            this.deferredPages.delete(page);
+          }
+          next.push(measured);
+        }
       } else {
-        next.push(shift === 0 ? cached : { ...cached, top: cached.top + shift,
-          anchors: cached.anchors.map((anchor) => ({ ...anchor, blockTop: anchor.blockTop + shift })) });
+        next.push(this.shiftPage(cached, shift));
+        if (foregroundSection === page.parentElement && this.sectionEndOffsets.has(page)) {
+          // A foreground measurement may already include part of the section's carried shift.
+          shift = this.shiftAfterSkippedSection(cached, previewTop, scrollTop, shift);
+        }
       }
+      if (this.deferredPages.has(page)) lastDeferredParent = page.parentElement;
     }
     this.pendingPages.clear();
+    this.backgroundPages.clear();
+    this.updateDeferredSections(next);
     this.pageGeometry = next;
+  }
+
+  private updateDeferredSections(geometry: readonly PageGeometry[]): void {
+    const deferred = new Set<HTMLElement>();
+    for (const page of this.deferredPages) {
+      const section = page.parentElement;
+      if (section?.classList.contains("preview-section")) deferred.add(section);
+    }
+    const next = new Map<HTMLElement, DeferredSectionGeometry>();
+    if (deferred.size > 0) {
+      for (const [index, entry] of geometry.entries()) {
+        const section = entry.page.parentElement;
+        if (section === null || !deferred.has(section)) continue;
+        const cached = next.get(section) ?? {
+          top: entry.top, end: entry.top, liveHeight: this.deferredSections.get(section)?.liveHeight,
+        };
+        cached.end = geometry[index + 1]?.top ?? entry.top + entry.height;
+        next.set(section, cached);
+      }
+    }
+    this.deferredSections = next;
+  }
+
+  private shiftAfterSkippedSection(
+    cached: PageGeometry,
+    previewTop: number,
+    scrollTop: number,
+    shift: number,
+  ): number {
+    const section = cached.page.parentElement;
+    if (section?.lastElementChild !== cached.page || !section.classList.contains("preview-section") ||
+      section.checkVisibility?.({ contentVisibilityAuto: true }) !== true) return shift;
+    const box = section.getBoundingClientRect();
+    if (box.height <= 0) return shift;
+    this.invalidateLiveSectionHeight(section);
+    // Sections have no trailing inset. Carry their outer bottom past the deferred pages.
+    const offset = box.bottom - previewTop + scrollTop - cached.top - cached.height;
+    const previous = this.sectionEndOffsets.get(cached.page) ?? 0;
+    this.sectionEndOffsets.set(cached.page, offset - shift);
+    return offset - previous;
+  }
+
+  private consumeMeasuredSectionEnd(page: HTMLElement, lastDeferredParent: HTMLElement | null): number {
+    const carried = this.sectionEndOffsets.get(page) ?? 0;
+    this.sectionEndOffsets.delete(page);
+    const section = page.parentElement;
+    if (section?.lastElementChild !== page || !section.classList.contains("preview-section")) return carried;
+    this.invalidateLiveSectionHeight(section);
+    // The measured end replaces the carried offset, but earlier pages may still be deferred.
+    if (section === lastDeferredParent) this.sectionEndOffsets.set(page, 0);
+    return carried;
+  }
+
+  private invalidateLiveSectionHeight(section: HTMLElement): void {
+    const deferred = this.deferredSections.get(section);
+    if (deferred !== undefined) deferred.liveHeight = undefined;
+  }
+
+  private shiftPage(cached: PageGeometry, shift: number): PageGeometry {
+    return shift === 0 ? cached : {
+      ...cached,
+      top: cached.top + shift,
+      anchors: cached.anchors.map((anchor) => ({ ...anchor, blockTop: anchor.blockTop + shift })),
+    };
+  }
+
+  private skippedPageBox(
+    page: HTMLElement,
+    width: number,
+  ): { box: DOMRect; source: PageGeometry } | undefined {
+    const measured = this.measuredPages.get(page);
+    if (measured?.width !== width) return undefined;
+    // Reading a page box under a skipped ancestor can force layout inside that ancestor.
+    const visibility = { contentVisibilityAuto: true };
+    if (page.querySelector<HTMLElement>(".preview-block")?.checkVisibility?.(visibility) !== false) {
+      return undefined;
+    }
+    return { box: page.getBoundingClientRect(), source: measured.geometry };
+  }
+
+  private rebaseSkippedPage(
+    cached: PageGeometry,
+    source: PageGeometry,
+    top: number,
+    height: number,
+  ): PageGeometry {
+    if (top === cached.top && height === cached.height) return cached;
+    const bottom = top + height;
+    // Preserve measured offsets when a temporary box clips their projected anchors.
+    const anchors = source.anchors.map((anchor) => {
+      const blockTop = Math.min(bottom, anchor.blockTop + top - source.top);
+      return { ...anchor, blockTop, blockHeight: Math.min(anchor.blockHeight, bottom - blockTop) };
+    });
+    return { ...cached, top, height, anchors };
   }
 
   private onPreviewMutation(records: readonly MutationRecord[]): void {
     const nextRoot = this.options.preview.firstElementChild;
     if (nextRoot !== this.documentRoot) {
       this.documentRoot = nextRoot;
+      this.cancelResizePreviewMove();
+      this.invalidateEditorAnchor();
       delete this.options.preview.dataset["syncScrollOwner"];
       this.anchors = [];
       this.pages = [];
       this.pageGeometry = [];
       this.pageSet.clear();
       this.pendingPages.clear();
+      this.backgroundPages.clear();
+      this.deferredPages.clear();
+      this.unmeasuredPages.clear();
+      this.deferredSections.clear();
       this.previewTargetTop = null;
       this.lastPreviewLine = null;
       this.editorTargetLine = null;
       this.previewWriteTop = null;
       this.blockedResizeTop.editor = undefined;
       this.blockedResizeTop.preview = undefined;
+      this.closingPreviewTop = undefined;
     }
     if (records.some((record) => record.removedNodes.length > 0)) {
       this.pages = this.pages.filter((page) => {
         const keep = page.isConnected && this.documentRoot?.contains(page) === true;
-        if (!keep) this.pageSet.delete(page);
+        if (!keep) {
+          this.pageSet.delete(page);
+          this.deferredPages.delete(page);
+          this.unmeasuredPages.delete(page);
+        }
         return keep;
       });
     }
@@ -539,23 +1098,28 @@ export class SyncScrollController {
   }
 
   private scheduleAnchorRefresh(): void {
-    if (this.refreshFrame) return;
-    this.refreshFrame = true;
-    this.requestFrame(() => {
-      this.refreshFrame = false;
+    if (this.pendingRefresh !== null) return;
+    const refresh = (): void => {
+      if (this.pendingRefresh !== refresh) return;
+      this.pendingRefresh = null;
       this.refreshAndReapply();
-    });
+    };
+    this.pendingRefresh = refresh;
+    this.requestFrame(refresh);
   }
 
-  private markPagesWithin(target: EventTarget | Node | null): void {
-    if (!(target instanceof Element)) return;
+  private markPagesWithin(target: EventTarget | null, pages: Set<HTMLElement>): boolean {
+    if (!(target instanceof Element)) return false;
     if (target instanceof HTMLElement && target.classList.contains("preview-page")) {
-      this.pendingPages.add(target);
-      return;
+      pages.add(target);
+      return this.deferredPages.has(target);
     }
+    let includesDeferredPage = false;
     for (const page of target.querySelectorAll<HTMLElement>(".preview-page")) {
-      this.pendingPages.add(page);
+      pages.add(page);
+      includesDeferredPage ||= this.deferredPages.has(page);
     }
+    return includesDeferredPage;
   }
 
   private markMutationPage(target: Node): void {
@@ -563,7 +1127,10 @@ export class SyncScrollController {
     const page = target instanceof HTMLElement && target.classList.contains("preview-page")
       ? target
       : target.closest<HTMLElement>(".preview-page");
-    if (page !== null) this.pendingPages.add(page);
+    if (page !== null) {
+      this.unmeasuredPages.delete(page);
+      this.pendingPages.add(page);
+    }
   }
 
   private scheduleDelayedRefresh(restart = false, delay = 100): void {

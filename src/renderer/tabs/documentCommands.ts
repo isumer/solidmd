@@ -75,6 +75,8 @@ export interface DocumentCommandsOptions {
   otherView?(target: string, action: "clone" | "move"): void;
   redo?(): void;
   save(saveAs: boolean): Promise<void>;
+  exportHtml?(): void;
+  exportPdf?(): void;
   undo?(): void;
   toggleFullScreen(): Promise<void>;
 }
@@ -83,6 +85,7 @@ export class DocumentCommands {
   private readonly contextKeys = createContextKeys();
   private readonly commandContext = { contextKeys: this.contextKeys };
   private readonly commands = createCommandRegistry();
+  private pendingOpen: Promise<boolean> | null = null;
   constructor(private readonly options: DocumentCommandsOptions) {
     this.register();
     onMenuCommand((item) => this.runMenu(item));
@@ -112,7 +115,11 @@ export class DocumentCommands {
   }
 
   private register(): void {
-    this.commands.register({ id: "file.open", titleKey: "menu.open", run: this.options.open });
+    this.commands.register({
+      id: "file.open",
+      titleKey: "menu.open",
+      run: () => this.open(),
+    });
     this.commands.register({
       id: "file.save",
       titleKey: "menu.save",
@@ -124,14 +131,24 @@ export class DocumentCommands {
       run: () => this.options.save(true),
     });
     this.commands.register({
+      id: "file.exportHtml",
+      titleKey: "menu.exportHtml",
+      run: this.options.exportHtml ?? (() => undefined),
+    });
+    this.commands.register({
+      id: "file.exportPdf",
+      titleKey: "menu.exportPdf",
+      run: this.options.exportPdf ?? (() => undefined),
+    });
+    this.commands.register({
       id: "file.compareOpen",
       titleKey: "menu.compareOpen",
-      run: this.options.compare,
+      run: () => this.afterOpen(this.options.compare),
     });
     this.commands.register({
       id: "file.mergeOpen",
       titleKey: "menu.mergeOpen",
-      run: this.options.merge,
+      run: () => this.afterOpen(this.options.merge),
     });
     this.commands.register({
       id: "undo",
@@ -162,6 +179,23 @@ export class DocumentCommands {
           : () => this.options.featureCommand(item.commandId),
       });
     }
+  }
+
+  private async open(): Promise<void> {
+    const operation = this.options.open();
+    const tracked = operation.then(() => true, () => false);
+    this.pendingOpen = tracked;
+    try {
+      await operation;
+    } finally {
+      if (this.pendingOpen === tracked) this.pendingOpen = null;
+    }
+  }
+
+  private async afterOpen(command: () => void): Promise<void> {
+    const pending = this.pendingOpen;
+    if (pending !== null && !await pending) return;
+    command();
   }
 
   private editor(): EditorView {
