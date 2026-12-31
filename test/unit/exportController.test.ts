@@ -41,6 +41,7 @@ function context(): FeatureContext {
   block.innerHTML = '<h1>Heading</h1><img src="doc-asset://4/grant/images/picture.png">';
   preview.append(block);
   const active = {
+    id: "note",
     name: "note.md",
     state: { doc: { toString: () => "# Heading" } },
   } as unknown as DocumentRecord;
@@ -84,7 +85,7 @@ describe("export controller", () => {
     const exportContext = context();
     const hooks = exportFeature.create(exportContext);
 
-    hooks.commands?.["file.exportHtml"]?.();
+    await hooks.commands?.["file.exportHtml"]?.();
     const dialog = document.querySelector<HTMLDialogElement>("[data-testid=export-dialog]");
     const alwaysLight = document.querySelector<HTMLInputElement>("[data-testid=export-always-light]");
     if (!dialog || !alwaysLight) throw new Error("The export dialog did not open");
@@ -116,12 +117,12 @@ describe("export controller", () => {
     const { exportFeature } = await import("../../src/renderer/features/export/wiring");
     const hooks = exportFeature.create(context());
 
-    hooks.commands?.["file.exportHtml"]?.();
+    await hooks.commands?.["file.exportHtml"]?.();
     const dialog = document.querySelector<HTMLDialogElement>("[data-testid=export-dialog]");
     if (!dialog) throw new Error("The export dialog did not open");
     dialog.querySelector("form")?.dispatchEvent(new SubmitEvent("submit", { cancelable: true }));
 
-    hooks.commands?.["file.exportPdf"]?.();
+    await hooks.commands?.["file.exportPdf"]?.();
     const pageSize = dialog.querySelector<HTMLSelectElement>("select");
     const margin = dialog.querySelector<HTMLInputElement>('input[type="number"]');
     if (!pageSize || !margin) throw new Error("PDF options are missing");
@@ -153,7 +154,7 @@ describe("export controller", () => {
     const { exportFeature } = await import("../../src/renderer/features/export/wiring");
     const hooks = exportFeature.create(context());
 
-    hooks.commands?.["file.exportPdf"]?.();
+    await hooks.commands?.["file.exportPdf"]?.();
     const dialog = document.querySelector<HTMLDialogElement>("[data-testid=export-dialog]");
     const pageSize = dialog?.querySelector<HTMLSelectElement>("select");
     const margin = dialog?.querySelector<HTMLInputElement>('input[type="number"]');
@@ -180,14 +181,14 @@ describe("export controller", () => {
     exportContext.preview.dataset["renderComplete"] = "false";
     const { exportFeature } = await import("../../src/renderer/features/export/wiring");
     const hooks = exportFeature.create(exportContext);
-    hooks.commands?.["file.exportHtml"]?.();
+    await hooks.commands?.["file.exportHtml"]?.();
     const dialog = document.querySelector<HTMLDialogElement>("[data-testid=export-dialog]");
     if (!dialog) throw new Error("The export dialog did not open");
     dialog.querySelector("form")?.dispatchEvent(new SubmitEvent("submit", { cancelable: true }));
     await vi.waitFor(() => expect(exportContext.showStatus)
       .toHaveBeenCalledWith("The preview is still rendering"));
 
-    hooks.commands?.["file.exportHtml"]?.();
+    await hooks.commands?.["file.exportHtml"]?.();
     dialog.querySelector<HTMLButtonElement>('button[type="button"]')?.click();
     expect(dialog.open).toBe(false);
   });
@@ -197,7 +198,7 @@ describe("export controller", () => {
     exportContext.documents = () => [];
     const { exportFeature } = await import("../../src/renderer/features/export/wiring");
     const hooks = exportFeature.create(exportContext);
-    hooks.commands?.["file.exportHtml"]?.();
+    await hooks.commands?.["file.exportHtml"]?.();
     document.querySelector<HTMLFormElement>("[data-testid=export-dialog] form")
       ?.dispatchEvent(new SubmitEvent("submit", { cancelable: true }));
 
@@ -210,7 +211,7 @@ describe("export controller", () => {
     const exportContext = context();
     const { exportFeature } = await import("../../src/renderer/features/export/wiring");
     const hooks = exportFeature.create(exportContext);
-    hooks.commands?.["file.exportHtml"]?.();
+    await hooks.commands?.["file.exportHtml"]?.();
     document.querySelector<HTMLFormElement>("[data-testid=export-dialog] form")
       ?.dispatchEvent(new SubmitEvent("submit", { cancelable: true }));
 
@@ -232,7 +233,7 @@ describe("export controller", () => {
     } as never);
     const { exportFeature } = await import("../../src/renderer/features/export/wiring");
     const hooks = exportFeature.create(exportContext);
-    hooks.commands?.["file.exportPdf"]?.();
+    await hooks.commands?.["file.exportPdf"]?.();
     document.querySelector<HTMLFormElement>("[data-testid=export-dialog] form")
       ?.dispatchEvent(new SubmitEvent("submit", { cancelable: true }));
 
@@ -246,5 +247,144 @@ describe("export controller", () => {
     expect(ExportWorker.messages[0]).toMatchObject({
       input: { theme: "light", title: "Untitled" },
     });
+  });
+});
+
+describe("deferred export", () => {
+  it.each([
+    ["file.exportHtml", "switch"],
+    ["file.exportPdf", "close"],
+  ] as const)("drops %s if the target changes during the import (%s)", async (command, action) => {
+    const { createExportFeature } = await import("../../src/renderer/features/export/wiring");
+    const { ExportController } = await import("../../src/renderer/features/export/controller");
+    let finishImport!: (Controller: typeof ExportController) => void;
+    const loader = vi.fn(() => new Promise<typeof ExportController>((resolve) => { finishImport = resolve; }));
+    const exportContext = context();
+    const original = exportContext.documents()[0]!;
+    const other = { ...original, id: "other", name: "other.md" };
+    const hooks = createExportFeature(loader).create(exportContext);
+    expect(loader).not.toHaveBeenCalled();
+    expect(document.querySelector("[data-testid=export-dialog]")).toBeNull();
+
+    const first = hooks.commands?.[command]?.();
+    if (action === "switch") {
+      exportContext.documents = () => [original, other];
+      exportContext.isActive = (document) => document === other;
+      hooks.documentActivated?.(other);
+    } else {
+      exportContext.documents = () => [];
+    }
+    finishImport(ExportController);
+    await first;
+
+    expect(document.querySelector("dialog[open]")).toBeNull();
+    expect(ExportWorker.messages).toHaveLength(0);
+    expect(exportDocument).not.toHaveBeenCalled();
+  });
+
+  it("uses preview updates made before the import and retries a failed import", async () => {
+    const { createExportFeature } = await import("../../src/renderer/features/export/wiring");
+    const { ExportController } = await import("../../src/renderer/features/export/controller");
+    const loader = vi.fn<() => Promise<typeof ExportController>>()
+      .mockRejectedValueOnce(new Error("Chunk unavailable"))
+      .mockResolvedValueOnce(ExportController);
+    const exportContext = context();
+    const hooks = createExportFeature(loader).create(exportContext);
+    const element = document.createElement("div");
+    element.className = "preview-block";
+    element.dataset["blockId"] = "two";
+    document.dispatchEvent(new CustomEvent("solidmd:preview-block-html", {
+      detail: { element, html: "<p>Rendered before import</p>" },
+    }));
+    exportContext.preview.replaceChildren(element);
+    Object.defineProperty(element, "innerHTML", {
+      get: () => { throw new Error("Export traversed rendered blocks on first import"); },
+    });
+
+    await hooks.commands?.["file.exportHtml"]?.();
+    expect(exportContext.showStatus).toHaveBeenCalledWith("Chunk unavailable");
+    expect(document.querySelector("dialog[open]")).toBeNull();
+    await hooks.commands?.["file.exportHtml"]?.();
+    document.querySelector("dialog[open] form")?.dispatchEvent(new SubmitEvent("submit", { cancelable: true }));
+
+    await vi.waitFor(() => expect(exportDocument).toHaveBeenCalledOnce());
+    expect(loader).toHaveBeenCalledTimes(2);
+    expect(ExportWorker.messages[0]).toMatchObject({
+      input: { blocks: [{ id: "two", html: "<p>Rendered before import</p>" }] },
+    });
+  });
+
+  it("rejects the previously opened dialog when another document becomes active", async () => {
+    const { exportFeature } = await import("../../src/renderer/features/export/wiring");
+    const exportContext = context();
+    const hooks = exportFeature.create(exportContext);
+    await hooks.commands?.["file.exportPdf"]?.();
+
+    const other = { ...exportContext.documents()[0]!, id: "other", name: "other.md" };
+    exportContext.documents = () => [other];
+    exportContext.isActive = (document) => document === other;
+    document.querySelector("dialog[open] form")?.dispatchEvent(new SubmitEvent("submit", { cancelable: true }));
+
+    await vi.waitFor(() => expect(exportContext.showStatus).toHaveBeenCalledWith("The export document is no longer active"));
+    expect(ExportWorker.messages).toHaveLength(0);
+    expect(exportDocument).not.toHaveBeenCalled();
+  });
+});
+
+describe("export dialog lifetime", () => {
+  it.each(["cancel", "close", "submit"] as const)(
+    "does not retain the removed document after %s",
+    async (action) => {
+      const { exportFeature } = await import("../../src/renderer/features/export/wiring");
+      const { ExportController } = await import("../../src/renderer/features/export/controller");
+      const open = vi.spyOn(ExportController.prototype, "open");
+      const exportContext = context();
+      const documents = [...exportContext.documents()];
+      exportContext.documents = () => documents;
+      const hooks = exportFeature.create(exportContext);
+      await hooks.commands?.["file.exportHtml"]?.();
+
+      const dialog = document.querySelector<HTMLDialogElement>("dialog[open]");
+      const target = documents[0];
+      const controller = open.mock.instances[0];
+      if (!dialog || !target || !controller) throw new Error("Missing export dialog fixture");
+      if (action === "submit") {
+        dialog.querySelector("form")?.dispatchEvent(new SubmitEvent("submit", { cancelable: true }));
+        await vi.waitFor(() => expect(exportDocument).toHaveBeenCalledOnce());
+      } else if (action === "cancel") {
+        dialog.querySelector<HTMLButtonElement>('button[type="button"]')?.click();
+      } else {
+        dialog.close();
+      }
+      dialog.dispatchEvent(new Event("close"));
+      expect(dialog.open).toBe(false);
+      documents.pop();
+      hooks.documentRemoved?.(target.id);
+      expect(Object.values(controller)).not.toContain(target);
+    },
+  );
+
+  it("keeps the new PDF target when the previous dialog close arrives late", async () => {
+    const { exportFeature } = await import("../../src/renderer/features/export/wiring");
+    const exportContext = context();
+    const hooks = exportFeature.create(exportContext);
+    await hooks.commands?.["file.exportHtml"]?.();
+    const dialog = document.querySelector<HTMLDialogElement>("dialog[open]");
+    if (!dialog) throw new Error("Missing export dialog");
+    dialog.close();
+
+    const other = { ...exportContext.documents()[0]!, id: "other", name: "other.md" };
+    exportContext.documents = () => [other];
+    exportContext.isActive = (document) => document === other;
+    hooks.documentActivated?.(other);
+    await hooks.commands?.["file.exportPdf"]?.();
+    dialog.dispatchEvent(new Event("close"));
+    expect(dialog.open).toBe(true);
+    dialog.querySelector("form")?.dispatchEvent(new SubmitEvent("submit", { cancelable: true }));
+
+    await vi.waitFor(() => expect(exportDocument).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      format: "pdf",
+      suggestedName: "other.pdf",
+    })));
   });
 });

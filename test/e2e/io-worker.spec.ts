@@ -104,3 +104,29 @@ if (process.platform !== "win32") {
     }
   });
 }
+
+test("startup marks fire once after activating multiple granted files", async () => {
+  const temporaryDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "solidmd-marks-"));
+  try {
+    const secondPath = path.join(temporaryDirectory, "second.md");
+    await fs.writeFile(secondPath, "# Second document\n", "utf8");
+    const { application, page } = await launchEditor(fixturePath);
+    try {
+      await stubOpenDialog(application, secondPath);
+      await clickMenuItem(application, "file-open");
+      await expect(page.getByTestId("editor")).toContainText("Second document");
+      await page.getByTestId("tab").filter({ hasText: "sample.md" }).click();
+      await expect(page.getByTestId("editor")).toContainText("Sample document");
+
+      const marks = await page.evaluate(() => performance.getEntriesByType("mark")
+        .map(({ name }) => name));
+      for (const name of ["renderer-script-start", "editor-mounted", "file-text-shown", "editor-editable"]) {
+        expect(marks.filter((mark) => mark === name), name).toHaveLength(1);
+      }
+    } finally {
+      await closeEditor(application, page);
+    }
+  } finally {
+    await fs.rm(temporaryDirectory, { recursive: true, force: true });
+  }
+});

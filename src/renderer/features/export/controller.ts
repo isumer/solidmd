@@ -2,15 +2,11 @@ import { formatMessage } from "../../core/messages";
 import type { FeatureContext } from "../../editor/featureWiring";
 import { exportDocument } from "../../platform/api";
 import exportWorkerUrl from "./export.worker.ts?worker&url";
-import { PreviewExportCache } from "./cache";
+import type { PreviewExportCache } from "./cache";
 import { HtmlExportClient } from "./client";
 import type { ResolvedExportTheme } from "./html";
 
 type ExportFormat = "html" | "pdf";
-
-function activeDocument(context: FeatureContext) {
-  return context.documents().find((document) => context.isActive(document)) ?? null;
-}
 
 function field(label: string, control: HTMLElement): HTMLLabelElement {
   const row = document.createElement("label");
@@ -26,15 +22,18 @@ export class ExportController {
   private readonly margin = document.createElement("input");
   private readonly background = document.createElement("input");
   private format: ExportFormat = "html";
-  private readonly cache: PreviewExportCache;
+  private targetId: string | null = null;
   private client: HtmlExportClient | null = null;
 
-  constructor(private readonly context: FeatureContext) {
-    this.cache = new PreviewExportCache(context.preview);
+  constructor(
+    private readonly context: FeatureContext,
+    private readonly cache: PreviewExportCache,
+  ) {
     this.configureDialog();
   }
 
-  open(format: ExportFormat): void {
+  open(format: ExportFormat, targetId: string | null): void {
+    this.targetId = targetId;
     this.format = format;
     this.dialog.dataset["format"] = format;
     this.dialog.querySelector<HTMLElement>("[data-html-options]")?.toggleAttribute("hidden", format !== "html");
@@ -88,15 +87,26 @@ export class ExportController {
 
   private submit(event: SubmitEvent): void {
     event.preventDefault();
+    if (!this.dialog.open) return;
+    const targetId = this.targetId;
+    this.targetId = null;
     this.dialog.close();
-    void this.run().catch((error: unknown) => {
+    void this.run(targetId).catch((error: unknown) => {
       this.context.showStatus(error instanceof Error ? error.message : String(error));
     });
   }
 
-  private async run(): Promise<void> {
-    const active = activeDocument(this.context);
-    if (!active) throw new Error("No document is open");
+  private exportTitle(targetId: string | null): string {
+    if (targetId === null) throw new Error("No document is open");
+    const active = this.context.documents().find((document) => document.id === targetId);
+    if (!active || !this.context.isActive(active)) {
+      throw new Error("The export document is no longer active");
+    }
+    return active.name ?? "Untitled";
+  }
+
+  private async run(targetId: string | null): Promise<void> {
+    const title = this.exportTitle(targetId);
     if (this.context.preview.dataset["renderComplete"] !== "true") {
       throw new Error("The preview is still rendering");
     }
@@ -110,12 +120,12 @@ export class ExportController {
       printBackground: this.background.checked,
     };
     const html = await this.exportClient().build({
-      title: active.name ?? "Untitled",
+      title,
       blocks: this.cache.snapshot(),
       theme: resolvedTheme,
       alwaysLight: operation.format === "html" && operation.alwaysLight,
     });
-    const baseName = (active.name ?? "Untitled").replace(/\.[^.]+$/, "");
+    const baseName = title.replace(/\.[^.]+$/, "");
     const request = operation.format === "html"
       ? { format: "html" as const, html, suggestedName: `${baseName}.html` }
       : {
