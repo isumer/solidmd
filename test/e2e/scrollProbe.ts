@@ -26,6 +26,22 @@ export interface ScrollProbe {
   longtasks: number[];
   loafs: LongAnimationFrame[];
   scrollSteps: number[];
+  syncSpans: SyncScrollDiagnosticSpan[];
+  syncErrors: string[];
+}
+
+export interface SyncScrollDiagnosticSpan {
+  kind: number;
+  start: number;
+  end: number;
+}
+
+export interface SyncScrollFrameAttribution {
+  start: number;
+  end: number;
+  counts: number[];
+  overlapMs: number[];
+  totalMs: number;
 }
 
 export interface ScrollProbeSnapshot extends ScrollProbe {
@@ -35,11 +51,13 @@ export interface ScrollProbeSnapshot extends ScrollProbe {
 interface ActiveScrollProbe extends ScrollProbe {
   frameRequest: number | null;
   flingRequest: number | null;
+  syncOpen: Map<number, number[]>;
   stop: () => void;
 }
 
 interface ScrollProbeWindow {
   __scrollProbe?: ActiveScrollProbe;
+  __recordSyncScrollDiagnostic?: (kind: number, phase: number, time: number) => void;
 }
 
 export interface ScrollProbeRunner<T> {
@@ -62,6 +80,9 @@ export function installScrollProbe(): void {
     longtasks: [],
     loafs: [],
     scrollSteps: [],
+    syncSpans: [],
+    syncErrors: [],
+    syncOpen: new Map(),
     frameRequest: null,
     flingRequest: null,
     stop: (): void => {
@@ -70,10 +91,54 @@ export function installScrollProbe(): void {
       if (probe.flingRequest !== null) cancelAnimationFrame(probe.flingRequest);
       probe.frameRequest = null;
       probe.flingRequest = null;
+      if ([...probe.syncOpen.values()].some((starts) => starts.length > 0)) {
+        probe.syncErrors.push("incomplete_interval");
+      }
+      probe.syncOpen.clear();
       for (const observer of observers.splice(0)) observer.disconnect();
+      if (scope.__recordSyncScrollDiagnostic === recordSyncScrollDiagnostic) {
+        if (previousRecorder === undefined) delete scope.__recordSyncScrollDiagnostic;
+        else scope.__recordSyncScrollDiagnostic = previousRecorder;
+      }
       if (scope.__scrollProbe === probe) delete scope.__scrollProbe;
     },
   };
+  const previousRecorder = scope.__recordSyncScrollDiagnostic;
+  const recordSyncScrollDiagnostic = (kind: number, phase: number, time: number): void => {
+    if (!probe.active) return;
+    const addError = (code: string): void => {
+      if (!probe.syncErrors.includes(code)) probe.syncErrors.push(code);
+    };
+    if (!Number.isInteger(kind) || kind < 0 || kind > 4) {
+      addError("invalid_kind");
+      return;
+    }
+    if (!Number.isFinite(time)) {
+      addError("invalid_timestamp");
+      return;
+    }
+    const starts = probe.syncOpen.get(kind) ?? [];
+    if (phase === 0) {
+      starts.push(time);
+      probe.syncOpen.set(kind, starts);
+      return;
+    }
+    if (phase !== 1) {
+      addError("invalid_phase");
+      return;
+    }
+    const start = starts.pop();
+    if (start === undefined) {
+      addError("unmatched_end");
+      return;
+    }
+    if (time < start) {
+      addError("negative_interval");
+      return;
+    }
+    probe.syncSpans.push({ kind, start, end: time });
+  };
+  scope.__recordSyncScrollDiagnostic = recordSyncScrollDiagnostic;
   scope.__scrollProbe = probe;
   try {
     const longTaskObserver = new PerformanceObserver((list) => {
@@ -159,8 +224,79 @@ export function readScrollProbe(): ScrollProbeSnapshot {
     longtasks: probe.longtasks,
     loafs: probe.loafs,
     scrollSteps: probe.scrollSteps,
+    syncSpans: probe.syncSpans,
+    syncErrors: probe.syncErrors,
     lastApplyMarks,
   };
+}
+
+function unionDuration(intervals: readonly { start: number; end: number }[]): number {
+  const sorted = [...intervals].sort((left, right) => left.start - right.start);
+  let total = 0;
+  let start: number | undefined;
+  let end = 0;
+  for (const interval of sorted) {
+    if (start === undefined) {
+      start = interval.start;
+      end = interval.end;
+    } else if (interval.start <= end) {
+      end = Math.max(end, interval.end);
+    } else {
+      total += end - start;
+      start = interval.start;
+      end = interval.end;
+    }
+  }
+  return start === undefined ? total : total + end - start;
+}
+
+export function attributeSyncScrollSpans(
+  frameTimes: readonly number[],
+  spans: readonly SyncScrollDiagnosticSpan[],
+): { frames: SyncScrollFrameAttribution[]; errors: string[] } {
+  const errors: string[] = [];
+  if (spans.some(({ kind, start, end }) =>
+    !Number.isInteger(kind) || kind < 0 || kind > 4 ||
+    !Number.isFinite(start) || !Number.isFinite(end) || end < start)) {
+    return { frames: [], errors: ["invalid_span"] };
+  }
+  const frames: SyncScrollFrameAttribution[] = [];
+  for (let index = 1; index < frameTimes.length; index += 1) {
+    const start = frameTimes[index - 1];
+    const end = frameTimes[index];
+    if (start === undefined || end === undefined || !Number.isFinite(start) ||
+      !Number.isFinite(end) || end <= start) {
+      errors.push("invalid_frame_interval");
+      continue;
+    }
+    const clippedByKind = Array.from({ length: 5 }, () => [] as { start: number; end: number }[]);
+    const clippedAll: { start: number; end: number }[] = [];
+    const counts = [0, 0, 0, 0, 0];
+    for (const span of spans) {
+      if (span.start >= start && span.start < end) counts[span.kind] = (counts[span.kind] ?? 0) + 1;
+      const clippedStart = Math.max(start, span.start);
+      const clippedEnd = Math.min(end, span.end);
+      if (clippedEnd <= clippedStart) continue;
+      const clipped = { start: clippedStart, end: clippedEnd };
+      clippedByKind[span.kind]?.push(clipped);
+      clippedAll.push(clipped);
+    }
+    frames.push({
+      start,
+      end,
+      counts,
+      overlapMs: clippedByKind.map(unionDuration),
+      totalMs: unionDuration(clippedAll),
+    });
+  }
+  return { frames, errors };
+}
+
+export function retainSyncScrollFrames(
+  frames: readonly SyncScrollFrameAttribution[],
+): SyncScrollFrameAttribution[] {
+  return frames.filter((frame) => frame.totalMs > 0 || frame.counts.some((count) => count > 0) ||
+    frame.end - frame.start > 32);
 }
 
 export function stopScrollProbe(): void {

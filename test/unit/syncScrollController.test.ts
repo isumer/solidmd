@@ -3204,6 +3204,40 @@ describe("sync scroll controller", () => {
 
 describe("target beyond a skipped section", () => {
 
+  it("maps the first page after an outer section past its nested section and final page", async () => {
+    vi.useFakeTimers();
+    const state = setup([1, 101, 201, 301].map((line) => ({ line, height: 100 })));
+    try {
+      const [first, middle, last] = state.root.querySelectorAll<HTMLElement>(".preview-page");
+      if (!first || !middle || !last) throw new Error("Missing section pages");
+      const outer = document.createElement("section");
+      const inner = document.createElement("section");
+      outer.className = inner.className = "preview-section";
+      state.root.insertBefore(outer, first);
+      outer.append(first, inner, last);
+      inner.append(middle);
+      Object.defineProperty(outer, "checkVisibility", { value: () => true });
+      vi.spyOn(outer, "getBoundingClientRect").mockImplementation(() =>
+        rect(-state.preview.scrollTop, 300));
+      await Promise.resolve();
+      state.flush();
+
+      Object.defineProperty(first, "checkVisibility", { value: () => false });
+      outer.dispatchEvent(new Event("contentvisibilityautostatechange", { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(50);
+      state.flush();
+
+      state.preview.scrollTop = 300;
+      state.preview.dispatchEvent(new Event("scroll"));
+      state.flush();
+      expect(state.scrollEditorToLine).toHaveBeenCalledExactlyOnceWith(301);
+    } finally {
+      state.controller.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+
   it.each([
     { boxHeight: 0, targetTop: 200 },
     { boxHeight: 140, targetTop: 240 },
@@ -3304,7 +3338,11 @@ describe("target beyond a skipped section", () => {
       if (twoSections) secondFirstPage.height += delta;
       hidden = true;
       const reads = [state.pageRects(), state.blockRects()];
+      const followingPage = allPages.at(-1);
+      if (followingPage === undefined) throw new Error("Missing following page");
+      const readFollowingParent = vi.spyOn(followingPage, "parentElement", "get");
       await notify();
+      expect(readFollowingParent).toHaveBeenCalledOnce();
       expect(sectionRect).toHaveBeenCalledOnce();
       await notify();
       expect(sectionRect).toHaveBeenCalledTimes(2);

@@ -10,9 +10,11 @@ import { expect, test, type Page } from "@playwright/test";
 import { expectWithinBudget } from "./budget";
 import { correlateKeystroke, type ApplyStamp, type KeystrokeMeasure, type RenderStamp } from "./keystrokeCorrelation";
 import {
+  attributeSyncScrollSpans,
   installScrollProbe,
   isScrollProbeDone,
   readScrollProbe,
+  retainSyncScrollFrames,
   runSmoothScrollWithinBudget,
   startFlingScroll,
   stopScrollProbe,
@@ -1096,6 +1098,7 @@ async function expectSmoothScroll(page: Page, label: string): Promise<void> {
       const frames = scrollFrameIntervals(probe.frameTimes);
       const slow = frames.filter(({ duration }) => duration > 32);
       const slowFrames = slow.map(({ duration }) => duration);
+      const syncAttribution = attributeSyncScrollSpans(probe.frameTimes, probe.syncSpans);
       console.log(
         `${label}: frames=${String(frames.length)} ` +
         `maxFrame=${Math.max(...frames.map(({ duration }) => duration), 0).toFixed(1)}ms ` +
@@ -1111,6 +1114,10 @@ async function expectSmoothScroll(page: Page, label: string): Promise<void> {
       if (slow.length > 0) {
         console.log(`${label} slow frame attribution: ${slowScrollDiagnostics(slow, probe)}`);
       }
+      console.log(`${label} sync-scroll rAF attribution: ${JSON.stringify({
+        errors: [...new Set([...probe.syncErrors, ...syncAttribution.errors])],
+        frames: retainSyncScrollFrames(syncAttribution.frames),
+      })}`);
       return slowFrames.length === 0 && probe.longtasks.length === 0
         ? null
         : `slow frames [${distribution(slowFrames)}] long tasks [${distribution(probe.longtasks)}]`;

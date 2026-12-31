@@ -7,11 +7,23 @@ import {
   type SyncAnchor,
 } from "./mapping";
 import { PreparedPageStyles } from "./preparedPageStyles";
+import type { R3PreparationTrace } from "./r3PreparationTrace";
 import { resizeScrollDirection } from "./resizeInput";
 
 const ENABLED_STORAGE_KEY = "syncScroll.enabled";
 const RESIZE_INPUT_MS = 50;
 type SyncPane = "editor" | "preview";
+type SyncScrollDiagnosticKind = 0 | 1 | 2 | 3 | 4;
+type SyncScrollDiagnosticRecorder = (kind: SyncScrollDiagnosticKind, phase: 0 | 1, time: number) => void;
+
+function recordSyncScrollDiagnostic(kind: SyncScrollDiagnosticKind, phase: 0 | 1): void {
+  const scope = window as Window & { __recordSyncScrollDiagnostic?: SyncScrollDiagnosticRecorder };
+  try {
+    scope.__recordSyncScrollDiagnostic?.(kind, phase, performance.now());
+  } catch {
+    // A temporary diagnostic hook must not change scroll behavior.
+  }
+}
 
 function matchesEditorScrollTop(expected: number, actual: number): boolean {
   const scale = window.devicePixelRatio;
@@ -367,7 +379,9 @@ export class SyncScrollController {
       this.editorResizePosition.top = top;
     }
     window.recordResizeTrace?.("editor-scroll-accepted", { epoch, trusted: event.isTrusted });
+    const trace = window.beginR3PreparationTrace?.();
     const frame = (): void => {
+      trace?.([1]);
       if (this.pendingEditorFrame !== frame) return;
       this.pendingEditorFrame = null;
       window.recordResizeTrace?.("editor-sync-frame", { epoch: this.options.getResizeEpoch?.() });
@@ -379,10 +393,12 @@ export class SyncScrollController {
       this.editorTargetLine = null;
       this.previewTargetTop = null;
       this.lastPreviewLine = null;
+      const clearStarted = trace === undefined ? 0 : performance.now();
       this.preparedPageStyles.clear();
+      const clearMs = trace === undefined ? 0 : performance.now() - clearStarted;
       try {
         const target = previewTopForLine(
-          this.anchorsForLine(line, epoch === undefined),
+          this.anchorsForLine(line, epoch === undefined, trace, clearMs),
           line,
           this.previewMaxTop,
           epoch === undefined ? this.options.isBlankSourceLine : undefined,
@@ -400,6 +416,7 @@ export class SyncScrollController {
         if (claimOwnership) preview.dataset["syncScrollOwner"] = "editor";
         preview.scrollTop = target;
         this.previewWriteTop = preview.scrollTop;
+        trace?.([3]);
         window.recordScrollPositionTrace?.("editor-to-preview-applied", {
           previewTop: this.previewWriteTop,
         });
@@ -585,6 +602,10 @@ export class SyncScrollController {
   };
 
   private applyPreviewTarget(skipUnchanged: boolean, repeatsAdvancedTop = false): void {
+    this.measureSyncScrollMethod(3, () => this.applyPreviewTargetMeasured(skipUnchanged, repeatsAdvancedTop));
+  }
+
+  private applyPreviewTargetMeasured(skipUnchanged: boolean, repeatsAdvancedTop: boolean): void {
     if (this.disposed || !this.enabled || this.previewTargetTop === null || !this.hasAnchors()) return;
     const epoch = this.options.getResizeEpoch?.();
     if (!this.isActive() || !this.previewCanDriveEditor || epoch !== this.previewTargetEpoch ||
@@ -621,7 +642,7 @@ export class SyncScrollController {
     const previousTop = editor.scrollTop;
     const pendingEditorFrame = this.pendingEditorFrame;
     this.invalidateEditorAnchor();
-    this.options.scrollEditorToLine(line);
+    this.measureSyncScrollMethod(4, () => this.options.scrollEditorToLine(line));
     window.recordScrollPositionTrace?.("preview-to-editor-write", {
       epoch, line, editorTop: previousTop, previewTop: this.previewTargetTop,
       target: editor.scrollTop,
@@ -651,6 +672,10 @@ export class SyncScrollController {
   }
 
   private refreshAndReapply(): void {
+    this.measureSyncScrollMethod(0, () => this.refreshAndReapplyMeasured());
+  }
+
+  private refreshAndReapplyMeasured(): void {
     if (this.disposed || !this.isActive()) return;
     this.refreshAnchors();
     const phase = this.resizePreviewMove?.phase;
@@ -662,8 +687,14 @@ export class SyncScrollController {
       this.anchors.length > 0;
   }
 
-  private anchorsForLine(line: number, prepareTarget: boolean): readonly SyncAnchor[] {
-    if (this.pageGeometry.length === 0) return this.anchors;
+  private anchorsForLine(
+    line: number, prepareTarget: boolean, trace: R3PreparationTrace | undefined, clearMs: number,
+  ): readonly SyncAnchor[] {
+    const started = trace === undefined ? 0 : performance.now();
+    if (this.pageGeometry.length === 0) {
+      trace?.([2, line, 0, clearMs, performance.now() - started, 0]);
+      return this.anchors;
+    }
     let low = 0;
     let high = this.pageGeometry.length - 1;
     while (low <= high) {
@@ -674,12 +705,17 @@ export class SyncScrollController {
     }
     const index = Math.max(0, high);
     const geometry = this.pageGeometry[index];
+    const unmeasured = geometry !== undefined && this.unmeasuredPages.has(geometry.page);
     const prepared = prepareTarget && geometry !== undefined &&
-      (this.unmeasuredPages.has(geometry.page) ||
+      (unmeasured ||
         geometry.page.parentElement?.classList.contains("preview-section") === true &&
         geometry.page.firstElementChild?.checkVisibility?.({ contentVisibilityAuto: true }) === false);
     if (prepared) this.preparePage(geometry, index);
-    return this.nearbyPageAnchors(index, { sourceLine: line }, true, prepared) ?? [];
+    const preparedAt = trace === undefined ? 0 : performance.now();
+    const anchors = this.nearbyPageAnchors(index, { sourceLine: line }, true, prepared) ?? [];
+    trace?.([2, line, prepared ? (unmeasured ? 1 : 2) : 0, clearMs,
+      preparedAt - started, performance.now() - preparedAt]);
+    return anchors;
   }
 
   private preparePage(geometry: PageGeometry, index: number): void {
@@ -984,13 +1020,25 @@ export class SyncScrollController {
     previewTop: number,
     scrollTop: number,
   ): void {
+    this.measureSyncScrollMethod(1, () => this.refreshPageGeometryMeasured(previewTop, scrollTop));
+  }
+
+  private refreshPageGeometryMeasured(
+    previewTop: number,
+    scrollTop: number,
+  ): void {
     const previous = new Map(this.pageGeometry.map((geometry) => [geometry.page, geometry]));
     const next: PageGeometry[] = [];
     const width = this.options.preview.clientWidth;
     let shift = 0;
     let foregroundSection: HTMLElement | null = null;
     let lastDeferredParent: HTMLElement | null = null;
+    const parents: (HTMLElement | null)[] = [];
+    const starts: number[] = [];
+    const deferredParents = new Set<HTMLElement>();
+    let previousParent: HTMLElement | null | undefined;
     for (const page of this.pages) {
+      const parent = page.parentElement;
       const cached = previous.get(page);
       const foreground = this.pendingPages.has(page) || cached === undefined;
       const background = this.backgroundPages.has(page);
@@ -1017,7 +1065,7 @@ export class SyncScrollController {
           const unmeasured = first?.checkVisibility?.({ contentVisibilityAuto: true }) === false;
           const measured = this.measurePage(page, previewTop, scrollTop, { bounds, skipBlocks: unmeasured });
           if (!unmeasured) this.measuredPages.set(page, { width, pageWidth: bounds.width, geometry: measured });
-          if (foreground) foregroundSection = page.parentElement;
+          if (foreground) foregroundSection = parent;
           if (cached !== undefined) {
             const delta = measured.height - cached.height;
             const measuredEnd = this.deferredPages.has(page) || this.sectionEndOffsets.has(page);
@@ -1036,38 +1084,73 @@ export class SyncScrollController {
         }
       } else {
         next.push(this.shiftPage(cached, shift));
-        if (foregroundSection === page.parentElement && this.sectionEndOffsets.has(page)) {
+        if (foregroundSection === parent && this.sectionEndOffsets.has(page)) {
           // A foreground measurement may already include part of the section's carried shift.
           shift = this.shiftAfterSkippedSection(cached, previewTop, scrollTop, shift);
         }
       }
-      if (this.deferredPages.has(page)) lastDeferredParent = page.parentElement;
+      if (this.deferredPages.has(page)) {
+        lastDeferredParent = parent;
+        if (parent !== null) deferredParents.add(parent);
+      }
+      if (parent !== previousParent) {
+        previousParent = parent;
+        parents.push(parent);
+        starts.push(next.length - 1);
+      }
     }
     this.pendingPages.clear();
     this.backgroundPages.clear();
-    this.updateDeferredSections(next);
+    this.updateDeferredSections(next, parents, starts, deferredParents);
     this.pageGeometry = next;
   }
 
-  private updateDeferredSections(geometry: readonly PageGeometry[]): void {
-    const deferred = new Set<HTMLElement>();
-    for (const page of this.deferredPages) {
-      const section = page.parentElement;
-      if (section?.classList.contains("preview-section")) deferred.add(section);
-    }
+  private updateDeferredSections(
+    geometry: readonly PageGeometry[],
+    parents: readonly (HTMLElement | null)[],
+    starts: readonly number[],
+    deferredParents: ReadonlySet<HTMLElement>,
+  ): void {
+    this.measureSyncScrollMethod(2, () =>
+      this.updateDeferredSectionsMeasured(geometry, parents, starts, deferredParents));
+  }
+
+  private updateDeferredSectionsMeasured(
+    geometry: readonly PageGeometry[],
+    parents: readonly (HTMLElement | null)[],
+    starts: readonly number[],
+    deferredParents: ReadonlySet<HTMLElement>,
+  ): void {
     const next = new Map<HTMLElement, DeferredSectionGeometry>();
-    if (deferred.size > 0) {
-      for (const [index, entry] of geometry.entries()) {
-        const section = entry.page.parentElement;
-        if (section === null || !deferred.has(section)) continue;
-        const cached = next.get(section) ?? {
-          top: entry.top, end: entry.top, liveHeight: this.deferredSections.get(section)?.liveHeight,
-        };
-        cached.end = geometry[index + 1]?.top ?? entry.top + entry.height;
-        next.set(section, cached);
+    if (deferredParents.size > 0) {
+      for (const [index, section] of parents.entries()) {
+        if (section == null || !deferredParents.has(section)) continue;
+        const entry = geometry[starts[index] ?? 0];
+        const end = starts[index + 1] ?? geometry.length;
+        const last = geometry[end - 1];
+        if (entry === undefined || last === undefined) continue;
+        const cached = next.get(section);
+        if (cached !== undefined) {
+          cached.end = geometry[end]?.top ?? last.top + last.height;
+        } else if (section.classList.contains("preview-section")) {
+          next.set(section, {
+            top: entry.top,
+            end: geometry[end]?.top ?? last.top + last.height,
+            liveHeight: this.deferredSections.get(section)?.liveHeight,
+          });
+        }
       }
     }
     this.deferredSections = next;
+  }
+
+  private measureSyncScrollMethod<T>(kind: SyncScrollDiagnosticKind, work: () => T): T {
+    recordSyncScrollDiagnostic(kind, 0);
+    try {
+      return work();
+    } finally {
+      recordSyncScrollDiagnostic(kind, 1);
+    }
   }
 
   private shiftAfterSkippedSection(

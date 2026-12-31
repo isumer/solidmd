@@ -296,6 +296,7 @@ test("AC-R3-05: sync scroll keeps both panes within the frame budget", {
     expect(initial.editorRange).toBeGreaterThan(0);
     expect(initial.previewRange).toBeGreaterThan(0);
     const measurements = await runR3ScrollMeasurement(page);
+    console.log("R3 preparation trace", JSON.stringify(measurements.preparation));
     expect.soft(r3FrameProbeFailureReasons(measurements)).toEqual([]);
     expect(measurements.editorTop).not.toBe(initial.editorTop);
     expect(measurements.previewTop).not.toBe(initial.previewTop);
@@ -315,6 +316,9 @@ test("AC-R3-05: sync scroll keeps both panes within the frame budget", {
       dispatchStart: measurements.dispatchStart[largest], dispatchEnd: measurements.dispatchEnd[largest],
       editorFrameWait: measurements.editorFrameWait[largest],
       followingPreviewFrame: measurements.previewFrames[largest],
+    }));
+    console.log("R3 final source lines", JSON.stringify({
+      editorLine, previewLine, sourceLineDelta: Math.abs(previewLine - editorLine),
     }));
     expect(Math.max(...measurements.editorFrames)).toBeLessThanOrEqual(32);
     expect(Math.max(...measurements.previewFrames)).toBeLessThanOrEqual(32);
