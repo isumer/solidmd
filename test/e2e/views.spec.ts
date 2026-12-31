@@ -4,9 +4,12 @@ import path from "node:path";
 
 import { expect, test } from "@playwright/test";
 
+import { installResizeWorkDiagnostic, type ResizeWorkDiagnostic } from "../../src/shared/diagnostics/resizeWork";
+
 import { expectWithinBudget } from "./budget";
 import { probeResizePosition } from "./resizePosition";
 import { startResizeTrace } from "./resizeTrace";
+import { attachResizeWork } from "./resizeWorkOverlaps";
 import {
   clickMenuItem,
   closeEditor,
@@ -400,14 +403,29 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
           await trace.dispose();
         }
       };
+      try {
+        await page.evaluate(installResizeWorkDiagnostic);
+      } catch {
+        console.log("resize-work-diagnostic", 1);
+      }
       const [measurements, nativeResize] = await Promise.all([
         page.evaluate(async () => {
           const frames: number[] = [];
-          const longTaskStarts: number[] = [];
-          const observer = new PerformanceObserver((list) => {
-            longTaskStarts.push(...list.getEntries().map((entry) => entry.startTime));
+          const longTaskEntries: [start: number, duration: number][] = [];
+          const collect = (entries: readonly PerformanceEntry[]) => {
+            for (const { startTime, duration } of entries) longTaskEntries.push([startTime, duration]);
+          };
+          let longTaskDropped = 0;
+          const observer = new PerformanceObserver((list, _observer, options?: { droppedEntriesCount?: number }) => {
+            longTaskDropped += options?.droppedEntriesCount ?? 0;
+            collect(list.getEntries());
           });
           observer.observe({ type: "longtask" });
+          try {
+            (window as Window & { resizeWorkDiagnostic?: ResizeWorkDiagnostic }).resizeWorkDiagnostic?.start();
+          } catch {
+            console.log("resize-work-diagnostic", 1);
+          }
           const windowStart = performance.now();
           let previous = windowStart;
           for (let index = 0; index < 120; index += 1) {
@@ -418,11 +436,16 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
             }));
           }
           const windowEnd = performance.now();
-          longTaskStarts.push(...observer.takeRecords().map((entry) => entry.startTime));
+          collect(observer.takeRecords());
           observer.disconnect();
           return {
             frames: frames.sort((left, right) => left - right),
-            longTasks: longTaskStarts.filter((start) =>
+            timeOrigin: performance.timeOrigin,
+            windowStart,
+            windowEnd,
+            longTaskEntries,
+            longTaskDropped,
+            longTasks: longTaskEntries.filter(([start]) =>
               start >= windowStart && start <= windowEnd).length,
           };
         }),
@@ -450,6 +473,12 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
       const settled = await preview.evaluate(probeResizePosition, topBlock);
       if (settled.phase !== "settle") throw new Error("Expected resize settle samples");
       const probe = await trace.evaluate(({ read }) => read());
+      await attachResizeWork(
+        measurements,
+        () => page.evaluate(() =>
+          (window as Window & { resizeWorkDiagnostic?: ResizeWorkDiagnostic }).resizeWorkDiagnostic?.stop() ?? null),
+        (body) => test.info().attach("resize-work-diagnostic", { body, contentType: "application/json" }),
+      );
       // Compare main timeOrigin + request with renderer timeOrigin + startedAt + elapsedMs.
       const diagnostic = JSON.stringify({ baseline, settled, probe, nativeResize });
       console.log("R2 diagnostic", diagnostic);
@@ -468,7 +497,15 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
         : `frame p95 ${p95.toFixed(1)} ms, long tasks ${String(measurements.longTasks)}`;
     } finally {
       try {
-        await stopTrace?.();
+        try {
+          await page.evaluate(() => {
+            (window as Window & { resizeWorkDiagnostic?: ResizeWorkDiagnostic }).resizeWorkDiagnostic?.stop();
+          });
+        } catch {
+          console.log("resize-work-diagnostic", 4);
+        } finally {
+          await stopTrace?.();
+        }
       } finally {
         await closeEditor(application, page);
       }
