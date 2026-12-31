@@ -1,3 +1,5 @@
+import { visiblePreviewBlock } from "../../core/visiblePreviewBlock";
+import type {} from "../../core/resizeTrace";
 import type { FeatureContext } from "../../editor/featureWiring";
 
 type EditorState = FeatureContext["editor"]["state"];
@@ -10,6 +12,7 @@ const MIN_SHARE = 0.2;
 const MAX_SHARE = 0.8;
 const SIDEBAR_WIDTH = 220;
 const RESIZE_SETTLE_MS = 500;
+const RESIZE_SCROLL_SETTLE_MS = 100;
 
 export interface ViewControllerOptions {
   readonly afterEditorMeasure?: (callback: () => void) => void;
@@ -71,39 +74,6 @@ function leaveBrowserFullScreen(): Promise<void> {
   });
 }
 
-function firstVisibleChild(
-  children: HTMLCollection,
-  top: number,
-): Element | null {
-  let low = 0;
-  let high = children.length - 1;
-  let found: Element | null = null;
-  while (low <= high) {
-    const mid = (low + high) >>> 1;
-    const candidate = children.item(mid)!;
-    if (candidate.getBoundingClientRect().bottom > top) {
-      found = candidate;
-      high = mid - 1;
-    } else {
-      low = mid + 1;
-    }
-  }
-  return found;
-}
-
-function visiblePreviewBlock(preview: HTMLElement): Element | null {
-  const top = preview.getBoundingClientRect().top;
-  let container: Element = preview;
-  while (container.children.length > 0) {
-    const next = firstVisibleChild(container.children, top);
-    if (next === null) break;
-    if (next.classList.contains("preview-block")) return next;
-    container = next;
-  }
-  return [...preview.querySelectorAll(".preview-block")]
-    .find((block) => block.getBoundingClientRect().bottom > top) ?? null;
-}
-
 export class ViewController {
   private share = savedShare();
   private dragging = false;
@@ -115,6 +85,10 @@ export class ViewController {
   private restoreGeneration = 0;
   private stopEditorWidthWatch?: () => void;
   private resizeTimer: number | null = null;
+  private resizeEpoch = 0;
+  private resizeCleanupTimer: number | null = null;
+  private disposed = false;
+  private readonly unsubscribeFullScreen?: () => void;
   private readonly enterFullScreen: () => Promise<void>;
   private readonly leaveFullScreen: () => Promise<void>;
 
@@ -137,6 +111,7 @@ export class ViewController {
     window.addEventListener("pointermove", this.drag);
     window.addEventListener("pointerup", this.endDrag);
     window.addEventListener("resize", this.resize);
+    window.addEventListener("pagehide", this.dispose, { once: true });
     for (const pane of [options.editorScroll, options.preview]) {
       if (pane === undefined) continue;
       pane.addEventListener("keydown", this.cancelScrollRestore, true);
@@ -148,7 +123,7 @@ export class ViewController {
     options.editorScroll?.addEventListener("keydown", this.editorNavigation, true);
     if (options.onFullScreenChange !== undefined) {
       // OS full-screen exits (green button, menu, shortcut) must also drop focus mode.
-      options.onFullScreenChange(this.nativeFullScreenChanged);
+      this.unsubscribeFullScreen = options.onFullScreenChange(this.nativeFullScreenChanged);
     } else {
       // Esc can leave the OS full screen without a keydown reaching the page.
       document.addEventListener("fullscreenchange", this.fullScreenChanged);
@@ -260,7 +235,14 @@ export class ViewController {
   };
 
   private readonly resize = (): void => {
-    if (this.resizeTimer !== null) window.clearTimeout(this.resizeTimer);
+    if (this.resizeTimer === null) {
+      this.cancelResizeCleanup();
+      this.resizeEpoch += 1;
+      this.options.workspace.dataset["resizeEpoch"] = String(this.resizeEpoch);
+      window.recordResizeTrace?.("epoch-start");
+    } else {
+      window.clearTimeout(this.resizeTimer);
+    }
     this.resizeTimer = window.setTimeout(this.finishResize, RESIZE_SETTLE_MS);
   };
 
@@ -281,7 +263,44 @@ export class ViewController {
 
   private readonly finishResize = (): void => {
     this.resizeTimer = null;
+    window.recordResizeTrace?.("finish-resize");
     if (this.mode === "split") this.refreshPaneWidths();
+    const epoch = this.resizeEpoch;
+    const clear = (): void => {
+      if (epoch !== this.resizeEpoch) return;
+      this.cancelResizeCleanup();
+      window.recordResizeTrace?.("epoch-clear");
+      delete this.options.workspace.dataset["resizeEpoch"];
+    };
+    // Layout can deliver editor scroll events after the first frame.
+    // Keep input gating through the existing bounded settle window.
+    this.resizeCleanupTimer = window.setTimeout(clear, RESIZE_SCROLL_SETTLE_MS);
+  };
+
+  private cancelResizeCleanup(): void {
+    if (this.resizeCleanupTimer !== null) window.clearTimeout(this.resizeCleanupTimer);
+    this.resizeCleanupTimer = null;
+  }
+
+  private readonly dispose = (): void => {
+    this.disposed = true;
+    this.resizeEpoch += 1;
+    this.cancelScrollRestore();
+    if (this.resizeTimer !== null) window.clearTimeout(this.resizeTimer);
+    this.cancelResizeCleanup();
+    delete this.options.workspace.dataset["resizeEpoch"];
+    this.options.divider.removeEventListener("pointerdown", this.startDrag);
+    this.options.divider.removeEventListener("dblclick", this.resetDivider);
+    window.removeEventListener("pointermove", this.drag);
+    window.removeEventListener("pointerup", this.endDrag);
+    window.removeEventListener("resize", this.resize);
+    document.removeEventListener("fullscreenchange", this.fullScreenChanged);
+    this.unsubscribeFullScreen?.();
+    for (const pane of [this.options.editorScroll, this.options.preview]) {
+      pane?.removeEventListener("keydown", this.cancelScrollRestore, true);
+      pane?.removeEventListener("wheel", this.cancelScrollRestore);
+      pane?.removeEventListener("pointerdown", this.cancelScrollRestore);
+    }
   };
 
   private readonly cancelScrollRestore = (): void => {
@@ -362,32 +381,53 @@ export class ViewController {
     if (preview === undefined) return null;
     const block = visiblePreviewBlock(preview);
     if (block === null) return null;
-    return {
-      block,
-      offset: block.getBoundingClientRect().top - preview.getBoundingClientRect().top,
-      preview,
-    };
+    const blockTop = block.getBoundingClientRect().top;
+    const viewport = preview.getBoundingClientRect();
+    const offset = blockTop - viewport.top;
+    window.recordResizeTrace?.("anchor-capture", {
+      block: (block as HTMLElement).dataset["blockId"], anchorOffset: offset, blockTop,
+      viewportTop: viewport.top, width: viewport.width, previewTop: preview.scrollTop,
+    });
+    return { block, offset, preview };
   }
 
   private restorePreviewAnchor(anchor: PreviewAnchor | null): void {
     if (anchor === null || !anchor.block.isConnected) return;
     const blockTop = anchor.block.getBoundingClientRect().top;
     const previewTop = anchor.preview.getBoundingClientRect().top;
-    anchor.preview.scrollTop += blockTop - previewTop - anchor.offset;
+    const before = anchor.preview.scrollTop;
+    const target = before + (blockTop - previewTop - anchor.offset);
+    window.recordResizeTrace?.("restore-write", {
+      block: (anchor.block as HTMLElement).dataset["blockId"], target,
+    });
+    window.recordResizeTrace?.("anchor-at-restore", {
+      block: (anchor.block as HTMLElement).dataset["blockId"], target,
+      previewTop: before, blockTop, viewportTop: previewTop, anchorOffset: anchor.offset,
+    });
+    anchor.preview.scrollTop = target;
   }
 
   private refreshPaneWidths(): void {
+    if (this.disposed) return;
     const editor = this.options.divider.previousElementSibling;
     const preview = this.options.preview;
     if (!(editor instanceof HTMLElement) || preview === undefined) return;
     const anchor = this.capturePreviewAnchor();
-    delete this.options.workspace.dataset["stablePaneWidths"];
-    const editorWidth = editor.getBoundingClientRect().width;
-    const previewWidth = preview.getBoundingClientRect().width;
+    const workspaceWidth = this.options.workspace.getBoundingClientRect().width;
+    const panesWidth = workspaceWidth - (this.focusMode ? 0 : SIDEBAR_WIDTH);
+    const editorWidth = panesWidth > 0
+      ? panesWidth * this.share
+      : editor.getBoundingClientRect().width;
+    const previewWidth = panesWidth > 0
+      ? panesWidth - editorWidth
+      : preview.getBoundingClientRect().width;
     if (editorWidth > 0 && previewWidth > 0) {
       this.options.workspace.style.setProperty("--editor-resize-width", `${String(editorWidth)}px`);
       this.options.workspace.style.setProperty("--preview-resize-width", `${String(previewWidth)}px`);
       this.options.workspace.dataset["stablePaneWidths"] = "true";
+      // Flush the single track change before reading the anchor's new position.
+      editor.getBoundingClientRect();
+      window.recordResizeTrace?.("width-layout", previewWidth);
     }
     this.restorePreviewAnchor(anchor);
   }

@@ -682,6 +682,72 @@ describe("view controller", () => {
     expect(controller.focusMode).toBe(false);
   });
 
+  it("clears resize state when animation frames are suspended and ignores an old frame", () => {
+    vi.useFakeTimers();
+    const callbacks: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) =>
+      callbacks.push(callback));
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+    try {
+      const { divider, workspace } = fixture();
+      const preview = workspace.querySelector<HTMLElement>("#preview");
+      if (preview === null) throw new Error("Missing preview fixture");
+      const measureWorkspace = vi.spyOn(workspace, "getBoundingClientRect");
+      new ViewController({ divider, preview, workspace, skipInitialMeasurement: true });
+      window.dispatchEvent(new Event("resize"));
+      const first = workspace.dataset["resizeEpoch"];
+      expect(first).toBeDefined();
+      vi.advanceTimersByTime(625);
+      expect(workspace.dataset["resizeEpoch"]).toBeUndefined();
+
+      window.dispatchEvent(new Event("resize"));
+      const second = workspace.dataset["resizeEpoch"];
+      expect(second).toBeDefined();
+      expect(second).not.toBe(first);
+      callbacks.at(-1)?.(625);
+      expect(workspace.dataset["resizeEpoch"]).toBe(second);
+      window.dispatchEvent(new Event("pagehide"));
+      expect(workspace.dataset["resizeEpoch"]).toBeUndefined();
+      measureWorkspace.mockClear();
+      callbacks[0]?.(625);
+      callbacks.at(-1)?.(641);
+      expect(measureWorkspace).not.toHaveBeenCalled();
+      window.dispatchEvent(new Event("resize"));
+      expect(workspace.dataset["resizeEpoch"]).toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps resize input gating through layout scrolls arriving after the first frame", () => {
+    vi.useFakeTimers();
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => frames.push(callback));
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+    try {
+      const { divider, workspace } = fixture();
+      const preview = workspace.querySelector<HTMLElement>("#preview");
+      if (preview === null) throw new Error("Missing preview fixture");
+      new ViewController({ divider, preview, workspace });
+      window.dispatchEvent(new Event("resize"));
+      const epoch = workspace.dataset["resizeEpoch"];
+      expect(epoch).toBeDefined();
+
+      vi.advanceTimersByTime(500);
+      frames.at(-1)?.(503);
+      vi.advanceTimersByTime(74);
+      expect(workspace.dataset["resizeEpoch"]).toBe(epoch);
+
+      vi.advanceTimersByTime(26);
+      expect(workspace.dataset["resizeEpoch"]).toBeUndefined();
+    } finally {
+      window.dispatchEvent(new Event("pagehide"));
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
   it("AC-R2-05: the trailing resize keeps the visible preview block fixed", () => {
     vi.useFakeTimers();
     try {
@@ -693,6 +759,8 @@ describe("view controller", () => {
       page.className = "preview-page";
       const block = document.createElement("div");
       block.className = "preview-block";
+      block.dataset["blockId"] = "visible";
+      const readBlockDetail = vi.spyOn(block, "dataset", "get");
       page.append(block);
       preview.append(page);
       let blockTop = 100;
@@ -725,10 +793,18 @@ describe("view controller", () => {
       vi.advanceTimersByTime(500);
 
       expect(preview.scrollTop).toBe(530);
+      expect(readBlockDetail).not.toHaveBeenCalled();
+      blockTop = 100;
+      const writes: { before: number; detail: unknown }[] = [];
+      window.recordResizeTrace = (event, detail) => {
+        if (event === "restore-write") writes.push({ before: preview.scrollTop, detail });
+      };
       window.dispatchEvent(new Event("resize"));
       vi.advanceTimersByTime(500);
-      expect(preview.scrollTop).toBe(530);
+      expect(writes).toEqual([{ before: 530, detail: { block: "visible", target: 560 } }]);
+      expect(preview.scrollTop).toBe(560);
     } finally {
+      delete window.recordResizeTrace;
       vi.useRealTimers();
     }
   });

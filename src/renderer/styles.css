@@ -473,6 +473,7 @@ body.focus-mode #workspace[data-divider-custom="true"] #divider {
 #editor,
 #editor-two,
 #preview {
+  contain: strict;
   min-width: 0;
   min-height: 0;
 }
@@ -528,6 +529,10 @@ body.focus-mode #workspace[data-divider-custom="true"] #divider {
   line-height: 1.55;
   background: var(--custom-background, var(--preview-background));
   color: var(--custom-text-color, var(--preview-text-color));
+}
+
+#preview[data-sync-scroll-owner="editor"] {
+  overflow-anchor: none;
 }
 
 #preview > :first-child,

@@ -53,6 +53,7 @@ describe("tab modules", () => {
       "view-split",
       "view-editor",
       "view-preview",
+      "view-sync-scroll",
       "view-focus-mode",
       "view-full-screen",
     ]);

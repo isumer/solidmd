@@ -6,6 +6,8 @@ import path from "node:path";
 import { expect, test } from "@playwright/test";
 
 import { expectWithinBudget } from "./budget";
+import { probeResizePosition } from "./resizePosition";
+import { startResizeTrace } from "./resizeTrace";
 import {
   clickMenuItem,
   closeEditor,
@@ -23,74 +25,6 @@ import {
 
 const largeFixturePath = path.join(repositoryRoot, "test/fixtures/big/large-50kb.md");
 const resizeFixturePath = path.join(repositoryRoot, "test/fixtures/big/large-500kb.md");
-
-interface PreviewPosition {
-  readonly blockId: string;
-  readonly line: string;
-}
-
-async function previewPosition(
-  preview: import("@playwright/test").Locator,
-): Promise<PreviewPosition> {
-  return preview.evaluate((element) => {
-    const top = element.getBoundingClientRect().top;
-    const findVisibleBlock = (container: Element): HTMLElement | null => {
-      for (const child of container.children) {
-        if (!(child instanceof HTMLElement) || child.getBoundingClientRect().bottom <= top) {
-          continue;
-        }
-        if (child.classList.contains("preview-block")) return child;
-        if (child.matches(
-          ".preview-document, .preview-chapter, .preview-section, .preview-page",
-        )) {
-          const block = findVisibleBlock(child);
-          if (block !== null) return block;
-        }
-      }
-      return null;
-    };
-    const block = findVisibleBlock(element);
-    return { blockId: block?.dataset["blockId"] ?? "", line: block?.dataset["line"] ?? "" };
-  });
-}
-
-async function positionDuringResizeSettle(
-  preview: import("@playwright/test").Locator,
-  expected: PreviewPosition,
-): Promise<{ readonly changed: boolean; readonly final: PreviewPosition }> {
-  return preview.evaluate(async (element, expectedPosition) => {
-    const read = (): PreviewPosition => {
-      const top = element.getBoundingClientRect().top;
-      const findVisibleBlock = (container: Element): HTMLElement | null => {
-        for (const child of container.children) {
-          if (!(child instanceof HTMLElement) || child.getBoundingClientRect().bottom <= top) {
-            continue;
-          }
-          if (child.classList.contains("preview-block")) return child;
-          if (child.matches(
-            ".preview-document, .preview-chapter, .preview-section, .preview-page",
-          )) {
-            const block = findVisibleBlock(child);
-            if (block !== null) return block;
-          }
-        }
-        return null;
-      };
-      const block = findVisibleBlock(element);
-      return { blockId: block?.dataset["blockId"] ?? "", line: block?.dataset["line"] ?? "" };
-    };
-    const startedAt = performance.now();
-    let changed = false;
-    let final = read();
-    while (performance.now() - startedAt < 750) {
-      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-      final = read();
-      changed ||= final.blockId !== expectedPosition.blockId ||
-        final.line !== expectedPosition.line;
-    }
-    return { changed, final };
-  }, expected);
-}
 
 async function nativeFullScreen(
   application: import("@playwright/test").ElectronApplication,
@@ -324,16 +258,25 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
   test.setTimeout(120_000);
   await expectWithinBudget("AC-R2-05 resize", async () => {
     const { application, page } = await launchEditor(resizeFixturePath);
+    let stopTrace: (() => Promise<void>) | undefined;
     try {
       const preview = page.getByTestId("preview");
       await expect.poll(() => preview.getAttribute("data-render-complete"), {
         timeout: 30_000,
       }).toBe("true");
       await preview.evaluate((element) => { element.scrollTop = element.scrollHeight / 2; });
-      const topBlock = await previewPosition(preview);
-      expect(topBlock.blockId).not.toBe("");
-      expect(topBlock.line).not.toBe("");
-      const [measurements] = await Promise.all([
+      const baseline = await preview.evaluate(probeResizePosition, null);
+      if (baseline.phase !== "baseline") throw new Error("Expected a pre-resize baseline");
+      const topBlock = baseline.position;
+      const trace = await page.evaluateHandle(startResizeTrace, 768);
+      stopTrace = async () => {
+        try {
+          await trace.evaluate(({ stop }) => stop());
+        } finally {
+          await trace.dispose();
+        }
+      };
+      const [measurements, nativeResize] = await Promise.all([
         page.evaluate(async () => {
           const frames: number[] = [];
           const longTaskStarts: number[] = [];
@@ -361,9 +304,12 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
         }),
         application.evaluate(async ({ BrowserWindow }) => {
           const editorWindow = BrowserWindow.getAllWindows()[0];
+          const { performance } = process.getBuiltinModule("node:perf_hooks");
+          const requests: number[] = [];
           await new Promise<void>((resolve) => {
             let count = 0;
             const timer = setInterval(() => {
+              requests.push(performance.now());
               editorWindow?.setSize(count % 2 === 0 ? 1_100 : 1_200, 800);
               count += 1;
               if (count === 120) {
@@ -372,18 +318,36 @@ test("AC-R2-05: continuous resize preserves the preview block and frame budget",
               }
             }, 16);
           });
+          return { timeOrigin: performance.timeOrigin, requests };
         }),
       ]);
       const p95 = measurements.frames[Math.ceil(measurements.frames.length * 0.95) - 1] ?? Infinity;
       console.log(`resize frame distribution: p95 ${p95.toFixed(2)} ms`);
-      const settled = await positionDuringResizeSettle(preview, topBlock);
-      expect(settled.changed).toBe(false);
-      expect(settled.final).toEqual(topBlock);
+      const settled = await preview.evaluate(probeResizePosition, topBlock);
+      if (settled.phase !== "settle") throw new Error("Expected resize settle samples");
+      const probe = await trace.evaluate(({ read }) => read());
+      // Compare main timeOrigin + request with renderer timeOrigin + startedAt + elapsedMs.
+      const diagnostic = JSON.stringify({ baseline, settled, probe, nativeResize });
+      console.log("R2 diagnostic", diagnostic);
+      await test.info().attach("resize-anchor-diagnostic", {
+        body: diagnostic, contentType: "application/json",
+      });
+      const failed = settled.changed || settled.final.blockId !== topBlock.blockId ||
+        settled.final.line !== topBlock.line;
+      const details = failed
+        ? `Resize settle samples: ${JSON.stringify({ expected: topBlock, ...settled })}`
+        : undefined;
+      expect(settled.changed, details).toBe(false);
+      expect(settled.final, details).toEqual(topBlock);
       return p95 <= 32 && measurements.longTasks === 0
         ? null
         : `frame p95 ${p95.toFixed(1)} ms, long tasks ${String(measurements.longTasks)}`;
     } finally {
-      await closeEditor(application, page);
+      try {
+        await stopTrace?.();
+      } finally {
+        await closeEditor(application, page);
+      }
     }
   });
 });
