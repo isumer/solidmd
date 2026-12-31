@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { EditorView } from "@codemirror/view";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { viewsFeature } from "../../src/renderer/features/views/wiring";
@@ -14,14 +15,17 @@ let frames: FrameRequestCallback[];
 let measures: Array<() => void>;
 
 function editorWithMeasure(scrollDOM: HTMLElement) {
+  const queue = { measureScheduled: 1, measureRequests: [] as MeasureRequest[] };
   const editor = {
     scrollDOM,
     requestMeasure(request?: MeasureRequest) {
-      if (!request) return;
+      const needsFlush = queue.measureRequests.length === 0;
+      EditorView.prototype.requestMeasure.call(queue as unknown as EditorView, request);
+      if (!needsFlush || queue.measureRequests.length === 0) return;
       measures.push(() => {
         const view = editor as unknown as TestEditor;
-        const measured = request.read(view);
-        request.write?.(measured, view);
+        const reads = queue.measureRequests.splice(0).map((task) => ({ task, value: task.read(view) }));
+        for (const { task, value } of reads) task.write?.(value, view);
       });
     },
   };
@@ -191,6 +195,10 @@ it("corrects one late editor width change after its measurement, ignoring equal 
   editor.scrollTop = 29_658;
   await finishEditorMeasure();
   expect(editor.scrollTop).toBe(29_567);
+  await finishEditorMeasure();
+  runFrame(32);
+  runFrame(48);
+  runFrame(64);
   expect(observer.disconnect).toHaveBeenCalledOnce();
 
   resize(420);
@@ -198,6 +206,83 @@ it("corrects one late editor width change after its measurement, ignoring equal 
   expect(measures).toHaveLength(0);
   expect(editor.scrollTop).toBe(29_400);
 });
+
+it.each([
+  { widths: [950, 310], wheel: false, expected: 29_567 },
+  { widths: [950, 310], wheel: true, expected: 29_658 },
+  { widths: [950], wheel: false, expected: 29_567 },
+])("restores a pending width correction for $widths unless wheel input arrives ($wheel)", async ({
+  widths, wheel, expected,
+}) => {
+  const { editor, resize } = installVisibleEditor();
+  await finishEditorMeasure();
+
+  for (const width of widths) resize(width);
+  editor.scrollTop = 29_658;
+  if (wheel) editor.dispatchEvent(new WheelEvent("wheel", { deltaY: 91 }));
+  await finishEditorMeasure();
+
+  expect(editor.scrollTop).toBe(expected);
+});
+
+it.each(["unchanged", "wheel", "document", "new-scroll"] as const)(
+  "applies a second reveal-width correction only while the saved position is current (%s)",
+  async (change) => {
+    const { editor, hooks, resize } = installVisibleEditor();
+    await finishEditorMeasure();
+    resize(950);
+    await finishEditorMeasure();
+    resize(310);
+
+    if (change === "wheel") editor.dispatchEvent(new WheelEvent("wheel", { deltaY: -120 }));
+    if (change === "document") {
+      const saved = { scrollTop: 21_000 } as Parameters<NonNullable<typeof hooks.documentActivated>>[0];
+      hooks.documentActivated?.(saved, 21_000);
+    }
+    if (change === "wheel" || change === "new-scroll") editor.scrollTop = 20_000;
+
+    for (const measure of measures.splice(0)) measure();
+    if (change === "unchanged") editor.scrollTop += 274;
+    await Promise.resolve();
+
+    expect(editor.scrollTop).toBe(change === "unchanged" ? 29_567 : change === "document" ? 21_000 : 20_000);
+  },
+);
+
+it.each(["second width notification", "dispose"] as const)(
+  "ignores a queued width frame after %s closes the observer",
+  async (closeBy) => {
+    const { editor, observer, resize } = installVisibleEditor();
+    await finishEditorMeasure();
+    resize(950);
+    await finishEditorMeasure();
+    expect(frames).toHaveLength(1);
+
+    if (closeBy === "second width notification") {
+      resize(310);
+      await finishEditorMeasure();
+    } else {
+      window.dispatchEvent(new Event("pagehide"));
+    }
+    expect(observer.disconnect).toHaveBeenCalledOnce();
+    expect(frames).toHaveLength(1);
+    editor.scrollTop = 20_000;
+    const writeScrollTop = vi.spyOn(editor, "scrollTop", "set");
+
+    try {
+      runFrame(32);
+      await Promise.resolve();
+
+      expect(observer.disconnect).toHaveBeenCalledOnce();
+      expect(measures).toHaveLength(0);
+      expect(writeScrollTop).not.toHaveBeenCalled();
+      expect(editor.scrollTop).toBe(20_000);
+      expect(frames).toHaveLength(0);
+    } finally {
+      writeScrollTop.mockRestore();
+    }
+  },
+);
 
 it.each(["outerWidth", "outerHeight"] as const)(
   "releases the editor width observer when only the window %s changes",
@@ -459,3 +544,76 @@ it("AC-R2-04: uses native full-screen IPC when exposed on window.api", async () 
     else Object.defineProperty(window, "api", apiDescriptor);
   }
 });
+
+it.each([
+  { key: "ArrowDown", focused: true },
+  { key: "Escape", focused: false },
+])("leaves $key available when focus mode is $focused and the shortcut does not apply", ({ key, focused }) => {
+  installViews();
+  document.body.classList.toggle("focus-mode", focused);
+  const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key });
+
+  expect(document.dispatchEvent(event)).toBe(true);
+  expect(document.body.classList.contains("focus-mode")).toBe(focused);
+});
+
+it("keeps the newly activated document position after revealing without ResizeObserver", async () => {
+  vi.stubGlobal("ResizeObserver", undefined);
+  const { hooks, editor } = installViews();
+  Object.defineProperty(editor, "clientWidth", { value: 964 });
+  editor.scrollTop = 700;
+  hooks.commands?.["view.preview"]?.();
+  editor.scrollTop = 0;
+  hooks.commands?.["view.split"]?.();
+  runFrame(0);
+  runFrame(16);
+  const next = { scrollTop: 240 } as Parameters<NonNullable<typeof hooks.documentActivated>>[0];
+
+  hooks.documentActivated?.(next);
+  await finishEditorMeasure();
+  runFrame(32);
+
+  expect(editor.scrollTop).toBe(240);
+});
+
+it.each(["layout", "wheel", "new-scroll"] as const)(
+  "guards one trailing CodeMirror adjustment after correcting a reveal (%s)",
+  async (change) => {
+    const { editor } = installVisibleEditor();
+    for (const measure of measures.splice(0)) measure();
+    editor.scrollTop += 291;
+    await Promise.resolve();
+    expect(editor.scrollTop).toBe(29_567);
+
+    if (change === "new-scroll") editor.scrollTop = 20_000;
+    for (const measure of measures.splice(0)) measure();
+    if (change === "wheel") editor.dispatchEvent(new WheelEvent("wheel", { deltaY: -300 }));
+    editor.scrollTop = change === "layout" ? 29_858 : 20_000;
+    await Promise.resolve();
+
+    expect(editor.scrollTop).toBe(change === "layout" ? 29_567 : 20_000);
+    expect(measures).toHaveLength(0);
+  },
+);
+
+it.each([false, true])(
+  "follows a late width correction once even after an earlier correction (%s)",
+  async (correctFirst) => {
+    const { editor, resize } = installVisibleEditor();
+    if (correctFirst) editor.scrollTop += 291;
+    await finishEditorMeasure();
+    if (correctFirst) await finishEditorMeasure();
+    expect(measures).toHaveLength(0);
+
+    resize(474);
+    editor.scrollTop += 291;
+    await finishEditorMeasure();
+    expect(editor.scrollTop).toBe(29_567);
+
+    for (const measure of measures.splice(0)) measure();
+    editor.scrollTop += 291;
+    await Promise.resolve();
+    expect(editor.scrollTop).toBe(29_567);
+    expect(measures).toHaveLength(0);
+  },
+);
