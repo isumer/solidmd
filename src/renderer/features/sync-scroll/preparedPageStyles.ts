@@ -17,6 +17,7 @@ function restore(snapshots: readonly InlineStyleSnapshot[], property: string): v
 }
 
 export class PreparedPageStyles {
+  private section: HTMLElement | null = null;
   private release: (() => void) | null = null;
 
   constructor(
@@ -24,16 +25,23 @@ export class PreparedPageStyles {
     private readonly isActive: () => boolean,
   ) {}
 
+  canReplaceIn(section: HTMLElement | null): boolean {
+    return section !== null && this.section !== null && section !== this.section;
+  }
+
   open(pages: readonly HTMLElement[], ancestors: readonly HTMLElement[]): void {
+    this.clear();
     const containment = capture(pages, "contain");
     const visibility = capture([...pages, ...ancestors], "content-visibility");
     const release = (): void => {
       if (this.release !== release) return;
       this.release = null;
+      this.section = null;
       restore(containment, "contain");
       restore(visibility, "content-visibility");
     };
     this.release = release;
+    this.section = ancestors[0] ?? null;
     // Preserve the page's layout boundary while content-visibility is forced open.
     for (const { style } of containment) style.setProperty("contain", "layout", "important");
     for (const { style } of visibility) style.setProperty("content-visibility", "visible", "important");

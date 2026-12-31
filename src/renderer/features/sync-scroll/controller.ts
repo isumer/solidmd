@@ -379,7 +379,6 @@ export class SyncScrollController {
       this.editorTargetLine = null;
       this.previewTargetTop = null;
       this.lastPreviewLine = null;
-      this.preparedPageStyles.clear();
       try {
         const target = previewTopForLine(
           this.anchorsForLine(line, epoch === undefined),
@@ -663,7 +662,10 @@ export class SyncScrollController {
   }
 
   private anchorsForLine(line: number, prepareTarget: boolean): readonly SyncAnchor[] {
-    if (this.pageGeometry.length === 0) return this.anchors;
+    if (this.pageGeometry.length === 0) {
+      this.preparedPageStyles.clear();
+      return this.anchors;
+    }
     let low = 0;
     let high = this.pageGeometry.length - 1;
     while (low <= high) {
@@ -674,8 +676,17 @@ export class SyncScrollController {
     }
     const index = Math.max(0, high);
     const geometry = this.pageGeometry[index];
+    const unmeasured = geometry !== undefined && this.unmeasuredPages.has(geometry.page);
+    let canReplace = false;
+    if (prepareTarget && unmeasured) {
+      const section = geometry.page.parentElement;
+      const previousSection = this.pageGeometry[index - 1]?.page.parentElement;
+      // Releasing the old styles can change a predecessor's visibility. Batch only when none can be read.
+      canReplace = previousSection !== section && this.preparedPageStyles.canReplaceIn(section);
+    }
+    if (!canReplace) this.preparedPageStyles.clear();
     const prepared = prepareTarget && geometry !== undefined &&
-      (this.unmeasuredPages.has(geometry.page) ||
+      (unmeasured ||
         geometry.page.parentElement?.classList.contains("preview-section") === true &&
         geometry.page.firstElementChild?.checkVisibility?.({ contentVisibilityAuto: true }) === false);
     if (prepared) this.preparePage(geometry, index);
@@ -984,14 +995,22 @@ export class SyncScrollController {
     previewTop: number,
     scrollTop: number,
   ): void {
-    const previous = new Map(this.pageGeometry.map((geometry) => [geometry.page, geometry]));
+    let previous: Map<HTMLElement, PageGeometry> | undefined;
     const next: PageGeometry[] = [];
     const width = this.options.preview.clientWidth;
     let shift = 0;
     let foregroundSection: HTMLElement | null = null;
     let lastDeferredParent: HTMLElement | null = null;
+    const parents: (HTMLElement | null)[] = [];
+    const starts: number[] = [];
+    const deferredParents = new Set<HTMLElement>();
+    let previousParent: HTMLElement | null | undefined;
     for (const page of this.pages) {
-      const cached = previous.get(page);
+      const parent = page.parentElement;
+      const aligned = this.pageGeometry[next.length];
+      const cached = aligned?.page === page
+        ? aligned
+        : (previous ??= new Map(this.pageGeometry.map((geometry) => [geometry.page, geometry]))).get(page);
       const foreground = this.pendingPages.has(page) || cached === undefined;
       const background = this.backgroundPages.has(page);
       const pageVisible = !foreground && background
@@ -1017,7 +1036,7 @@ export class SyncScrollController {
           const unmeasured = first?.checkVisibility?.({ contentVisibilityAuto: true }) === false;
           const measured = this.measurePage(page, previewTop, scrollTop, { bounds, skipBlocks: unmeasured });
           if (!unmeasured) this.measuredPages.set(page, { width, pageWidth: bounds.width, geometry: measured });
-          if (foreground) foregroundSection = page.parentElement;
+          if (foreground) foregroundSection = parent;
           if (cached !== undefined) {
             const delta = measured.height - cached.height;
             const measuredEnd = this.deferredPages.has(page) || this.sectionEndOffsets.has(page);
@@ -1036,35 +1055,51 @@ export class SyncScrollController {
         }
       } else {
         next.push(this.shiftPage(cached, shift));
-        if (foregroundSection === page.parentElement && this.sectionEndOffsets.has(page)) {
+        if (foregroundSection === parent && this.sectionEndOffsets.has(page)) {
           // A foreground measurement may already include part of the section's carried shift.
           shift = this.shiftAfterSkippedSection(cached, previewTop, scrollTop, shift);
         }
       }
-      if (this.deferredPages.has(page)) lastDeferredParent = page.parentElement;
+      if (this.deferredPages.has(page)) {
+        lastDeferredParent = parent;
+        if (parent !== null) deferredParents.add(parent);
+      }
+      if (parent !== previousParent) {
+        previousParent = parent;
+        parents.push(parent);
+        starts.push(next.length - 1);
+      }
     }
     this.pendingPages.clear();
     this.backgroundPages.clear();
-    this.updateDeferredSections(next);
+    this.updateDeferredSections(next, parents, starts, deferredParents);
     this.pageGeometry = next;
   }
 
-  private updateDeferredSections(geometry: readonly PageGeometry[]): void {
-    const deferred = new Set<HTMLElement>();
-    for (const page of this.deferredPages) {
-      const section = page.parentElement;
-      if (section?.classList.contains("preview-section")) deferred.add(section);
-    }
+  private updateDeferredSections(
+    geometry: readonly PageGeometry[],
+    parents: readonly (HTMLElement | null)[],
+    starts: readonly number[],
+    deferredParents: ReadonlySet<HTMLElement>,
+  ): void {
     const next = new Map<HTMLElement, DeferredSectionGeometry>();
-    if (deferred.size > 0) {
-      for (const [index, entry] of geometry.entries()) {
-        const section = entry.page.parentElement;
-        if (section === null || !deferred.has(section)) continue;
-        const cached = next.get(section) ?? {
-          top: entry.top, end: entry.top, liveHeight: this.deferredSections.get(section)?.liveHeight,
-        };
-        cached.end = geometry[index + 1]?.top ?? entry.top + entry.height;
-        next.set(section, cached);
+    if (deferredParents.size > 0) {
+      for (const [index, section] of parents.entries()) {
+        if (section == null || !deferredParents.has(section)) continue;
+        const entry = geometry[starts[index] ?? 0];
+        const end = starts[index + 1] ?? geometry.length;
+        const last = geometry[end - 1];
+        if (entry === undefined || last === undefined) continue;
+        const cached = next.get(section);
+        if (cached !== undefined) {
+          cached.end = geometry[end]?.top ?? last.top + last.height;
+        } else if (section.classList.contains("preview-section")) {
+          next.set(section, {
+            top: entry.top,
+            end: geometry[end]?.top ?? last.top + last.height,
+            liveHeight: this.deferredSections.get(section)?.liveHeight,
+          });
+        }
       }
     }
     this.deferredSections = next;
