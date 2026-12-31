@@ -175,13 +175,7 @@ export class ViewController {
     }
     const generation = ++this.restoreGeneration;
     const revealEditor = previousMode === "preview" && mode !== "preview";
-    const restoreMeasuredScroll = (): void => {
-      if (generation === this.restoreGeneration) this.restoreEditorScroll(editorState);
-    };
-    const restoreAfterMeasure = (expectedTop?: number): void => {
-      if (generation !== this.restoreGeneration || !this.editorStateMatches(editorState)) return;
-      this.options.afterEditorMeasure?.(restoreMeasuredScroll, expectedTop);
-    };
+    const restoreAfterMeasure = this.revealRestorer(generation, editorState);
     if (mode === "split") this.refreshPreviewWidth();
     if (revealEditor) this.stopEditorWidthWatch = this.options.watchEditorWidth?.(restoreAfterMeasure);
     requestAnimationFrame(() => {
@@ -193,6 +187,26 @@ export class ViewController {
         if (revealEditor) restoreAfterMeasure();
       });
     });
+  }
+
+  private revealRestorer(generation: number, editorState: EditorState | undefined): (top?: number) => void {
+    let followUp = false;
+    const restoreMeasuredScroll = (): void => {
+      if (generation !== this.restoreGeneration) return;
+      const editor = this.options.editorScroll;
+      if (!editor || editor.scrollTop === this.editorScrollTop) return;
+      this.restoreEditorScroll(editorState);
+      // Correcting the viewport can cause CodeMirror to measure newly visible lines once more.
+      if (!followUp && editor.scrollTop === this.editorScrollTop) {
+        followUp = true;
+        this.options.afterEditorMeasure?.(restoreMeasuredScroll, this.editorScrollTop);
+      }
+    };
+    return (expectedTop?: number): void => {
+      if (generation !== this.restoreGeneration || !this.editorStateMatches(editorState)) return;
+      followUp = false;
+      this.options.afterEditorMeasure?.(restoreMeasuredScroll, expectedTop);
+    };
   }
 
   async enterFocusMode(): Promise<void> {

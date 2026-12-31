@@ -195,6 +195,7 @@ it("corrects one late editor width change after its measurement, ignoring equal 
   editor.scrollTop = 29_658;
   await finishEditorMeasure();
   expect(editor.scrollTop).toBe(29_567);
+  await finishEditorMeasure();
   runFrame(32);
   runFrame(48);
   runFrame(64);
@@ -574,3 +575,45 @@ it("keeps the newly activated document position after revealing without ResizeOb
 
   expect(editor.scrollTop).toBe(240);
 });
+
+it.each(["layout", "wheel", "new-scroll"] as const)(
+  "guards one trailing CodeMirror adjustment after correcting a reveal (%s)",
+  async (change) => {
+    const { editor } = installVisibleEditor();
+    for (const measure of measures.splice(0)) measure();
+    editor.scrollTop += 291;
+    await Promise.resolve();
+    expect(editor.scrollTop).toBe(29_567);
+
+    if (change === "new-scroll") editor.scrollTop = 20_000;
+    for (const measure of measures.splice(0)) measure();
+    if (change === "wheel") editor.dispatchEvent(new WheelEvent("wheel", { deltaY: -300 }));
+    editor.scrollTop = change === "layout" ? 29_858 : 20_000;
+    await Promise.resolve();
+
+    expect(editor.scrollTop).toBe(change === "layout" ? 29_567 : 20_000);
+    expect(measures).toHaveLength(0);
+  },
+);
+
+it.each([false, true])(
+  "follows a late width correction once even after an earlier correction (%s)",
+  async (correctFirst) => {
+    const { editor, resize } = installVisibleEditor();
+    if (correctFirst) editor.scrollTop += 291;
+    await finishEditorMeasure();
+    if (correctFirst) await finishEditorMeasure();
+    expect(measures).toHaveLength(0);
+
+    resize(474);
+    editor.scrollTop += 291;
+    await finishEditorMeasure();
+    expect(editor.scrollTop).toBe(29_567);
+
+    for (const measure of measures.splice(0)) measure();
+    editor.scrollTop += 291;
+    await Promise.resolve();
+    expect(editor.scrollTop).toBe(29_567);
+    expect(measures).toHaveLength(0);
+  },
+);
