@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- View scenarios share fixtures and editor cleanup to cover one lifecycle. */
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -16,6 +17,7 @@ import {
   readTextOrNull,
   removeProfileDirectory,
   repositoryRoot,
+  runWithCleanup,
   stubSaveDialog,
 } from "./helpers";
 
@@ -237,7 +239,7 @@ test("AC-R2-01: switching modes preserves a real editor-only wheel scroll", asyn
 test("AC-R2-02: the divider persists and resets", async () => {
   const first = await launchEditor(fixturePath);
   let restarted: Awaited<ReturnType<typeof launchEditor>> | null = null;
-  try {
+  await runWithCleanup(async () => {
     const workspace = first.page.locator("#workspace");
     const divider = first.page.getByTestId("divider");
     const bounds = await workspace.boundingBox();
@@ -267,14 +269,14 @@ test("AC-R2-02: the divider persists and resets", async () => {
     await restoredDivider.dblclick();
     await expect.poll(() => restoredWorkspace.evaluate((element) =>
       element.style.getPropertyValue("--editor-share"))).toBe("50%");
-  } finally {
-    if (restarted === null) {
-      await first.application.close().catch(() => undefined);
-      await removeProfileDirectory(first.userDataDir);
-    } else {
-      await closeEditor(restarted.application, restarted.page);
-    }
-  }
+  }, [
+    () => restarted === null
+      ? first.application.close().catch(() => undefined)
+      : closeEditor(restarted.application, restarted.page),
+    () => restarted === null
+      ? removeProfileDirectory(first.userDataDir)
+      : Promise.resolve(),
+  ]);
 });
 
 test("AC-R2-03: Full Screen uses the operating system state", async () => {

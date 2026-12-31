@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- Profile lifecycle launch, failure recovery, and cleanup helpers share one contract. */
 import { promises as fs } from "node:fs";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createRequire } from "node:module";
@@ -148,7 +149,9 @@ export async function launchEditor(
       env: launchEnvironment(),
     });
   } catch (error) {
-    await removeProfileDirectory(profileDirectory);
+    await runCleanupSteps([
+      () => removeProfileDirectory(profileDirectory),
+    ], { error });
     throw error;
   }
   try {
@@ -168,12 +171,10 @@ export async function launchEditor(
     }
     return { application, page, userDataDir: profileDirectory };
   } catch (error) {
-    try {
-      await application.close();
-    } catch {
-      // Best effort: the original failure is the one the caller must see.
-    }
-    await removeProfileDirectory(profileDirectory);
+    await runCleanupSteps([
+      () => application.close(),
+      () => removeProfileDirectory(profileDirectory),
+    ], { error });
     throw error;
   }
 }
@@ -212,14 +213,59 @@ export async function removeProfileDirectory(profileDirectory: string): Promise<
     await new Promise<void>((resolve) => {
       setTimeout(resolve, 100);
     });
-    const exists = await fs.stat(profileDirectory).then(
-      () => true,
-      () => false,
-    );
-    if (!exists) {
-      return;
+    try {
+      await fs.stat(profileDirectory);
+    } catch (error) {
+      if (typeof error === "object" && error !== null &&
+          "code" in error && error.code === "ENOENT") {
+        return;
+      }
     }
   }
+  throw new Error("E2E profile cleanup did not complete after retries");
+}
+
+export async function runCleanupSteps(
+  steps: readonly (() => Promise<void>)[],
+  primary?: { error: unknown },
+): Promise<void> {
+  let cleanupFailed = false;
+  for (const step of steps) {
+    try {
+      await step();
+    } catch {
+      cleanupFailed = true;
+    }
+  }
+  if (primary !== undefined) {
+    if (cleanupFailed) {
+      console.warn("E2E cleanup also failed while handling another error");
+    }
+    throw primary.error;
+  }
+  if (cleanupFailed) {
+    throw new Error("E2E cleanup did not complete");
+  }
+}
+
+export async function runWithCleanup<T>(
+  body: () => Promise<T>,
+  cleanups: readonly (() => Promise<void>)[],
+): Promise<T> {
+  let outcome: { success: true; value: T } | { success: false; error: unknown };
+  try {
+    outcome = { success: true, value: await body() };
+  } catch (error) {
+    outcome = { success: false, error };
+  }
+  await runCleanupSteps(
+    cleanups,
+    outcome.success ? undefined : { error: outcome.error },
+  );
+  if (!outcome.success) {
+    throw outcome.error;
+  }
+  return outcome.value;
 }
 
 // A dirty document makes the window-close path show the in-page prompt, so
@@ -233,6 +279,8 @@ export async function closeEditor(
   ).catch(() => null);
   // Read the process before close: Playwright drops the connection on close.
   const child = application.process();
+  let closeFailed = false;
+  let closeError: unknown;
   try {
     const closing = application.close();
     const prompt = page.getByTestId("close-prompt");
@@ -246,12 +294,21 @@ export async function closeEditor(
       await prompt.getByRole("button", { name: "Discard" }).click();
     }
     await closing;
-  } finally {
-    if (profileDirectory !== null) {
-      await waitForProcessExit(child);
-      await removeProfileDirectory(profileDirectory);
-    }
+  } catch (error) {
+    closeFailed = true;
+    closeError = error;
   }
+  const cleanups = profileDirectory === null
+    ? []
+    : [
+      () => waitForProcessExit(child),
+      () => removeProfileDirectory(profileDirectory),
+    ];
+  if (closeFailed) {
+    await runCleanupSteps(cleanups, { error: closeError });
+    throw closeError;
+  }
+  await runCleanupSteps(cleanups);
 }
 
 // Electron can recreate the profile directory during shutdown. Wait for the
