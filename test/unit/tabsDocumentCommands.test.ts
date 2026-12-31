@@ -55,6 +55,8 @@ describe("document commands", () => {
     const open = vi.fn(async () => undefined);
     const save = vi.fn(async () => undefined);
     const compare = vi.fn();
+    const exportHtml = vi.fn();
+    const exportPdf = vi.fn();
     const featureCommand = vi.fn();
     const merge = vi.fn();
     const toggleFullScreen = vi.fn(async () => undefined);
@@ -62,6 +64,8 @@ describe("document commands", () => {
     const otherView = vi.fn();
     const commands = new DocumentCommands({
       compare,
+      exportHtml,
+      exportPdf,
       merge,
       editor: () => editor,
       featureCommand,
@@ -81,6 +85,8 @@ describe("document commands", () => {
         { id: "file-open", title: "Open", accelerator: "CmdOrCtrl+O" },
         { id: "file-save", title: "Save", accelerator: "CmdOrCtrl+S" },
         { id: "file-save-as", title: "Save As", accelerator: "CmdOrCtrl+Shift+S" },
+        { id: "file-export-html", title: "Export HTML…", accelerator: "CmdOrCtrl+Shift+H" },
+        { id: "file-export-pdf", title: "Export PDF…", accelerator: "CmdOrCtrl+Shift+P" },
         {
           id: "file-compare-open",
           title: "Compare Open Files",
@@ -105,6 +111,8 @@ describe("document commands", () => {
     menuListener?.("file-open");
     menuListener?.("file-save");
     menuListener?.("file-save-as");
+    menuListener?.("file-export-html");
+    menuListener?.("file-export-pdf");
     menuListener?.("file-compare-open");
     menuListener?.("file-merge-open");
     menuListener?.("view-editor");
@@ -118,6 +126,8 @@ describe("document commands", () => {
 
     expect(open).toHaveBeenCalledOnce();
     expect(save.mock.calls).toEqual([[false], [true]]);
+    expect(exportHtml).toHaveBeenCalledOnce();
+    expect(exportPdf).toHaveBeenCalledOnce();
     expect(featureCommand).toHaveBeenCalledWith("view.editor");
     expect(featureCommand).toHaveBeenCalledWith("view.focusMode");
     expect(toggleFullScreen).toHaveBeenCalledOnce();
@@ -160,6 +170,8 @@ describe("document commands", () => {
       "file-open",
       "file-save",
       "file-save-as",
+      "file-export-html",
+      "file-export-pdf",
       "file-compare-open",
       "file-merge-open",
       "view-split",
@@ -193,11 +205,14 @@ describe("document commands", () => {
     });
     await Promise.resolve();
 
+    menuListener?.("file-export-html");
+    menuListener?.("file-export-pdf");
     menuListener?.("file-save");
 
     await vi.waitFor(() => {
       expect(onError).toHaveBeenCalledWith(new Error("save stopped"));
     });
+    expect(onError).toHaveBeenCalledTimes(1);
     editor.destroy();
   });
 

@@ -7,6 +7,7 @@ import {
   blockLine,
   wireRenderWorker,
 } from "../../src/renderer/features/preview/preview";
+import { PreviewExportCache } from "../../src/renderer/features/export/cache";
 import { RenderScheduler } from "../../src/renderer/features/preview/renderScheduler";
 
 interface FakeWorker {
@@ -60,6 +61,46 @@ function blocks(preview: HTMLElement): HTMLElement[] {
 }
 
 describe("preview render flow", () => {
+  it.each([false, true])("exports sanitized batch blocks in preview order (mixed=%s)", async (mixed) => {
+    const { worker, preview } = wiring({
+      rewriteFragment: (fragment) => {
+        fragment.querySelector("img")?.setAttribute("src", "doc-asset://1/grant/diagram.png");
+      },
+    });
+    const addListener = vi.spyOn(document, "addEventListener");
+    const cache = new PreviewExportCache(preview);
+    const exportListener = addListener.mock.calls.find(([type]) =>
+      type === "solidmd:preview-block-html")?.[1];
+    addListener.mockRestore();
+    const htmls = [
+      '<pre><code>First block</code></pre>',
+      ...(mixed ? ['<p data-line="1">Middle text</p>\n'] : []),
+      '<p><img src="diagram.png" onerror="bad()">Last block</p>',
+    ];
+    const renderBlocks = htmls.map((html, index) => ({
+      id: String(index), startLine: index, endLine: index + 1, html,
+    }));
+    vi.stubGlobal("requestAnimationFrame", () => 1);
+    try {
+      send(worker, {
+        id: 1, docId: "doc", epoch: 1, version: 1, ok: true,
+        mode: "append", blocks: renderBlocks, fillToken: 7, complete: false,
+      });
+      await Promise.resolve();
+      expect(blocks(preview)).toHaveLength(htmls.length);
+      expect(cache.snapshot()).toEqual([
+        { id: "0", html: "<pre><code>First block</code></pre>" },
+        ...(mixed ? [{ id: "1", html: '<p data-line="1">Middle text</p>\n' }] : []),
+        { id: String(htmls.length - 1), html: '<p><img src="diagram.png">Last block</p>' },
+      ]);
+    } finally {
+      if (exportListener !== undefined) {
+        document.removeEventListener("solidmd:preview-block-html", exportListener);
+      }
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("applies the same URI policy to a full render and an incremental update", () => {
     const version = { docId: "doc", epoch: 1, version: 1 };
     const { worker, preview } = wiring({ version });

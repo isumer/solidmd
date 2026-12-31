@@ -13,6 +13,7 @@ interface Contract<Request> {
 
 export interface HandlerContext {
   windowId: number;
+  requireLiveWindow(): BrowserWindow;
 }
 
 interface TrustedWindow {
@@ -41,7 +42,19 @@ function senderContext(event: IpcMainInvokeEvent): HandlerContext | null {
     event.senderFrame.url !== trusted.appUrl) {
     return null;
   }
-  return { windowId: window.id };
+  const { id } = window;
+  const sender = event.sender;
+  return {
+    windowId: id,
+    requireLiveWindow() {
+      if (trustedWindows.get(id) !== trusted || BrowserWindow.fromId(id) !== window ||
+        window.isDestroyed() || sender.isDestroyed() || window.webContents !== sender ||
+        topFrame.detached || sender.mainFrame !== topFrame || topFrame.url !== trusted.appUrl) {
+        throw serviceError("FORBIDDEN_SENDER", "sender.forbidden");
+      }
+      return window;
+    },
+  };
 }
 
 function failure<T>(error: unknown): Result<T> {

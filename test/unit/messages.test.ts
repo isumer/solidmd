@@ -29,6 +29,8 @@ describe("English messages", () => {
       "menu.open": "Open",
       "menu.save": "Save",
       "menu.saveAs": "Save As",
+      "menu.exportHtml": "Export HTML…",
+      "menu.exportPdf": "Export PDF…",
       "menu.compareOpen": "Compare Open Files",
       "menu.mergeOpen": "Merge Open Files",
       "menu.undo": "Undo",

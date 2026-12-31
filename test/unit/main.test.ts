@@ -145,6 +145,7 @@ const electron = vi.hoisted(() => {
     });
     webContents = {
       mainFrame: this.mainFrame,
+      isDestroyed: () => this.destroyed,
       on: vi.fn((event: string, handler: (...args: any[]) => unknown) => {
         this.webHandlers.set(event, handler);
       }),
@@ -447,6 +448,26 @@ describe("main process", () => {
     },
   );
 
+  it.each(["closed", "frame", "URL"] as const)(
+    "rejects an export whose owning IPC window changed during the dialog (%s)",
+    async (change) => {
+      await loadMain();
+      await readyApplication();
+      const owner = electron.BrowserWindowMock.instances[0]!;
+      electron.dialog.showSaveDialog.mockImplementationOnce(async () => {
+        if (change === "closed") owner.destroyed = true;
+        if (change === "frame") owner.webContents.mainFrame = { ...owner.mainFrame };
+        if (change === "URL") owner.mainFrame.url = "https://example.test/";
+        return { canceled: false, filePath: "/tmp/mock-export-target.html" };
+      });
+
+      await expect(invoke("export:document", {
+        format: "html", html: "<p>Fixture</p>", suggestedName: "export.html",
+      })).resolves.toMatchObject({ ok: false, error: { code: "FORBIDDEN_SENDER" } });
+      expect(electron.dialog.showSaveDialog).toHaveBeenCalledWith(owner, expect.any(Object));
+    },
+  );
+
   it("main window uses the repository icon outside a package on linux", async () => {
     await withPlatform("linux", async () => {
       await loadMain();
@@ -550,6 +571,7 @@ describe("main process", () => {
       "file:open-path",
       "file:choose-save-target",
       "file:release-document",
+      "export:document",
       "link:open-external",
       "file:open-requests-ready",
       "menu:contribute",
@@ -563,6 +585,12 @@ describe("main process", () => {
       "settings:read",
       "settings:write",
     ]);
+    electron.dialog.showSaveDialog.mockResolvedValueOnce({ canceled: true });
+    await expect(invoke("export:document", {
+      format: "html",
+      html: "<!doctype html><p>Export</p>",
+      suggestedName: "export.html",
+    })).resolves.toEqual({ ok: true, value: undefined });
     await expect(invoke("settings:read", {})).resolves.toMatchObject({
       ok: true,
       value: { editor: { background: "#123456" } },
