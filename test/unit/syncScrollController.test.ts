@@ -457,6 +457,89 @@ describe("sync scroll controller", () => {
     },
   );
 
+  it("AC-R3-01: accounts for the skipped page above a heading before the only preview write", async () => {
+    const state = setup([]);
+    state.addPage({ line: 1, height: 480 });
+    state.addPage({ line: 10, height: 120 });
+    const [previous, target] = state.root.querySelectorAll<HTMLElement>(".preview-page");
+    if (!previous || !target) throw new Error("Missing preview pages");
+    previous.style.setProperty("content-visibility", "auto", "important");
+    const block = target.querySelector<HTMLElement>(".preview-block")!;
+    for (const child of state.root.querySelectorAll<HTMLElement>(".preview-block")) {
+      child.checkVisibility = () => false;
+    }
+    vi.mocked(block.getBoundingClientRect).mockImplementation(() =>
+      rect(previous.style.contentVisibility === "visible" ? 245 : 480, 120));
+    await Promise.resolve();
+    state.flush();
+    const write = vi.spyOn(state.preview, "scrollTop", "set");
+    state.editorScroll.dispatchEvent(new Event("scroll"));
+    state.flush();
+    expect(write).toHaveBeenCalledExactlyOnceWith(245);
+    state.flush();
+    expect(previous.style.contentVisibility).toBe("auto");
+    expect(previous.style.getPropertyPriority("content-visibility")).toBe("important");
+  });
+
+  it.each(["frame", "dispose"])(
+    "AC-R3-01: lays out multiple skipped pages across a chapter boundary until %s",
+    async (cleanup) => {
+      const state = setup([]);
+      for (const line of [1, 5, 10]) state.addPage({ line, height: 480 });
+      const [first, second, target] = state.root.querySelectorAll<HTMLElement>(".preview-page");
+      if (!first || !second || !target) throw new Error("Missing preview pages");
+      const chapter = document.createElement("div");
+      chapter.className = "preview-chapter";
+      const section = document.createElement("div");
+      section.className = "preview-section";
+      section.append(first, second);
+      chapter.append(section);
+      state.root.prepend(chapter);
+      for (const child of state.root.querySelectorAll<HTMLElement>(".preview-block")) {
+        child.checkVisibility = () => false;
+      }
+      const nodes = [chapter, section, first, second];
+      const visible = (): boolean => nodes.every((node) => node.style.contentVisibility === "visible");
+      const block = target.querySelector<HTMLElement>(".preview-block")!;
+      vi.mocked(block.getBoundingClientRect).mockImplementation(() => rect(visible() ? 440 : 960, 120));
+      await Promise.resolve();
+      state.flush();
+      const write = vi.spyOn(state.preview, "scrollTop", "set");
+      state.editorScroll.dispatchEvent(new Event("scroll"));
+      state.flush();
+      expect(write).toHaveBeenCalledExactlyOnceWith(440);
+      expect(visible()).toBe(true);
+      if (cleanup === "dispose") state.controller.dispose();
+      else state.flush();
+      for (const node of nodes) expect(node.style.contentVisibility).toBe("");
+      expect(write).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("AC-R3-01: includes pages still opening near the origin of a distant jump", async () => {
+    const state = setup([]);
+    Object.defineProperty(state.preview, "scrollHeight", { value: 26_000 });
+    for (let line = 1; line <= 65; line += 1) state.addPage({ line, height: 100 });
+    const blocks = state.root.querySelectorAll<HTMLElement>(".preview-block");
+    const opening = blocks[4]?.parentElement;
+    const middle = blocks[30]?.parentElement;
+    const target = blocks[60];
+    if (!opening || !middle || !target) throw new Error("Missing jump fixtures");
+    blocks.forEach((block, index) => { block.checkVisibility = () => index < 4; });
+    vi.mocked(target.getBoundingClientRect).mockImplementation(() =>
+      rect(opening.style.contentVisibility === "visible" ? 5_950 : 6_000, 100));
+    await Promise.resolve();
+    state.flush();
+    state.setEditorLine(61);
+    const write = vi.spyOn(state.preview, "scrollTop", "set");
+    state.editorScroll.dispatchEvent(new Event("scroll"));
+    state.flush();
+    expect(write).toHaveBeenCalledExactlyOnceWith(5_950);
+    expect(middle.style.contentVisibility).toBe("");
+    state.flush();
+    expect(opening.style.contentVisibility).toBe("");
+  });
+
   it("AC-R3-01: skips layout inside a deferred chapter but finds its uneven second page", async () => {
     const state = setup([]);
     state.addPage({ line: 1, height: 120 });

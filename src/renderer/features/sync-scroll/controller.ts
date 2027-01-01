@@ -8,6 +8,8 @@ import {
 import { resizeScrollDirection } from "./resizeInput";
 
 const ENABLED_STORAGE_KEY = "syncScroll.enabled";
+// Bound layout at each end of a distant jump to one section of nearby pages.
+const JUMP_PAGE_LIMIT = 25;
 const RESIZE_INPUT_MS = 50;
 type PageBounds = Pick<DOMRect, "top" | "bottom" | "height">;
 type SyncPane = "editor" | "preview";
@@ -49,6 +51,7 @@ export class SyncScrollController {
   private reflowPending = false;
   private readonly deferredPages = new WeakSet<HTMLElement>();
   private pageGeometry: PageGeometry[] = [];
+  private restoreDestination: (() => void) | undefined;
   private previewMaxTop = 0;
   private previewTargetTop: number | null = null;
   private previewTargetEpoch: string | undefined;
@@ -100,6 +103,7 @@ export class SyncScrollController {
   }
 
   setEnabled(enabled: boolean): void {
+    this.restoreDestination?.();
     this.enabled = enabled;
     delete this.options.preview.dataset["syncScrollOwner"];
     this.editorTargetLine = null;
@@ -131,6 +135,7 @@ export class SyncScrollController {
   }
 
   dispose(): void {
+    this.restoreDestination?.();
     this.disposed = true;
     delete this.options.preview.dataset["syncScrollOwner"];
     this.resizeInput = null;
@@ -352,15 +357,64 @@ export class SyncScrollController {
     const index = Math.max(0, high);
     const target = this.pageGeometry[index];
     if (target && this.deferredPages.has(target.page)) {
-      const preview = this.options.preview;
-      const exact = this.blockAnchors(target.page, preview.getBoundingClientRect().top, preview.scrollTop);
+      const exact = this.measureDestination(target.page, index);
       if (exact.length > 0) return [...exact, ...(this.pageGeometry[index + 1]?.anchors ?? [])];
     }
     return this.nearbyPageAnchors(index);
   }
 
+  private measureDestination(page: HTMLElement, index: number): SyncAnchor[] {
+    this.restoreDestination?.();
+    const { preview } = this.options;
+    const opened = new Map<HTMLElement, [string, string]>();
+    const restore = (): void => {
+      if (this.restoreDestination !== restore) return;
+      this.restoreDestination = undefined;
+      for (const [node, [value, priority]] of opened) {
+        if (node.style.contentVisibility !== "visible") continue;
+        if (value) node.style.setProperty("content-visibility", value, priority);
+        else node.style.removeProperty("content-visibility");
+      }
+    };
+    this.restoreDestination = restore;
+    try {
+      // A skipped ancestor also hides its pages. Lay out the destination and
+      // nearby predecessors together before the single scrollTop write.
+      const openPage = (i: number): void => {
+        const item = this.pageGeometry[i];
+        if (!item || !this.deferredPages.has(item.page)) return;
+        let node: HTMLElement | null = item.page;
+        while (node && !opened.has(node) &&
+          node.matches(".preview-page, .preview-section, .preview-chapter")) {
+          const { style } = node;
+          if (style.contentVisibility === "hidden") break;
+          opened.set(node, [style.contentVisibility, style.getPropertyPriority("content-visibility")]);
+          style.setProperty("content-visibility", "visible");
+          node = node.parentElement;
+        }
+      };
+      // Chromium can still be revealing pages near the old viewport when
+      // the jump starts. Their height changes also shift a destination below.
+      const first = this.pageIndexAtTop(preview.scrollTop);
+      const limit = Math.min(index - JUMP_PAGE_LIMIT, first + JUMP_PAGE_LIMIT);
+      for (let i = first; i < limit; i += 1) openPage(i);
+      for (let i = index; i >= Math.max(0, index - JUMP_PAGE_LIMIT); i -= 1) openPage(i);
+      const anchors = this.blockAnchors(page, preview.getBoundingClientRect().top, preview.scrollTop);
+      // Restoring before paint lets Chromium reinstate placeholder heights.
+      this.requestFrame(restore);
+      return anchors;
+    } catch (error) {
+      restore();
+      throw error;
+    }
+  }
+
   private anchorsForTop(top: number): readonly SyncAnchor[] {
     if (this.pageGeometry.length === 0) return this.anchors;
+    return this.nearbyPageAnchors(this.pageIndexAtTop(top));
+  }
+
+  private pageIndexAtTop(top: number): number {
     let low = 0;
     let high = this.pageGeometry.length - 1;
     while (low <= high) {
@@ -369,7 +423,7 @@ export class SyncScrollController {
       if (geometry.top <= top) low = middle + 1;
       else high = middle - 1;
     }
-    return this.nearbyPageAnchors(Math.max(0, high));
+    return Math.max(0, high);
   }
 
   private nearbyPageAnchors(index: number): readonly SyncAnchor[] {
