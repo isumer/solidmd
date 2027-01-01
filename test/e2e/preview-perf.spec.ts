@@ -1251,29 +1251,39 @@ for (const size of ["500KB", "20MB"]) {
         preview: document.querySelector<HTMLElement>("#preview")!.scrollTop,
         enabled: localStorage.getItem("syncScroll.enabled") !== "false",
       }));
-      for (const arm of ["A1", "B1", "B2", "A2"]) {
-        const enabled = arm.startsWith("A");
+      // A is normal sync. B keeps the editor at the preceding arm's final position.
+      // C gives the editor the same scroll-position hint as the preview.
+      let parked = 0;
+      for (const arm of ["A1", "B1", "C1", "C2", "B2", "A2"]) {
+        const enabled = !arm.startsWith("B");
+        const start = enabled ? 0 : parked;
         // Reset both panes in independent mode before every observation.
         if ((await position()).enabled) await clickMenuItem(application, "view-sync-scroll");
         await expect.poll(async () => (await position()).enabled).toBe(false);
         // A queued reset scroll must be delivered before sync is enabled.
-        await page.evaluate(async () => {
+        const hint = await page.evaluate(async ({ start, prepare }) => {
+          const editor = document.querySelector<HTMLElement>(".cm-scroller")!;
+          if (prepare) editor.style.willChange = "scroll-position";
+          else editor.style.removeProperty("will-change");
           await Promise.all([".cm-scroller", "#preview"].map((selector) => {
             const pane = document.querySelector<HTMLElement>(selector)!;
-            if (pane.scrollTop === 0) return Promise.resolve();
+            const target = pane === editor ? start : 0;
+            if ((pane === editor && start > 0) || pane.scrollTop === target) return Promise.resolve();
             return new Promise<void>((resolve, reject) => {
               const timer = setTimeout(() => reject(new Error("Missing reset scroll")), 2_000);
               pane.addEventListener("scroll", () => {
                 clearTimeout(timer);
                 resolve();
               }, { once: true });
-              pane.scrollTop = 0;
+              pane.scrollTop = target;
             });
           }));
-        });
-        await expect.poll(position).toEqual({ editor: 0, preview: 0, enabled: false });
+          return getComputedStyle(editor).willChange;
+        }, { start, prepare: arm.startsWith("C") });
+        expect(hint).toBe(arm.startsWith("C") ? "scroll-position" : "auto");
+        await expect.poll(position).toEqual({ editor: start, preview: 0, enabled: false });
         if (enabled) await clickMenuItem(application, "view-sync-scroll");
-        await expect.poll(position).toEqual({ editor: 0, preview: 0, enabled });
+        await expect.poll(position).toEqual({ editor: start, preview: 0, enabled });
         const label = `pair ${size} ${arm}`;
         await traceScroll(page, label, async (probes) => {
           await startScrollProbe(page);
@@ -1281,11 +1291,12 @@ for (const size of ["500KB", "20MB"]) {
             const probe = await flingPreview(page);
             probes.push(probe);
             const end = await position();
-            console.log(label, JSON.stringify({ end, steps: probe.scrollSteps.length, tasks: probe.longtasks }));
+            console.log(label, JSON.stringify({ end, start, hint, steps: probe.scrollSteps.length, tasks: probe.longtasks }));
             expect(end.enabled).toBe(enabled);
             expect(end.preview).toBeGreaterThan(0);
             if (enabled) expect(end.editor).toBeGreaterThan(0);
-            else expect(end.editor).toBe(0);
+            else expect(end.editor).toBe(start);
+            if (enabled) parked = end.editor;
           } finally {
             await page.evaluate(stopScrollProbe);
           }
