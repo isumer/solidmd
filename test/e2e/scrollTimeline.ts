@@ -49,6 +49,9 @@ function report(events: TraceEvent[], probes: ScrollProbeSnapshot[], label: stri
       })).sort((x, y) => y.duration - x.duration);
       samples.push([phase, ms(a - flingEnd), ms(b - a), ms(to - from), ms(to - b),
         calls[0]?.duration ?? 0, calls.filter((c) => c.scroll).length]);
+      if (to - from > 32 || (calls[0]?.duration ?? 0) > 16) {
+        console.log("callback work", label, attempt + 1, i, JSON.stringify(calls.slice(0, 5)));
+      }
       if (b - a > 32) {
         console.log("scroll interval", label, attempt + 1, i, JSON.stringify(samples.at(-1)),
           JSON.stringify(calls.slice(0, 5)));

@@ -23,6 +23,7 @@ import {
   type ScrollProbeSnapshot,
 } from "./scrollProbe";
 import {
+  clickMenuItem,
   closeEditor,
   DOCUMENT_START,
   repositoryRoot,
@@ -1232,3 +1233,66 @@ test("AC-PERF-11: a 20 MB document is editable and shows its first screen in tim
     }
   });
 });
+
+// Independent observations only. The two budget tests above still decide AC-PERF-09.
+for (const size of ["500KB", "20MB"]) {
+  test(`Compare preview and editor motion in one window (${size})`, async () => {
+    const file = size === "500KB" ? large500 : large20;
+    const heading = (await fs.readFile(file, "utf8")).split("\n")[0] ?? "";
+    const { application, page } = await launchEditor(file, SCROLL_LAUNCH);
+    try {
+      await openPreview(page, heading);
+      const preview = page.getByTestId("preview");
+      await expect.poll(() => preview.evaluate(
+        (element) => (element as HTMLElement).dataset["renderComplete"],
+      ), { timeout: 360_000 }).toBe("true");
+      const position = () => page.evaluate(() => ({
+        editor: document.querySelector<HTMLElement>(".cm-scroller")!.scrollTop,
+        preview: document.querySelector<HTMLElement>("#preview")!.scrollTop,
+        enabled: localStorage.getItem("syncScroll.enabled") !== "false",
+      }));
+      for (const arm of ["A1", "B1", "B2", "A2"]) {
+        const enabled = arm.startsWith("A");
+        // Reset both panes in independent mode before every observation.
+        if ((await position()).enabled) await clickMenuItem(application, "view-sync-scroll");
+        await expect.poll(async () => (await position()).enabled).toBe(false);
+        // A queued reset scroll must be delivered before sync is enabled.
+        await page.evaluate(async () => {
+          await Promise.all([".cm-scroller", "#preview"].map((selector) => {
+            const pane = document.querySelector<HTMLElement>(selector)!;
+            if (pane.scrollTop === 0) return Promise.resolve();
+            return new Promise<void>((resolve, reject) => {
+              const timer = setTimeout(() => reject(new Error("Missing reset scroll")), 2_000);
+              pane.addEventListener("scroll", () => {
+                clearTimeout(timer);
+                resolve();
+              }, { once: true });
+              pane.scrollTop = 0;
+            });
+          }));
+        });
+        await expect.poll(position).toEqual({ editor: 0, preview: 0, enabled: false });
+        if (enabled) await clickMenuItem(application, "view-sync-scroll");
+        await expect.poll(position).toEqual({ editor: 0, preview: 0, enabled });
+        const label = `pair ${size} ${arm}`;
+        await traceScroll(page, label, async (probes) => {
+          await startScrollProbe(page);
+          try {
+            const probe = await flingPreview(page);
+            probes.push(probe);
+            const end = await position();
+            console.log(label, JSON.stringify({ end, steps: probe.scrollSteps.length, tasks: probe.longtasks }));
+            expect(end.enabled).toBe(enabled);
+            expect(end.preview).toBeGreaterThan(0);
+            if (enabled) expect(end.editor).toBeGreaterThan(0);
+            else expect(end.editor).toBe(0);
+          } finally {
+            await page.evaluate(stopScrollProbe);
+          }
+        });
+      }
+    } finally {
+      await closeEditor(application, page);
+    }
+  });
+}
