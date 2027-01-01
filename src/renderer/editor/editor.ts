@@ -8,6 +8,8 @@ import { defaultKeymap, history, redo, undo } from "@codemirror/commands";
 import { markdown } from "@codemirror/lang-markdown";
 import { oneDarkHighlightStyle } from "@codemirror/theme-one-dark";
 import {
+  DocInput,
+  type syntaxTree,
   bracketMatching,
   defaultHighlightStyle,
   foldGutter,
@@ -26,6 +28,7 @@ import {
   type Text,
 } from "@codemirror/state";
 import {
+  ViewPlugin,
   EditorView,
   crosshairCursor,
   drawSelection,
@@ -80,8 +83,21 @@ const editorSetup = [
 ];
 const callbacksCompartment = new Compartment();
 
+const warmed = new WeakMap<Text, ReturnType<typeof syntaxTree>>();
 const markdownSupport = markdown({
   extensions: {
+    wrap(inner, input, _fragments, ranges) {
+      if (!(input instanceof DocInput) || ranges.length !== 1 ||
+          ranges[0]?.from !== 0 || ranges[0]?.to !== input.length) return inner;
+      const tree = warmed.get(input.doc);
+      if (!tree) return inner;
+      return {
+        get parsedPos() { return tree.length; },
+        get stoppedAt() { return inner.stoppedAt; },
+        stopAt(pos) { inner.stopAt(pos); },
+        advance() { return tree; },
+      };
+    },
     // Plain word runs contain no Markdown delimiters, so parse them in one step.
     parseInline: [{
       name: "PlainTextRun",
@@ -180,6 +196,34 @@ export function handleDocumentUpdate(
   performance.mark("editor-update-end");
 }
 
+// A distant preview jump can otherwise start a long parser task during resize.
+// Stop on the first edit and leave larger documents to normal viewport parsing.
+const idleMarkdown = ViewPlugin.define(view => {
+  const doc = view.state.doc;
+  const start = performance.now();
+  const parse = markdownSupport.language.parser.startParse(new DocInput(doc));
+  let spent = 0;
+  let handle = 0;
+  const step = (deadline: IdleDeadline) => {
+    const state = view.state;
+    if (state.doc !== doc || performance.now() - start > 3000 || spent >= 300) return;
+    if (deadline.timeRemaining() >= 3) {
+      const before = performance.now();
+      do {
+        const tree = parse.advance();
+        if (tree) {
+          warmed.set(doc, tree);
+          return;
+        }
+      } while (performance.now() - before < 2);
+      spent += performance.now() - before;
+    }
+    handle = requestIdleCallback(step);
+  };
+  handle = requestIdleCallback(step);
+  return { destroy() { cancelIdleCallback(handle); } };
+});
+
 export function createEditorState(
   document: Text | string,
   documentState: DocumentState,
@@ -193,6 +237,8 @@ export function createEditorState(
       highlightCompartment.of(highlightExtension()),
       extension,
       ...(document.length <= MARKDOWN_LANGUAGE_MAX_LENGTH ? [markdownSupport] : []),
+      ...(document.length > 100_000 && document.length <= 1_048_576 &&
+        typeof requestIdleCallback !== "undefined" ? [idleMarkdown] : []),
       EditorView.lineWrapping,
       callbacksCompartment.of(callbacksExtension(documentState, callbacks)),
     ],

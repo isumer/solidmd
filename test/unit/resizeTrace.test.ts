@@ -5,7 +5,7 @@ import { expect, it } from "vitest";
 import { startResizeTrace } from "../e2e/resizeTrace";
 
 function panes() {
-  document.body.innerHTML = '<main id="workspace"><div class="cm-scroller"></div><div id="preview"></div></main>';
+  document.body.innerHTML = '<main id="workspace"><div id="editor"><div class="cm-scroller"></div></div><div id="preview"></div></main>';
   const editor = document.querySelector<HTMLElement>(".cm-scroller");
   const preview = document.getElementById("preview");
   const workspace = document.getElementById("workspace");
@@ -61,4 +61,22 @@ it("detects a real editor write after preview correction and removes both probes
     pane.dispatchEvent(new Event("scroll"));
   }
   expect(trace.read().entries).toEqual([]);
+});
+
+it("records effective pane changes in order and ignores repeated values", () => {
+  const { editor, preview } = panes();
+  const trace = startResizeTrace({ limit: 8, watchScroll: true, sync: true });
+  try {
+    editor.scrollTop = 80;
+    preview.scrollTop = 100;
+    editor.scrollTop = 80;
+    editor.scrollTop = 81;
+    expect(trace.read().entries).toEqual([
+      ["editor-change", expect.any(Number), { target: 80 }],
+      ["preview-change", expect.any(Number), { target: 100 }],
+      ["editor-change", expect.any(Number), { target: 81 }],
+    ]);
+  } finally {
+    trace.stop();
+  }
 });

@@ -37,6 +37,7 @@ import {
   installFeatures,
   rewriteFeatureHtml,
 } from "./features/registry";
+import { blockLine } from "./features/preview/preview";
 import { rewriteAssetFragment } from "./features/preview/rewriteAssets";
 import renderWorkerUrl from "./workers/render/render.worker.ts?worker&url";
 import {
@@ -393,6 +394,7 @@ installedFeatures = installFeatures({
   documents: () => registry.all(),
   editorHost,
   preview,
+  previewBlockLine: blockLine,
   workspace,
   editor,
   hasDocument: (documentId) => registry.get(documentId) !== undefined,
