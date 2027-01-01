@@ -192,6 +192,18 @@ describe("scroll probe lifecycle across budget retries", () => {
     expect(observedProbes[1]?.frameTimes.slice(0, 2)).toEqual([20_016, 20_032]);
   });
 
+  it("records the callback arrival separately from the animation timestamp", () => {
+    installScrollProbe();
+    const tick = [...env.pendingRafs.values()][0]!;
+    env.pendingRafs.clear();
+    env.now = 127;
+    tick(100);
+    const sample = readScrollProbe();
+    expect(sample.frameTimes).toEqual([100]);
+    expect(sample.arrivals).toEqual([127]);
+    expect(env.pendingRafs.size).toBe(0);
+  });
+
   it("closes observers and cancels both rAF chains when an attempt throws", async () => {
     const capturedCallbacks: FrameRequestCallback[] = [];
 

@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 
 import { expect, test, type Page } from "@playwright/test";
 
+import { traceScroll } from "./scrollTimeline";
 import { expectWithinBudget } from "./budget";
 import { correlateKeystroke, type ApplyStamp, type KeystrokeMeasure, type RenderStamp } from "./keystrokeCorrelation";
 import {
@@ -1084,7 +1085,7 @@ function slowScrollDiagnostics(
 }
 
 async function expectSmoothScroll(page: Page, label: string): Promise<void> {
-  await runSmoothScrollWithinBudget(
+  await traceScroll(page, label, (probes) => runSmoothScrollWithinBudget(
     label,
     {
       resetScroll: () => page.getByTestId("preview").evaluate((element) => { element.scrollTop = 0; }),
@@ -1093,6 +1094,7 @@ async function expectSmoothScroll(page: Page, label: string): Promise<void> {
       stopProbe: () => page.evaluate(stopScrollProbe),
     },
     (probe) => {
+      probes.push(probe);
       const frames = scrollFrameIntervals(probe.frameTimes);
       const slow = frames.filter(({ duration }) => duration > 32);
       const slowFrames = slow.map(({ duration }) => duration);
@@ -1115,7 +1117,7 @@ async function expectSmoothScroll(page: Page, label: string): Promise<void> {
         ? null
         : `slow frames [${distribution(slowFrames)}] long tasks [${distribution(probe.longtasks)}]`;
     },
-  );
+  ));
 }
 
 // The virtual GPU of the hosted macOS VM stalls the first scroll after a launch.

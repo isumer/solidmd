@@ -21,6 +21,7 @@ export interface ScrollProbe {
   active: boolean;
   done: boolean;
   frameTimes: number[];
+  arrivals: number[];
   flingStart: number | null;
   flingEnd: number | null;
   longtasks: number[];
@@ -57,6 +58,7 @@ export function installScrollProbe(): void {
     active: true,
     done: false,
     frameTimes: [],
+    arrivals: [],
     flingStart: null,
     flingEnd: null,
     longtasks: [],
@@ -100,6 +102,7 @@ export function installScrollProbe(): void {
     const tick = (time: number): void => {
       probe.frameRequest = null;
       if (!probe.active) return;
+      probe.arrivals.push(performance.now());
       probe.frameTimes.push(time);
       probe.frameRequest = requestAnimationFrame(tick);
     };
@@ -154,6 +157,7 @@ export function readScrollProbe(): ScrollProbeSnapshot {
     active: probe.active,
     done: probe.done,
     frameTimes: probe.frameTimes,
+    arrivals: probe.arrivals,
     flingStart: probe.flingStart,
     flingEnd: probe.flingEnd,
     longtasks: probe.longtasks,
